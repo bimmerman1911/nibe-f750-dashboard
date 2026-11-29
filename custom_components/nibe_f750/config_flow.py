@@ -52,6 +52,9 @@ class OptionsFlow(config_entries.OptionsFlow):
                     options['compressor_heat_kw'] = self._entry.options['compressor_heat_kw']
                 return self.async_create_entry(title='', data=options)
         fields={vol.Optional('weather_entity', default=self._entry.options.get('weather_entity','')): str}
+        fields[vol.Optional('ventilation_enabled', default=self._entry.options.get('ventilation_enabled', False))] = bool
+        fields[vol.Optional('ventilation_fan_power_w', default=self._entry.options.get('ventilation_fan_power_w', 140.))] = vol.All(
+            vol.Coerce(float), vol.Range(min=25, max=250))
         correction_fields = {
             'temperature_offset': vol.Coerce(float),
             'daily_amplitude': vol.All(vol.Coerce(float), vol.Range(min=0)),

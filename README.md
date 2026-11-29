@@ -23,6 +23,12 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Four-hour ventilation optimisation — v0.36.0
+
+Confirm the F750's existing fan percentages for modes 0–4 are **78%, 68%, 85%, 92%, 98%**, and set their temporary return times to **four hours** in menu **1.9.6**. Then enable **Optimise four-hour ventilation presets** in the integration options. Smart Control sends preset IDs through `myuplink.set_datapoint` (datapoint 47260) using the device associated with its fan-speed sensor. It shares the existing cloud-write budget and uses the F750's timer for native return to Normal.
+
+At a decision, the planner compares all five presets over four hours, with up to two additional hours at Normal to check displaced heating. Electricity includes the modulating compressor, fan, hot-water heating and available inline heat. The model uses the BS1 curve for forecast airflow and adjusts the building's fitted heat loss for the difference from typical historical airflow. It learns sensible recovery per compressor Hz and defrost time from comparable operating runs and uses a cubic fan estimate configurable in the integration options. A temporary preset needs sufficient evidence of savings at comparable room and hot-water comfort. Otherwise the pump stays at Normal while data accumulates. Diagnostics show the estimates and sample coverage for each preset.
+
 ## Provisional compressor output — v0.34.4
 
 Smart Control uses 2.4 kW as the default estimate at full speed during active space heating. The room learner uses the airflow and temperature estimate when available. The planner uses a provisional 2.0 kW sustained space-heating estimate at 70 Hz, reduced if the compressor is limited below that speed. Closely matched observed defrost cycles take precedence. Hot-water charging is simulated separately.

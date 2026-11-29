@@ -103,8 +103,11 @@ def timeline_from_points(price_rows, forecast, now):
     return slots
 
 
-def thermal_step(room, tank, outdoor, dt, heat, water_heat, model, draw=None):
+def thermal_step(room, tank, outdoor, dt, heat, water_heat, model, draw=None,
+                 ventilation_delta=0., inlet_offset=0.):
     h,c=model['heat_loss_kw_per_k'],model['thermal_capacity_kwh_per_k']
+    h=max(.001,h + ventilation_delta)
+    heat -= ventilation_delta * inlet_offset
     decay=math.exp(-h/c*dt)
     room=outdoor+(room-outdoor)*decay+(heat+model.get('internal_gain_kw',0))/h*(1-decay)
     demand=model['dhw_draw_kw'] if draw is None else draw

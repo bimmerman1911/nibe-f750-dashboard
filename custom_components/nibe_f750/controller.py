@@ -17,9 +17,12 @@ from .supervisor import request as adaptive_request
 from .engine import restore_dhw, calculate, fresh, number, C1, SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY
 from .inline import (Approval, CAP_ENTITY, EVENT, MIN_LEAD, START_GRACE,
                      WRITE_INTERVAL, power_option, request_due, supports_window)
+from .ventilation import (FAN_SPEED, MODE_DATAPOINT, PERIOD as FAN_PERIOD, VentilationHistory,
+                          backfill as backfill_ventilation, lease_end, observed_mode, requested_mode)
 
 _LOGGER = logging.getLogger(__name__)
 DOMAIN = 'nibe_f750'
+VENTILATION_ACTION = 'myuplink.set_datapoint'
 
 
 class Controller:
@@ -36,6 +39,9 @@ class Controller:
         self.air_history_task = None
         self.history_task = None
         self.building_history_task = None
+        self.ventilation_history_task = None
+        self.ventilation = VentilationHistory()
+        self.ventilation_state = None
         self.data = {'enabled': True, 'last_cycle': 0, 'last_attempt': 0, 'c1_direction':0., 'c1_changed':0., 'release_dhw':False,'dhw_morning_pending':False,'dhw_morning_completed_date':None}
         self.status = 'Starting'
         self.targets = []
@@ -74,6 +80,7 @@ class Controller:
         self.data['inline_requests_enabled'] = True
         self.degree_recovery = DegreeMinuteRecovery()
         self.data['degree_minute_recovery'] = None
+        self.data['ventilation_lease'] = {}
 
     async def async_start(self):
         self.accounting.restore(await self.accounting_store.async_load())
@@ -82,6 +89,7 @@ class Controller:
         if learning and not self.learner.restore(learning, self.native_heat_kw):
             _LOGGER.warning('Invalid adaptive model data; restarting learning from initial parameters')
         self.building.restore((learning or {}).get('building'))
+        self.ventilation.restore((learning or {}).get('ventilation'))
         if self.predictor:
             history = await self.forecast_store.async_load() or {}
             self.prediction_log = history.get('records', [])[-192:]
@@ -95,6 +103,8 @@ class Controller:
         if type(self.data['enabled']) is not bool or type(self.data['release_dhw']) is not bool or any(number(self.data[k]) is None for k in ('last_cycle', 'last_attempt','c1_direction','c1_changed')) or self.data['c1_direction'] not in (-1.,0.,1.) or self.data['c1_changed']<0:
             raise ValueError('Invalid persisted controller state')
         self.data['inline_requests_enabled'] = self.data['inline_requests_enabled'] is True
+        if not isinstance(self.data['ventilation_lease'], dict):
+            self.data['ventilation_lease'] = {}
         self.degree_recovery.restore(self.data['degree_minute_recovery'])
         if self.inline_service:
             if self.inline_requests_allowed:
@@ -106,6 +116,12 @@ class Controller:
                 and hasattr(self.hass, 'async_create_background_task')):
             self.building_history_task = self.hass.async_create_background_task(
                 self.async_backfill_building(), 'NIBE overnight heat and defrost history')
+        if (self.predictor and self.hass.services.has_service('myuplink', 'set_datapoint')
+                and not self.ventilation.history_checked
+                and 'recorder' in getattr(getattr(self.hass, 'config', None), 'components', set())
+                and hasattr(self.hass, 'async_create_background_task')):
+            self.ventilation_history_task = self.hass.async_create_background_task(
+                self.async_backfill_ventilation(), 'NIBE ventilation performance history')
         if ((not self.offset_learner.air_limit.observations or not self.offset_learner.air_limit.last_airflow) and 'recorder' in getattr(getattr(self.hass,'config',None),'components',set()) and hasattr(self.hass,'async_create_background_task')):
             self.air_history_task=self.hass.async_create_background_task(self.async_backfill_air_limit(),'NIBE evaporator calibration history')
         if (not self.accounting.history_checked and 'recorder' in getattr(getattr(self.hass,'config',None),'components',set())
@@ -140,12 +156,36 @@ class Controller:
                 if self.stopping or self.building is not building:
                     return
                 building.merge(history)
-                await self.learning_store.async_save({**self.learner.dump(), 'building': building.dump()})
+                await self._save_learning()
                 if self.predictor:
                     self.predictor.last_refresh = None
                 self.notify()
         except Exception:
             _LOGGER.exception('Building heat history unavailable; learning continues from live observations')
+
+    async def _save_learning(self):
+        await self.learning_store.async_save({**self.learner.dump(), 'building': self.building.dump(),
+                                              'ventilation': self.ventilation.dump()})
+
+    async def async_backfill_ventilation(self):
+        learning = self.ventilation
+        try:
+            history = await backfill_ventilation(self.hass, self.clock())
+            async with self.lock:
+                if not self.stopping and self.ventilation is learning:
+                    learning.merge(history)
+                    await self._save_learning()
+                    self.predictor.last_refresh = None
+                    self.notify()
+        except Exception:
+            _LOGGER.exception('Ventilation history unavailable; learning from live readings')
+
+    def _ventilation_device(self):
+        if not self.hass.services.has_service('myuplink', 'set_datapoint'):
+            return None
+        from homeassistant.helpers import entity_registry as er
+        entry = er.async_get(self.hass).async_get(FAN_SPEED)
+        return entry.device_id if entry and entry.platform == 'myuplink' else None
 
     async def async_backfill_accounting(self, cutoff):
         try:
@@ -208,7 +248,9 @@ class Controller:
             self.learner = ThermalLearner(self.thermal_options)
             self.building = BuildingModel(str(self.accounting.zone))
             self.building.history_checked = True
-            await self.learning_store.async_save({**self.learner.dump(), 'building': self.building.dump()})
+            self.ventilation = VentilationHistory()
+            self.ventilation.history_checked = True
+            await self._save_learning()
             self.saved_learning_revision = 0
             self.offset_learner = OffsetLearner()
             await self.offset_store.async_save(self.offset_learner.dump())
@@ -218,6 +260,12 @@ class Controller:
 
     async def async_stop(self):
         self.stopping = True
+        if self.ventilation_history_task and not self.ventilation_history_task.done():
+            self.ventilation_history_task.cancel()
+            try:
+                await self.ventilation_history_task
+            except asyncio.CancelledError:
+                pass
         if self.building_history_task and not self.building_history_task.done():
             self.building_history_task.cancel()
             try:
@@ -261,6 +309,18 @@ class Controller:
             self.status = 'Legacy backend detected'
             return
         options = getattr(self.predictor, 'options', {}) if self.predictor else {}
+        ventilation_enabled = bool(self.predictor and options.get('ventilation_enabled', False))
+        lease = self.data['ventilation_lease']
+        device = self._ventilation_device() if self.predictor or lease else None
+        if lease and lease.get('device') != device and device:
+            self.data['ventilation_lease'] = lease = {}
+        fan_mode = observed_mode(states, now) if device else None
+        fan_until = lease_end(lease, now)
+        held = fan_until > now
+        ventilation_state = (device, fan_mode, held, self.data['enabled'])
+        if self.predictor and ventilation_state != self.ventilation_state:
+            self.ventilation_state = ventilation_state
+            self.predictor.last_refresh = None
         bounds = {k: options.get(k, DEFAULTS[k]) for k in ('room_min_c', 'room_target_c', 'room_max_c')}
         if self.degree_recovery.observe(states, now, self.data['enabled'], self.control.get('action'), bounds['room_max_c']):
             self.data['degree_minute_recovery'] = self.degree_recovery.event
@@ -282,6 +342,9 @@ class Controller:
                                 observed_heat_kw=measured_heat.heat if measured_heat else None)
             building_revision = self.building.revision
             self.building.observe(measured_heat, self.learner.temporary_heat.learning_hold)
+            ventilation_revision = self.ventilation.revision
+            if device:
+                self.ventilation.observe(states, now, self.learner.temporary_heat.learning_hold)
             if self.predictor and self.building.revision != building_revision:
                 self.predictor.last_refresh = None
             if self.predictor and temporary_before != self.learner.temporary_heat.active:
@@ -291,8 +354,9 @@ class Controller:
                                        learn_emitter=not self.learner.temporary_heat.learning_hold)
             if revision!=self.offset_learner.revision:
                 await self.offset_store.async_save(self.offset_learner.dump())
-            if self.learner.revision != self.saved_learning_revision or self.building.revision != building_revision:
-                await self.learning_store.async_save({**self.learner.dump(), 'building': self.building.dump()})
+            if (self.learner.revision != self.saved_learning_revision or self.building.revision != building_revision
+                    or self.ventilation.revision != ventilation_revision):
+                await self._save_learning()
                 self.saved_learning_revision = self.learner.revision
         except Exception:
             _LOGGER.exception('Adaptive learning update failed; retaining the last working model')
@@ -308,6 +372,10 @@ class Controller:
                 self.predictor.inline_offer = self.inline.offer
                 self.predictor.inline_used_until = self.inline.used_until
                 self.predictor.command_not_before = max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)
+                self.predictor.ventilation = {'runs': tuple(self.ventilation.runs), 'active_mode': fan_mode,
+                                              'until': fan_until if held else 0., 'options': options} if (
+                    ventilation_enabled and self.data['enabled'] and device and
+                    (fan_mode == 0 or (held and fan_mode == lease.get('mode')))) else None
                 self.forecast = await asyncio.wait_for(self.predictor.async_update(states, now), timeout=30)
                 generated = self.forecast.get('generated_at')
                 if generated is not None and generated != self.last_prediction:
@@ -408,6 +476,28 @@ class Controller:
         self.control['command_not_before']=max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)
         if self.inline_service:
             self.control['inline_approval'] = self._inline_status()
+        if device:
+            actual = observed_mode(states, now)
+            forecast_ready = bool(self.forecast.get('steps') and result['targets'] and self.data['enabled']
+                                  and self.control.get('mode') != 'Thermostat fallback')
+            fan_request = requested_mode(actual, now, lease, self.forecast, ventilation_enabled and forecast_ready)
+            if fan_request is not None and len(result['writes']) < 3:
+                result['writes'].append((VENTILATION_ACTION, fan_request))
+            elif actual == 0 and fan_until and now >= fan_until:
+                self.data['ventilation_lease'] = {}
+                await self.store.async_save(dict(self.data))
+            self.control['ventilation'] = {**self.forecast.get('ventilation', {}), 'active_mode': actual,
+                                           'native_expires_at': fan_until if held else None}
+            if not ventilation_enabled:
+                self.control['ventilation']['reason'] = 'Ventilation optimisation is off'
+            elif actual is None:
+                self.control['ventilation']['reason'] = 'Waiting for a matching preset fan speed'
+            elif actual and not held:
+                self.control['ventilation']['reason'] = 'Waiting for the heat pump to return to Normal'
+            else:
+                self.control['ventilation'].setdefault('reason', 'Waiting for a usable ventilation forecast')
+        elif ventilation_enabled:
+            self.control['ventilation'] = {'reason': 'myUplink fan preset control is unavailable'}
         self.control['pending_writes']=[{'entity':e,'requested':v} for e,v in result['writes']]
         hold_until=number(self.control.get('hold_until')) or 0.
         if self.data['enabled'] and self.control.get('locked') and hold_until>now:
@@ -442,21 +532,31 @@ class Controller:
         for entity, value in result['writes']:
             if self.stopping:
                 break
-            if not self.data['enabled'] and (entity != 'select.vp_comfort_mode' or value != 'Normal'):
+            release = (entity == 'select.vp_comfort_mode' and value == 'Normal'
+                       or entity == VENTILATION_ACTION and value == 0)
+            if not self.data['enabled'] and not release:
                 continue
             self.data['last_attempt'] = self.clock()
+            if entity == VENTILATION_ACTION and value != 0:
+                self.data['ventilation_lease'] = {'mode': value, 'until': self.clock() + FAN_PERIOD, 'device': device}
             # A failed durable reservation must prevent the cloud call.
             await self.store.async_save(dict(self.data))
             if self.stopping:
                 break
-            if not self.data['enabled'] and (entity != 'select.vp_comfort_mode' or value != 'Normal'):
+            if not self.data['enabled'] and not release:
                 continue
             domain = entity.split('.')[0]
             try:
                 attempts.append({'entity':entity,'requested':value,'success':False})
-                await self.hass.services.async_call(domain,
-                    'set_value' if domain == 'number' else 'select_option',
-                    {'entity_id': entity, 'value' if domain == 'number' else 'option': value}, blocking=True)
+                if entity == VENTILATION_ACTION:
+                    await self.hass.services.async_call('myuplink', 'set_datapoint',
+                        {'device_id': device, 'datapoint_id': MODE_DATAPOINT, 'value': str(value)}, blocking=True)
+                    if self.predictor:
+                        self.predictor.last_refresh = None
+                else:
+                    await self.hass.services.async_call(domain,
+                        'set_value' if domain == 'number' else 'select_option',
+                        {'entity_id': entity, 'value' if domain == 'number' else 'option': value}, blocking=True)
                 attempts[-1]['success'] = True
                 if entity == C1:
                     before=number(states[entity].state)

@@ -8,6 +8,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
             'learning':controller.learner.diagnostics(),
             'building_history':controller.building.dump(),
             'local_weather':controller.forecast.get('local_weather', {}),
+            'ventilation':controller.control.get('ventilation'),
+            'ventilation_history':controller.ventilation.dump(),
             'offset_response':controller.offset_learner.dump(),
             'targets':controller.targets, 'write_timestamps':{
                 k:controller.data[k] for k in ('last_cycle','last_attempt')},

@@ -236,11 +236,19 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         m['heat_loss_kw_per_k'] = building['provisional_heat_loss_kw_per_k']
     # Keep the native speed and supply simulation on its learned scale.
     # Apply observed sustained capacity to the heat reaching the rooms.
+    def native_capacity(chunk):
+        return cap * chunk.get('ventilation_max_hz', max_hz) / max_hz
+
     def heat_ratio(chunk):
         sustained = chunk.get('sustained_heat_kw')
         if sustained is None:
             sustained = building.get('sustained_heat_kw')
-        return 1. if sustained is None else sustained / cap
+        return 1. if sustained is None else sustained / native_capacity(chunk)
+
+    def heat_loss(chunk, room):
+        delta = chunk.get('ventilation_loss_delta', 0.)
+        return (max(.001, m['heat_loss_kw_per_k'] + delta) * (room - chunk['outdoor'])
+                + delta * chunk.get('ventilation_inlet_offset', 0.))
 
     stored_heat = (m['initial_heat_kw'] if m.get('active_compressor_heat_kw') is not None
                    else m['initial_heat_kw'] * heat_ratio(slots[0]))
@@ -283,10 +291,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     beam=[first];cursor=now;slot_index=0;expanded=0;limited=False
     # Endpoint energy has an economic value, not a fixed 20°C equality/penalty.
     tail_price=max(0.,median([s['price'] for s in slots[-max(1,min(24,len(slots))):]]))
-    reference_power=max(.1,max_hz*(.0161+.000208*(38-45)))
-    heat_price=tail_price/max(1.5,cap*heat_ratio(slots[-1])/reference_power)
+    reference_power=max(.1,slots[-1].get('ventilation_max_hz',max_hz)*(.0161+.000208*(38-45)))
+    heat_price=tail_price/max(1.5,native_capacity(slots[-1])*heat_ratio(slots[-1])/reference_power)
     def terminal(n):
-        load=max(0,m['heat_loss_kw_per_k']*(n.room-slots[-1]['outdoor'])-m.get('internal_gain_kw',0.))
+        load=max(0,heat_loss(slots[-1],n.room)-m.get('internal_gain_kw',0.))
         in_transit=max(0,n.stored-load)*m.get('heating_lag_hours',0.)
         deficit=max(0,(m['room_min_c']-cold_room(n))*m['thermal_capacity_kwh_per_k']-in_transit)
         water_deficit=max(0,m['tank_min_c']-n.water)*m['tank_capacity_kwh_per_k']
@@ -316,8 +324,15 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             h = dt / n
             warmth = [forecast_warmth(temporary, (chunk['start'] - now) / 3600 + (k + 1) * h)
                       for k in range(n)] if has_temporary_heat else [(0., 0.)] * n
-            simulated_chunks.append((chunk, dt, h, warmth, heat_ratio(chunk)))
+            hz_limit = chunk.get('ventilation_max_hz', max_hz)
+            dhw_model = ({**m, 'dhw_fraction': min(m['dhw_fraction'], hz_limit / reference_hz),
+                          'dhw_heat_kw': chunk.get('ventilation_dhw_heat_kw', m['dhw_heat_kw'])}
+                         if 'ventilation_max_hz' in chunk else m)
+            simulated_chunks.append((chunk, dt, h, warmth, heat_ratio(chunk), hz_limit,
+                                     native_capacity(chunk), dhw_model))
         first_ratio = simulated_chunks[0][4]
+        first_cap = simulated_chunks[0][6]
+        first_dhw = simulated_chunks[0][7]
         candidates=[]
         due=next_deadline(stop-1e-4,str(zone))
         hours_to_due=max(0.,(due-stop)/3600)
@@ -330,14 +345,14 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             threshold=min(m['tank_max_c']-.5,m.get('dhw_start_c',m['tank_target_c']))
             wait=0. if n.charging and n.water<m['tank_max_c']-.1 else max(0,n.water-threshold)*m['tank_capacity_kwh_per_k']/max(.01,cooling)
             cooled=n.water-cooling*min(wait,hours_to_due)/m['tank_capacity_kwh_per_k']
-            achievable=min(m['tank_max_c'],cooled+max(0,m['dhw_heat_kw']*m.get('dhw_fraction',.75)-cooling)*max(0,hours_to_due-wait)/m['tank_capacity_kwh_per_k'])
+            achievable=min(m['tank_max_c'],cooled+max(0,first_dhw['dhw_heat_kw']*first_dhw['dhw_fraction']-cooling)*max(0,hours_to_due-wait)/m['tank_capacity_kwh_per_k'])
             return max(0,full-achievable)
         for previous in beam[:1] if limited else beam:
             if budget:
                 if hasattr(budget,'remaining') and budget.remaining()<3.:limited=True
                 budget.check_cancelled() if limited else budget.check()
             reserve=policy(previous.water,previous.charging,False,cursor,
-                           {**m,'dhw_morning_pending':previous.pending,'dhw_morning_completed':previous.completed_day==datetime.fromtimestamp(cursor,zone).date().isoformat()},allow_pause=True)
+                           {**first_dhw,'dhw_morning_pending':previous.pending,'dhw_morning_completed':previous.completed_day==datetime.fromtimestamp(cursor,zone).date().isoformat()},allow_pause=True)
             modes=[previous.mode] if holding else ['Economy','Normal']
             # Forced reserve/charge completion collapses equivalent choices.
             if not holding and reserve['dhw']=='Normal':modes=['Normal']
@@ -346,8 +361,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             if limited and not holding:
                 cheap=chunks[0]['price']<=median([s['price'] for s in slots[slot_index:]])
                 preferred=m['room_target_c'] if cheap else m['room_min_c']+uncertainty+.3
-                load=m['heat_loss_kw_per_k']*(preferred-chunks[0]['outdoor'])-m.get('internal_gain_kw',0.)
-                need=max(0.,min(cap,(load+(preferred-cold_room(previous))*m['thermal_capacity_kwh_per_k']/2)/first_ratio))
+                load=heat_loss(chunks[0],preferred)-m.get('internal_gain_kw',0.)
+                need=max(0.,min(first_cap,(load+(preferred-cold_room(previous))*m['thermal_capacity_kwh_per_k']/2)/first_ratio))
                 desired_supply=indoor_mean+need/conductance+1.5
                 wanted=sample['offset']+(desired_supply-sample['required']+1.2*(chunks[0]['outdoor']-sample['outside']))/gain
                 offsets=[min(levels,key=lambda v:abs(v-wanted))]
@@ -365,9 +380,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 target=floor+(m['room_target_c']-floor)*value
                 cheap=value>=.5
                 delay=max(.5,m.get('heating_lag_hours',1.))
-                load=max(0.,m['heat_loss_kw_per_k']*(cold_room(previous)-chunks[0]['outdoor'])-m.get('internal_gain_kw',0.))
+                load=max(0.,heat_loss(chunks[0],cold_room(previous))-m.get('internal_gain_kw',0.))
                 projected=cold_room(previous)+(previous.stored-load)*delay/m['thermal_capacity_kwh_per_k']
-                need=max(0.,min(cap,(load+(target-projected)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
+                need=max(0.,min(first_cap,(load+(target-projected)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
                 desired=indoor_mean+need/conductance
                 wanted=sample['offset']+(desired-sample['required']+1.2*(chunks[0]['outdoor']-sample['outside']))/gain
                 if not cheap and isinstance(strategy,(int,float)) and projected>m['room_min_c']+uncertainty:
@@ -378,7 +393,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     # supply only a modelled comfort bridge. They are separate
                     # complete alternatives; neither bypasses actual limits.
                     target=m['room_target_c'] if cursor>=strategy.until else min(m['room_target_c'],m['room_min_c']+uncertainty+.1)
-                    need=max(0.,min(cap,(load+(target-projected)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
+                    need=max(0.,min(first_cap,(load+(target-projected)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
                     desired=indoor_mean+need/conductance
                     wanted=sample['offset']+(desired-sample['required']+1.2*(chunks[0]['outdoor']-sample['outside']))/gain
                     offsets=[min(levels,key=lambda v:abs(v-wanted))] if cursor>=strategy.until or strategy.bridge else [levels[0]]
@@ -391,13 +406,13 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             # rooms, keep a low-temperature candidate from deliberately
             # throwing away the remaining heating demand.
             cold = cold_room(previous)
-            available = cap * first_ratio
-            load_at_minimum = max(0., m['heat_loss_kw_per_k'] * (m['room_min_c'] - chunks[0]['outdoor'])
+            available = first_cap * first_ratio
+            load_at_minimum = max(0., heat_loss(chunks[0],m['room_min_c'])
                                    - m['internal_gain_kw'])
             protect = (not holding and 'sustained_heat_kw' in chunks[0] and available <= load_at_minimum
                        and cold <= m['room_min_c'] + .6)
             if protect:
-                target = max(previous.supply, indoor_mean + cap / conductance)
+                target = max(previous.supply, indoor_mean + first_cap / conductance)
                 wanted = sample['offset'] + (target - sample['required']
                          + 1.2 * (chunks[0]['outdoor'] - sample['outside'])) / gain
                 floor = next((v for v in levels if v >= wanted), levels[-1])
@@ -430,15 +445,19 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     miss=previous.shortfall;pieces=[];violation=previous.violation
                     worst = previous.worst_deficit
                     last_deficit = previous.last_deficit_hours
-                    for chunk, dt, h, warmth, thermal_ratio in simulated_chunks:
+                    for chunk, dt, h, warmth, thermal_ratio, hz_limit, chunk_cap, dhw_model in simulated_chunks:
                         energy=extra_energy=0.;water_minutes=0.;min_room=r;activity=[]
                         allowed_aux = aux_limit if chunk.get('inline_allowed', True) else 0.
+                        fan_kw = chunk.get('ventilation_fan_kw', 0.)
+                        duty = chunk.get('ventilation_duty', 1.)
+                        vent_delta = chunk.get('ventilation_loss_delta', 0.)
+                        inlet_offset = chunk.get('ventilation_inlet_offset', 0.)
                         required=max(15.,min(60.,sample['required']+gain*(offset-sample['offset'])
                                             -1.2*(chunk['outdoor']-sample['outside'])))
                         for k, extra_warmth in enumerate(warmth):
                             draw=profile[chunk['local_hour']]
                             observed_aux=min(allowed_aux,sample['inline']) if sample['mode']=='Hot water' else 0.
-                            qw,fraction,water_aux,charging=charge(w,mode!='Economy',charging,h,m,observed_aux,draw)
+                            qw,fraction,water_aux,charging=charge(w,mode!='Economy',charging,h,dhw_model,observed_aux,draw)
                             dhw=fraction>0
                             if dm>=0:running=False
                             elif dm<=response.get('start_dm',-60):running=True
@@ -446,20 +465,20 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                 # F750 menu 5.1.3 resets the backlog and stops heating.
                                 dm = 0.
                                 running = False
-                            heat=response_step(heat,required-supply,dm,h,theta,cap+allowed_aux)
-                            compressor=0. if dhw or not running else max(cap*min_hz/max_hz,min(cap,heat))
-                            extra=0. if dhw or dm>response.get('aux_dm',-700) else min(allowed_aux,max(0,heat-cap))
+                            heat=response_step(heat,required-supply,dm,h,theta,chunk_cap+allowed_aux)
+                            compressor=0. if dhw or not running else max(chunk_cap*min_hz/hz_limit,min(chunk_cap,heat))
+                            extra=0. if dhw or dm>response.get('aux_dm',-700) else min(allowed_aux,max(0,heat-chunk_cap))
                             q=compressor+extra
                             dm=primary_degree_minutes_step(dm,supply,required,h)
                             ambient = r + sum(extra_warmth) / 2
                             equilibrium=ambient+q/conductance
                             supply=max(15.,min(80.,supply+(equilibrium-supply)*(1-math.exp(-h/.5))))
                             stored,delivered=filtered_heat(stored,compressor*thermal_ratio+extra,h,m.get('heating_lag_hours',1.))
-                            r,w=thermal_step(r,w,chunk['outdoor'],h,delivered,qw,m,draw)
-                            hz=reference_hz*fraction if dhw else max_hz*compressor/cap
+                            r,w=thermal_step(r,w,chunk['outdoor'],h,delivered,qw,m,draw,vent_delta,inlet_offset)
+                            hz=reference_hz*fraction if dhw else hz_limit*compressor/chunk_cap
                             bt12=m.get('dhw_supply_c',55.) if dhw else supply+1.5
                             power=max(0,hz*(.0161+.000208*(bt12-45)))
-                            energy+=(power+extra+water_aux)*h;extra_energy+=(extra+water_aux)*h
+                            energy+=(power*(1. if dhw else duty)+extra+water_aux)*h;extra_energy+=(extra+water_aux)*h
                             water_minutes+=h*60 if dhw else 0
                             activity_start=chunk['start']+k*h*3600
                             activity_end=chunk['start']+(k+1)*h*3600
@@ -490,8 +509,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                         +.05*(r-m['room_target_c'])**2+40*(extra+water_aux))
                             # At saturation, do not reward requesting temperatures
                             # far beyond measured emitter capacity indefinitely.
-                            if compressor>=cap*.95:
-                                excess=max(0,required-attainable_supply(ambient,cap,conductance)-3)
+                            if compressor>=chunk_cap*.95:
+                                excess=max(0,required-attainable_supply(ambient,chunk_cap,conductance)-3)
                                 penalty+=h*.03*excess*excess
                             moment=chunk['start']+(k+1)*h*3600
                             if w>=m['tank_max_c']-.5:
@@ -502,7 +521,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             if moment-h*3600<crossed_deadline<=moment+1e-5:
                                 short=max(0,m['tank_max_c']-.5-w)
                                 miss+=short;penalty+=300*short*short
-                        cost+=energy*chunk['price'];auxiliary_energy+=extra_energy
+                        cost+=(energy+fan_kw*dt)*chunk['price'];auxiliary_energy+=extra_energy
                         pieces.append({**chunk,'activity':activity,'offset':offset,'dhw_mode':mode,
                             'dhw_reason':reserve['dhw_reason'] if reserve['dhw']=='Normal' or mode=='Economy' else 'Scheduled DHW period',
                             'action':'dhw' if water_minutes else 'heat' if energy>.02*dt else 'off',
@@ -586,7 +605,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             'search_limited':limited,'comfort_margin_c':uncertainty,'known_hours':(end-now)/3600,'frequency_limit':m.get('air_limit'),'available_compressor_heat_kw':cap,'frequency_reference_hz':reference_hz,'short_horizon':end-now<21600,
             'native_tank_goal_limited':native_goal_limited,'requested_tank_target_c':requested_tank_target,'terminal_heat_value_sek_per_kwh':heat_price,
             'heat_basis':building.get('capacity_source', building.get('source')) if validated or building.get('sustained_heat_kw') is not None else 'Frequency-based nominal heat; not metered',
-            'building_heat_loss':building, 'available_building_heat_kw':cap*heat_ratio(slots[0])},
+            'building_heat_loss':building, 'available_building_heat_kw':native_capacity(slots[0])*heat_ratio(slots[0])},
         'selection_score':[best.violation,best.cost+terminal(best)],
         'morning_shortfall':best.shortfall,'comfort_risk':best.comfort_risk,'recovery':asdict(completed[id(best)]),
         'objective_components':{'electricity':best.cost,'control_penalties':best.penalty,'terminal_reserve':terminal(best)},

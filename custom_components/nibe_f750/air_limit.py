@@ -103,11 +103,13 @@ class AirLimit:
             if 0<k<=.2:
                 self.observations=(self.observations+[{'time':now,'k':k,'flow':flow,'tin':tin,'hz':hz}])[-9:]
                 self.revision+=1
-    def estimate(self,states,now,reported,minimum):
+    def estimate(self,states,now,reported,minimum,*,flow_override=None):
         def value(e):
             s=states.get(e);return number(s.state) if fresh(s,now) else None
-        flow=airflow(states,now);tin=value(INLET)
-        flow_source='Live airflow';flow_age=0.
+        flow=airflow(states,now) if flow_override is None else flow_override
+        tin=value(INLET)
+        flow_source='Live airflow' if flow_override is None else 'Forecast preset airflow'
+        flow_age=0.
         # A numeric low/zero flow is evidence against the constant-fan assumption.
         explicit_low=flow is not None and flow<50
         if flow is None and self.last_airflow and now>=self.last_airflow['time']:

@@ -12,6 +12,7 @@ from .work import PlanningBudget, ReservedBudget
 from .building import BT1, planning_capacity
 from .air_limit import airflow
 from .local_weather import anchor_smhi, correct_outdoor
+from .ventilation import INLET, plan_slots as ventilation_slots, read_number
 
 class Predictor:
     def __init__(self, hass, options=None):
@@ -26,6 +27,7 @@ class Predictor:
         self.command_not_before=0.
         self.inline_offer=None
         self.inline_used_until=0.
+        self.ventilation = None
         self.result={'status':'Waiting for forecast','message':'Loading prices and hourly weather.', 'steps':[]}
 
     async def async_update(self, states, now):
@@ -161,16 +163,45 @@ class Predictor:
             budget=PlanningBudget()
             response=dict(self.offset_response)
             def evaluate():
-                result=joint_plan(slots,states,now,model,response,min_hz,max_hz,
+                planned_slots, upper_hz = slots, max_hz
+                ventilation = None
+                context = self.ventilation
+                inlet = read_number(states, INLET, now)
+                if context and inlet is not None and 8 <= inlet <= 35 and measured is not None:
+                    upper = model['frequency_reference_hz']
+                    def preset_limit(idx, volume):
+                        if self.air_limit:
+                            estimate = self.air_limit.estimate(states, now, upper, min_hz, flow_override=volume)
+                            return estimate['effective_max_hz']
+                        return max_hz
+                    def compare(rows, comparison_budget):
+                        return replay_plan(rows, states, now, model, response, min_hz, upper,
+                                           self.command_not_before, comparison_budget, response.get('emitter'),
+                                           width=2, strategy='flex')
+                    ventilation_context = {**context, 'inlet': inlet, 'room': room, 'outside': measured,
+                                           'supply': current_supply or 35., 'actual_max_hz': max_hz,
+                                           'capacity_samples': samples}
+                    try:
+                        planned_slots, ventilation = ventilation_slots(
+                            slots, ventilation_context, now, self.command_not_before, model, min_hz,
+                            preset_limit, compare, ReservedBudget(budget, 6.))
+                    except (ValueError, RuntimeError) as err:
+                        budget.check_cancelled()
+                        ventilation = {'mode': 0, 'reason': f'Preset comparison unavailable. {err}'}
+                    if planned_slots is not slots:
+                        upper_hz = upper
+                result=joint_plan(planned_slots,states,now,model,response,min_hz,upper_hz,
                     command_not_before=self.command_not_before,budget=ReservedBudget(budget,3.) if can_offer else budget,
                     emitter=response.get('emitter'),incumbent=self.result)
+                if ventilation is not None:
+                    result['ventilation'] = ventilation
                 if can_offer:
                     def replay(window_slots, kw):
                         return replay_plan(window_slots, states, now, {**model, 'auxiliary_limit_kw': kw},
-                                           response, min_hz, max_hz, self.command_not_before, budget,
+                                           response, min_hz, upper_hz, self.command_not_before, budget,
                                            response.get('emitter'), width=1, strategy='previous', incumbent=result)
                     result['inline_plan'] = compare_windows(
-                        slots, result, now, max(self.command_not_before,self.inline_used_until),
+                        planned_slots, result, now, max(self.command_not_before,self.inline_used_until),
                         requested_kw, replay, budget, preferred=self.inline_offer)
                 return result
             try:
