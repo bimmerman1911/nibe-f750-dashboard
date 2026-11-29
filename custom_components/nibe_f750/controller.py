@@ -18,7 +18,8 @@ from .engine import restore_dhw, calculate, fresh, number, C1, SUPPLY, REQUIRED,
 from .inline import (Approval, CAP_ENTITY, EVENT, MIN_LEAD, START_GRACE,
                      WRITE_INTERVAL, power_option, request_due, supports_window)
 from .ventilation import (FAN_SPEED, MODE_DATAPOINT, PERIOD as FAN_PERIOD, VentilationHistory,
-                          backfill as backfill_ventilation, lease_end, observed_mode, requested_mode)
+                          backfill as backfill_ventilation, lease_end, normal_commitment,
+                          observed_mode, requested_mode)
 
 _LOGGER = logging.getLogger(__name__)
 DOMAIN = 'nibe_f750'
@@ -321,6 +322,12 @@ class Controller:
         if self.predictor and ventilation_state != self.ventilation_state:
             self.ventilation_state = ventilation_state
             self.predictor.last_refresh = None
+        if ventilation_enabled and device and fan_mode == 0 and not held and self.data['enabled']:
+            preview = self.forecast.get('ventilation', {})
+            preview_start = number(preview.get('start'))
+            if (preview_start is not None and self._write_window_open(now)
+                    and self.forecast.get('generated_at', now) < preview_start <= now):
+                self.predictor.last_refresh = None
         bounds = {k: options.get(k, DEFAULTS[k]) for k in ('room_min_c', 'room_target_c', 'room_max_c')}
         if self.degree_recovery.observe(states, now, self.data['enabled'], self.control.get('action'), bounds['room_max_c']):
             self.data['degree_minute_recovery'] = self.degree_recovery.event
@@ -480,14 +487,21 @@ class Controller:
             actual = observed_mode(states, now)
             forecast_ready = bool(self.forecast.get('steps') and result['targets'] and self.data['enabled']
                                   and self.control.get('mode') != 'Thermostat fallback')
-            fan_request = requested_mode(actual, now, lease, self.forecast, ventilation_enabled and forecast_ready)
+            can_commit = ventilation_enabled and forecast_ready
+            normal_until = normal_commitment(actual, now, lease, self.forecast, can_commit)
+            fan_request = requested_mode(actual, now, lease, self.forecast, can_commit)
             if fan_request is not None and len(result['writes']) < 3:
                 result['writes'].append((VENTILATION_ACTION, fan_request))
+            elif normal_until:
+                self.data['ventilation_lease'] = {'mode': 0, 'until': normal_until, 'device': device}
+                self.predictor.last_refresh = None
+                await self.store.async_save(dict(self.data))
             elif actual == 0 and fan_until and now >= fan_until:
                 self.data['ventilation_lease'] = {}
                 await self.store.async_save(dict(self.data))
             self.control['ventilation'] = {**self.forecast.get('ventilation', {}), 'active_mode': actual,
-                                           'native_expires_at': fan_until if held else None}
+                                           'committed_until': normal_until or (fan_until if held else None),
+                                           'native_expires_at': fan_until if held and lease.get('mode') else None}
             if not ventilation_enabled:
                 self.control['ventilation']['reason'] = 'Ventilation optimisation is off'
             elif actual is None:

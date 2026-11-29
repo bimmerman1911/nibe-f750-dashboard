@@ -63,6 +63,16 @@ def requested_mode(actual, now, lease, forecast, active):
     return None
 
 
+def normal_commitment(actual, now, lease, forecast, enabled):
+    choice = forecast.get('ventilation', {})
+    start, end = number(choice.get('start')), number(choice.get('end'))
+    if (enabled and actual == 0 and now >= lease_end(lease, now) and choice.get('committable')
+            and choice.get('mode') == 0 and start is not None and end is not None
+            and 0 <= now - start <= 180 and end == start + PERIOD):
+        return end
+    return None
+
+
 @dataclass(frozen=True)
 class Run:
     end: float
@@ -237,71 +247,51 @@ def equivalent(candidate, baseline):
             and tail['water'] >= normal['water'] - .5)
 
 
-def choose(candidates, price_exposure):
-    baseline = candidates[0]['plan']
-    cost = selection_key(baseline)[2]
-    choices = [(cost, 0)]
-    for mode, info in candidates.items():
-        if mode == 0 or info.get('plan') is None or not info.get('confident'):
-            continue
-        plan = info['plan']
-        other_cost = selection_key(plan)[2]
-        # Allow an uncertainty margin for the fan-power estimate and for
-        # scatter between comparable runs.
-        margin = max(.10, price_exposure * .025, abs(cost) * max(.025, info['spread'] / 2))
-        info['saving'] = cost - other_cost
-        info['margin'] = margin
-        info['equivalent'] = equivalent(plan, baseline)
-        if info['equivalent'] and info['saving'] > margin:
-            choices.append((other_cost, mode))
-    return min(choices)[1]
-
-
 def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate, budget):
-    """Compare a four-hour preset, then simulate recovery on Normal."""
-    mode = context['active_mode']
+    """Simulate complete preset sequences and retain a small, diverse set of continuations."""
+    active = context['active_mode']
     until = context['until']
     start = max(now, earliest, until)
+    horizon = slots[-1]['end']
+    starts = [start + i * PERIOD for i in range(max(0, int((horizon - start + 1e-6) // PERIOD)))]
     end = start + PERIOD
-    options = context['options']
-    reference_hz = model['frequency_reference_hz']
     inlet = context['inlet']
     inlet_offset = inlet - context['room']
-    # The existing fitted loss already contains ventilation. Use typical
-    # airflow in the capacity history as its reference until it is re-fitted.
+    # The fitted building loss already includes some ventilation.
     known_flows = [row['flow'] for row in context['capacity_samples']]
     reference_flow = median(known_flows) if known_flows else NORMAL_FLOW
-    fan_max_kw = options.get('ventilation_fan_power_w', 140.) / 1000
-    assessment = {'mode': 0, 'active_mode': mode, 'start': start, 'end': end,
-                  'native_expires_at': until or None, 'candidates': []}
-    boundaries = (until, start, end)
-    original = list(split_slots(slots, *boundaries))
+    fan_max_kw = context['options'].get('ventilation_fan_power_w', 140.) / 1000
+    reference_hz = model['frequency_reference_hz']
+    assessment = {'mode': 0, 'active_mode': active, 'start': start, 'end': end,
+                  'native_expires_at': until if active and until else None,
+                  'committable': False, 'candidates': []}
+    original = list(split_slots(slots, until, *starts, start + len(starts) * PERIOD))
+    caps = [air_limit(idx, flow) for idx, (_, flow) in enumerate(PRESETS)]
+    observed = [[] for _ in PRESETS]
+    for run in context['runs']:
+        observed[int(run.mode)].append(run)
 
-    def scenario(candidate, source):
-        rows, profiles = [], []
+    def preset_slots(idx, source):
+        if not source:
+            return [], []
+        percent, flow = PRESETS[idx]
+        cap = caps[idx]
+        if cap is None or cap < min_hz:
+            return None, []
+        rows, fits = [], []
         for slot in source:
-            inside = start <= slot['start'] < end
-            idx = mode if slot['start'] < until else candidate if inside else 0
-            pct, nominal_flow = PRESETS[idx]
             supply = max(24., min(55., context['supply'] + .8 * (context['outside'] - slot['outdoor'])))
-            fit = profile(context['runs'], idx, slot['outdoor'], supply, inlet, now)
-            flow = nominal_flow
-            cap = air_limit(idx, flow)
-            if cap is None or cap < min_hz:
-                return None, []
-            default_heat = slot['sustained_heat_kw'] * cap / context['actual_max_hz']
+            fit = profile(observed[idx], idx, slot['outdoor'], supply, inlet, now)
             heating = fit['recovery_per_hz']
             duty = 1.
             if heating is not None:
                 duty = max(.45, 1. - fit['defrost'])
-                # Heat recovered from the air changes with load through Hz.
-                # Both heat and compressor electricity are averaged over defrost.
                 electrical_per_hz = .0161 + .000208 * (supply + 1.5 - 45)
                 output = (heating + electrical_per_hz) * cap * duty
             else:
-                output = default_heat
+                output = slot['sustained_heat_kw'] * cap / context['actual_max_hz']
             row = {**slot, 'ventilation_mode': idx, 'ventilation_airflow_m3h': flow,
-                   'ventilation_fan_kw': .025 + max(0., fan_max_kw - .025) * (pct / 100)**3,
+                   'ventilation_fan_kw': .025 + max(0., fan_max_kw - .025) * (percent / 100)**3,
                    'ventilation_loss_delta': AIR_HEAT * (flow - reference_flow),
                    'ventilation_inlet_offset': inlet_offset, 'ventilation_max_hz': cap,
                    'ventilation_duty': duty, 'sustained_heat_kw': max(.1, output),
@@ -310,38 +300,160 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
                 electrical_per_hz = .0161 + .000208 * (model.get('dhw_supply_c', 55.) - 45)
                 row['ventilation_dhw_heat_kw'] = (fit['dhw_per_hz'] + electrical_per_hz) * reference_hz
             rows.append(row)
-            if inside:
-                profiles.append(fit)
-        return rows, profiles
+            fits.append(fit)
+        return rows, fits
 
-    normal, _ = scenario(0, original)
-    if normal is None:
-        return slots, {**assessment, 'reason': 'Normal capacity cannot be estimated'}
-    if start > now + 18*60 or slots[-1]['end'] < end:
-        return normal, {**assessment, 'reason': 'Current four-hour preset is active' if until > now else
-                        'A complete four-hour price and weather window is unavailable'}
-    comparison_end = min(slots[-1]['end'], end + 7200)
-    short = [s for s in split_slots(original, comparison_end) if s['end'] <= comparison_end + 1e-6]
-    candidates = {}
+    head = [s for s in original if s['start'] < start]
+    head_slots, _ = preset_slots(active, [s for s in head if s['start'] < until])
+    bridge, _ = preset_slots(0, [s for s in head if s['start'] >= until])
+    tail, _ = preset_slots(0, [s for s in original if s['start'] >= start + len(starts) * PERIOD])
+    if any(part is None for part in (head_slots, bridge, tail)):
+        return slots, {**assessment, 'reason': 'Normal or active preset capacity cannot be estimated'}
+
+    variants, info, prices = [], [], []
+    for begin in starts:
+        block = [s for s in original if begin <= s['start'] < begin + PERIOD]
+        rows, options = {}, {}
+        for idx, (percent, flow) in enumerate(PRESETS):
+            rows[idx], fits = preset_slots(idx, block)
+            spread = max((fit['spread'] for fit in fits), default=1.)
+            options[idx] = {'mode': idx, 'fan_percent': percent, 'flow_m3h': flow,
+                            'samples': min((fit['samples'] for fit in fits), default=0),
+                            'confident': bool(fits) and spread <= .25
+                            and all(fit['recovery_per_hz'] is not None for fit in fits), 'spread': spread}
+        if rows[0] is None:
+            return slots, {**assessment, 'reason': 'Normal capacity cannot be estimated'}
+        variants.append(rows)
+        info.append(options)
+        prices.append(sum(abs(s['price']) * s['dt'] for s in block))
+
+    def scenario(modes):
+        return [*head_slots, *bridge,
+                *(slot for idx, mode in enumerate(modes) for slot in variants[idx][mode]), *tail]
+
+    def display(modes):
+        blocks = []
+        if head_slots:
+            blocks.append({'start': now, 'end': head_slots[-1]['end'], 'mode': active, 'committed': True})
+        if bridge:
+            blocks.append({'start': bridge[0]['start'], 'end': bridge[-1]['end'], 'mode': 0, 'committed': False})
+        for begin, mode in zip(starts, modes):
+            blocks.append({'start': begin, 'end': begin + PERIOD, 'mode': mode, 'committed': False})
+        if tail:
+            blocks.append({'start': tail[0]['start'], 'end': horizon, 'mode': 0, 'committed': False})
+        return [{**block, 'fan_percent': PRESETS[block['mode']][0]} for block in blocks]
+
+    normal = (0,) * len(starts)
+    if not starts:
+        return scenario(normal), {**assessment, 'blocks': display(normal),
+                                  'reason': 'A complete four-hour price and weather window is unavailable'}
+
+    plans = {}
+    limited = False
+
+    def test(modes):
+        nonlocal limited
+        if modes not in plans:
+            if budget.remaining() <= 3.:
+                limited = True
+                return
+            plan = evaluate(scenario(modes), budget)
+            if plan.get('planning', {}).get('search_limited'):
+                limited = True
+                return
+            plans[modes] = plan
+
+    # First compare every preset over the full horizon with Normal thereafter.
+    # Later rounds vary one more block, retaining a Normal-first branch and
+    # other low-cost paths that leave different amounts of stored heat.
     for idx in range(len(PRESETS)):
-        rows, fits = scenario(idx, short)
-        qualified = bool(fits) and all(f['recovery_per_hz'] is not None for f in fits)
-        spread = max((f['spread'] for f in fits), default=1.)
-        info = {'mode': idx, 'fan_percent': PRESETS[idx][0], 'flow_m3h': PRESETS[idx][1],
-                'samples': min((f['samples'] for f in fits), default=0),
-                'confident': qualified and spread <= .25, 'spread': spread}
-        if rows is not None and budget.remaining() > 3.:
-            info['plan'] = evaluate(rows, budget)
-            info['cost'] = info['plan']['model_cost']
-            if info['plan'].get('planning', {}).get('search_limited'):
-                info['confident'] = False
-        candidates[idx] = info
-    exposure = sum(abs(s['price']) * s['dt'] for s in short if start <= s['start'] < end)
-    best = choose(candidates, exposure) if candidates[0].get('plan') and candidates[0]['confident'] else 0
-    assessment.update(mode=best, candidates=[{k: v for k, v in r.items() if k != 'plan'} for r in candidates.values()],
-                      reason='Lower modelled electricity cost at equivalent comfort' if best else
+        if variants[0][idx] is not None:
+            test((idx, *normal[1:]))
+    roots_compared = all(variants[0][idx] is None or (idx, *normal[1:]) in plans
+                         for idx in range(len(PRESETS)))
+    beam = [modes for modes in plans if modes[0] == 0 or
+            (info[0][0]['confident'] and info[0][modes[0]]['confident'])]
+    base_loss = model.get('building_heat_loss', {}).get('effective_heat_loss_kw_per_k',
+                                                        model.get('heat_loss_kw_per_k', .1))
+
+    def shortlist(depth):
+        # Screen later branches with a cheap steady-load estimate, then use
+        # the full room, DHW and compressor simulation to score their paths.
+        def steady_cost(idx):
+            cost = 0.
+            for row in variants[depth][idx]:
+                lift = max(0., context['room'] - row['outdoor'])
+                loss = base_loss * lift + row['ventilation_loss_delta'] * (lift + inlet_offset)
+                load = max(0., loss - model.get('internal_gain_kw', 0.))
+                capacity = row['sustained_heat_kw']
+                power = .015 * row['ventilation_max_hz'] * row['ventilation_duty']
+                energy = row['ventilation_fan_kw'] + power * min(1., load/capacity) + max(0., load-capacity)
+                cost += row['dt'] * row['price'] * energy
+            return cost
+
+        capable = (idx for idx in range(1, len(PRESETS)) if info[depth][idx]['confident'])
+        return sorted(capable, key=steady_cost)[:2] if info[depth][0]['confident'] else []
+
+    for depth in range(1, len(starts)):
+        if limited or not beam:
+            break
+        limits = plan_limits([plans[key] for key in beam], model)
+        pool = sorted(beam, key=lambda key: selection_key(plans[key], limits))
+        retained = [next(key for key in pool if key[0] == 0)]
+        alternative = next((key for key in pool if key[0]), None)
+        if alternative is not None:
+            retained.append(alternative)
+        retained.extend([key for key in pool if key not in retained][:3-len(retained)])
+        beam = retained.copy()
+        for idx in shortlist(depth):
+            for modes in retained:
+                proposal = (*modes[:depth], idx, *modes[depth+1:])
+                test(proposal)
+                if proposal in plans:
+                    beam.append(proposal)
+            if limited:
+                break
+
+    # Compare the immediate choice with the best reachable continuation that
+    # leaves the first block on Normal, rather than assuming Normal forever.
+    selected = normal
+    baseline = plans.get(normal)
+    normal_first = normal
+    if baseline is not None:
+        equivalent_normal = [key for key, plan in plans.items() if key[0] == 0 and equivalent(plan, baseline)]
+        if equivalent_normal:
+            normal_first = min(equivalent_normal, key=lambda key: selection_key(plans[key])[2])
+        baseline = plans[normal_first]
+        selected = normal_first
+    stats = [dict(row) for row in info[0].values()]
+    if baseline is not None:
+        base_cost = selection_key(baseline)[2]
+        stats[0].update(cost=baseline['model_cost'], sequence=list(normal_first))
+        viable = []
+        for idx in range(1, len(PRESETS)):
+            paths = [key for key in plans if key[0] == idx]
+            if not paths:
+                continue
+            comparable = [key for key in paths if equivalent(plans[key], baseline)]
+            path = min(comparable or paths, key=lambda key: selection_key(plans[key])[2])
+            plan = plans[path]
+            changed = [i for i, mode in enumerate(path) if mode != normal_first[i]]
+            spread = max((info[i][path[i]]['spread'] for i in changed if path[i]), default=0.)
+            exposure = sum(prices[i] for i in changed)
+            total_exposure = sum(prices)
+            cost_share = abs(base_cost) * exposure / total_exposure if total_exposure else 0.
+            margin = max(.10, exposure * .025, cost_share * max(.025, spread / 2))
+            score = selection_key(plan)[2]
+            saving = base_cost - score
+            stats[idx].update(cost=plan['model_cost'], sequence=list(path), equivalent=bool(comparable),
+                              saving=saving, margin=margin)
+            if (roots_compared and info[0][0]['confident'] and info[0][idx]['confident']
+                    and comparable and saving > margin):
+                viable.append((score, path))
+        if viable:
+            selected = min(viable)[1]
+    assessment.update(mode=selected[0], committable=True, blocks=display(selected), candidates=stats,
+                      evaluated_sequences=len(plans), search_limited=limited,
+                      reason='Lower modelled electricity cost at equivalent comfort' if selected[0] else
                       'Normal is the lowest confident option')
-    if best:
-        selected, _ = scenario(best, original)
-        return selected, assessment
-    return normal, assessment
+    return scenario(selected), assessment

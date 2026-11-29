@@ -32,7 +32,7 @@ The older register catalog supplies IDs for BT6, BT7, BT14, BT17, BT61 and BT62.
 
 ## Direction and animation
 
-- Air: inlet duct → evaporator air side → outlet duct. BT21 and its value stay outside the refrigerant loop.
+- Air: inlet duct → evaporator air side → BT21 → GQ2 exhaust fan → outside. GQ2 shows the reported fan speed in percent.
 - Refrigerant: evaporator → compressor → condenser → expansion valve → evaporator.
 - Common water supply: condenser → BT12 → immersion heater (EB1) → BT63 → QN10 → selected heating or tank-coil branch → common return → BT3 → condenser.
 - The heating branch includes a simplified buffer before BT61. BT62 marks its return. BT6/BT7 measure stored tank water, not the primary-water coil.

@@ -12,6 +12,12 @@ try {
   assert.equal(await card.getByText('Smart control · planned').count(),0);
   assert.equal(await card.locator('[data-component="buffer"]').count(),0);
   assert.equal(await card.locator('[data-component="circulation-pump"]').count(),2);
+  assert.deepEqual(await card.locator('[data-reading="fan_speed"]').allTextContents(),['78 %','78 %']);
+  await card.evaluate(c=>{
+    window.demoHass.states['sensor.demo_fan_speed']={state:'92',attributes:{unit_of_measurement:'%'}};
+    c.hass=window.demoHass;
+  });
+  assert.deepEqual(await card.locator('[data-reading="fan_speed"]').allTextContents(),['92 %','92 %']);
   assert.equal(await card.locator('[data-shower] path').count(),0);
   assert.match(await card.locator('.landscape [data-reading="degree_minutes"]').textContent(),/-284/);
   assert.match(await card.locator('.landscape [data-reading="system_status"]').textContent(),/Heating/);
@@ -31,20 +37,23 @@ try {
     const samePort=name=>{const p=path(name).getPointAtLength(0);return p.x===+port.getAttribute('cx')&&p.y===+port.getAttribute('cy');};
     const outlet=svg.querySelector('[data-sensor="BT21"]').getBBox();
     const refLeft=path('refrigerant-suction').getPointAtLength(0).x;
-    const result={sensors:[...svg.querySelectorAll('[data-sensor]')].map(e=>e.dataset.sensor),outletOutside:outlet.x+outlet.width<refLeft,bt21OnAir:onPath(path('air-outlet'),dot('BT21'))<3,bt15OnLiquid:onPath(path('refrigerant-liquid'),dot('BT15'))<3,bt63OnCommon:onPath(path('water-common-supply'),dot('BT63'))<3,commonHasHeater:insideHeater(path('water-common-supply')),branchesAfterHeater:['water-heating-supply','water-dhw-supply'].every(name=>samePort(name)&&!insideHeater(path(name)))};
+    const fan=svg.querySelector('[data-component="exhaust-fan"] > circle');
+    const fanPoint={x:+fan.getAttribute('cx'),y:+fan.getAttribute('cy')};
+    const result={sensors:[...svg.querySelectorAll('[data-sensor]')].map(e=>e.dataset.sensor),outletOutside:outlet.x+outlet.width<refLeft,bt21OnAir:onPath(path('air-outlet'),dot('BT21'))<3,fanOnOutlet:onPath(path('air-outlet'),fanPoint)<3&&fanPoint.y>dot('BT21').y,bt15OnLiquid:onPath(path('refrigerant-liquid'),dot('BT15'))<3,bt63OnCommon:onPath(path('water-common-supply'),dot('BT63'))<3,commonHasHeater:insideHeater(path('water-common-supply')),branchesAfterHeater:['water-heating-supply','water-dhw-supply'].every(name=>samePort(name)&&!insideHeater(path(name)))};
     svg.style.display=previous;return result;
   }));
   for(const t of topology) {
     assert.deepEqual(t.sensors.slice().sort(),['BT1','C1','C2','BT3','BT6','BT7','BT12','BT14','BT15','BT16','BT17','BT20','BT21','BT61','BT62','BT63'].sort());
-    for(const key of ['outletOutside','bt21OnAir','bt15OnLiquid','bt63OnCommon','commonHasHeater','branchesAfterHeater']) assert.equal(t[key],true,key);
+    for(const key of ['outletOutside','bt21OnAir','fanOnOutlet','bt15OnLiquid','bt63OnCommon','commonHasHeater','branchesAfterHeater']) assert.equal(t[key],true,key);
   }
   const headerMappings=await page.evaluate(async()=>{
     const {discoverEntities}=await import('/dist/nibe-f750-card.js');
-    return discoverEntities(['sensor.vp_degree_minutes_2','sensor.vp_status','select.vp_set_max_electrical_add'].map(entity_id=>({entity_id,platform:'myuplink',device_id:'pump',unique_id:entity_id})),'pump').entities;
+    return discoverEntities(['sensor.vp_degree_minutes_2','sensor.vp_status','select.vp_set_max_electrical_add','sensor.vp_exhaust_air_fan_speed'].map(entity_id=>({entity_id,platform:'myuplink',device_id:'pump',unique_id:entity_id})),'pump').entities;
   });
   assert.equal(headerMappings.degree_minutes,'sensor.vp_degree_minutes_2');
   assert.equal(headerMappings.system_status,'sensor.vp_status');
   assert.equal(headerMappings.heater_limit,'select.vp_set_max_electrical_add');
+  assert.equal(headerMappings.fan_speed,'sensor.vp_exhaust_air_fan_speed');
   const extraSensors=await page.evaluate(async()=>{
     const {discoverEntities}=await import('/dist/nibe-f750-card.js');
     const entries=[['charge','40014'],['gas','40018'],['suction','40022'],['heating_out','40047'],['heating_back','40048']].map(([name,id])=>({platform:'myuplink',device_id:'pump',entity_id:`sensor.${name}`,unique_id:`cloud-${id}`}));

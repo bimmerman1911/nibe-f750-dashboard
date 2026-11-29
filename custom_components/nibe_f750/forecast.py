@@ -177,7 +177,7 @@ class Predictor:
                     def compare(rows, comparison_budget):
                         return replay_plan(rows, states, now, model, response, min_hz, upper,
                                            self.command_not_before, comparison_budget, response.get('emitter'),
-                                           width=2, strategy='flex')
+                                           width=1, strategy='flex')
                     ventilation_context = {**context, 'inlet': inlet, 'room': room, 'outside': measured,
                                            'supply': current_supply or 35., 'actual_max_hz': max_hz,
                                            'capacity_samples': samples}

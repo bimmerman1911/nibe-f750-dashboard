@@ -57,7 +57,7 @@ class VentilationTests(TestCase):
             compared.append(mode)
             self.assertEqual(rows[-1]['ventilation_mode'], 0)
             self.assertEqual(sum(row['dt'] for row in rows if row['ventilation_mode'] == mode),
-                             4. if mode else 6.)
+                             4. if mode else 7.)
             return dict(model=MODEL, model_cost=[10., 8., 9., 9.97, 4.][mode], inline_kwh=0.,
                         constraint_violation_score=0., morning_shortfall=0.,
                         steps=[dict(room1=20., room2=20., water=40. if mode == 1 else 47.)])
@@ -70,10 +70,49 @@ class VentilationTests(TestCase):
         self.assertEqual(selected[0]['ventilation_mode'], 2)
         self.assertAlmostEqual(selected[0]['ventilation_loss_delta'], .00034 * (191.8 - 171.9))
         self.assertEqual(selected[-1]['ventilation_mode'], 0)
+        def same_cost(rows, _budget):
+            self.assertTrue(all(row['ventilation_mode'] == 2 for row in rows[:8]))
+            return {'model': MODEL, 'model_cost': 10., 'inline_kwh': 0.,
+                    'constraint_violation_score': 0., 'morning_shortfall': 0.,
+                    'steps': [dict(room1=20., room2=20., water=47.)]}
+
         active, assessment = fan.plan_slots(slots, {**context, 'active_mode': 2, 'until': NOW + 7200},
-            NOW, NOW, {**MODEL, 'frequency_reference_hz': 84.}, 20., lambda *_: 70., evaluate, budget)
+            NOW, NOW, {**MODEL, 'frequency_reference_hz': 84.}, 20., lambda *_: 70., same_cost, budget)
         self.assertEqual(assessment['mode'], 0)
         self.assertEqual([row['ventilation_mode'] for row in active[:9]], [2]*8+[0])
+        self.assertTrue(assessment['blocks'][0]['committed'])
+
+    def test_later_blocks_change_the_first_choice_and_keep_the_partial_tail_normal(self):
+        slots = [{**row, 'outdoor': 0., 'sustained_heat_kw': 2., 'capacity_source': 'fixture'}
+                 for row in timeline(count=96)]
+        slots = [*slots[:-1], {**slots[-1], 'end': slots[-1]['end'] - 300, 'dt': 1/6}]
+        context = dict(active_mode=0, until=0., options={}, inlet=20., room=20., supply=35., outside=0.,
+                       actual_max_hz=70., capacity_samples=[],
+                       runs=[run for mode in (0, 2) for run in performance(mode)])
+        sequences = set()
+
+        def evaluate(rows, _budget):
+            modes = tuple(rows[i]['ventilation_mode'] for i in range(0, 80, 16))
+            sequences.add(modes)
+            # A higher speed in the first block only saves money when paired
+            # with the other high-speed periods further into the forecast.
+            cost = 20. + .3*modes[0] - sum(modes[1:])
+            if all(mode == 2 for mode in modes):
+                cost -= 5.
+            return dict(model=MODEL, model_cost=cost, inline_kwh=0.,
+                        constraint_violation_score=0., morning_shortfall=0.,
+                        steps=[dict(room1=20., room2=20., water=47.)])
+
+        selected, assessment = fan.plan_slots(slots, context, NOW, NOW, {**MODEL, 'frequency_reference_hz': 84.},
+            20., lambda *_: 70., evaluate, SimpleNamespace(remaining=lambda: 20.))
+        self.assertTrue(all((idx, 0, 0, 0, 0) in sequences for idx in range(5)))
+        self.assertIn((2, 2, 2, 2, 2), sequences)
+        self.assertEqual(assessment['mode'], 2)
+        self.assertEqual(assessment['candidates'][0]['sequence'], [0, 2, 2, 2, 2])
+        self.assertEqual([block['mode'] for block in assessment['blocks']], [2]*5+[0])
+        self.assertEqual(assessment['blocks'][-1]['end'], slots[-1]['end'])
+        self.assertEqual([row['ventilation_mode'] for row in selected], [2]*80+[0]*16)
+        self.assertLess(len(sequences), 65)
 
     def test_joint_accounts_for_fan_electricity_even_when_coasting(self):
         rows = [{**row, 'price': 1., 'ventilation_max_hz': 64.} for row in timeline(count=8)]
@@ -96,6 +135,14 @@ class VentilationTests(TestCase):
         self.assertIsNone(fan.requested_mode(0, expiry, lease, forecast, False))
         self.assertIsNone(fan.requested_mode(3, expiry + 180, lease, forecast, True))
         self.assertIsNone(fan.requested_mode(0, expiry, lease, {'ventilation': {'mode': 0}}, True))
+
+    def test_normal_is_committed_locally_at_the_boundary(self):
+        forecast = {'ventilation': {'mode': 0, 'start': NOW, 'end': NOW + fan.PERIOD, 'committable': True,
+                                    'blocks': [{'mode': 0, 'start': NOW}, {'mode': 2, 'start': NOW + fan.PERIOD}]}}
+        self.assertIsNone(fan.normal_commitment(0, NOW - 60, {}, forecast, True))
+        self.assertIsNone(fan.normal_commitment(0, NOW, {}, forecast, False))
+        self.assertEqual(fan.normal_commitment(0, NOW, {}, forecast, True), NOW + fan.PERIOD)
+        self.assertIsNone(fan.requested_mode(0, NOW + fan.PERIOD, {}, forecast, True))
 
 
 class DispatchTests(IsolatedAsyncioTestCase):

@@ -23,11 +23,11 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
-## Four-hour ventilation optimisation — v0.36.0
+## Four-hour ventilation optimisation — v0.37.0
 
 Confirm the F750's existing fan percentages for modes 0–4 are **78%, 68%, 85%, 92%, 98%**, and set their temporary return times to **four hours** in menu **1.9.6**. Then enable **Optimise four-hour ventilation presets** in the integration options. Smart Control sends preset IDs through `myuplink.set_datapoint` (datapoint 47260) using the device associated with its fan-speed sensor. It shares the existing cloud-write budget and uses the F750's timer for native return to Normal.
 
-At a decision, the planner compares all five presets over four hours, with up to two additional hours at Normal to check displaced heating. Electricity includes the modulating compressor, fan, hot-water heating and available inline heat. The model uses the BS1 curve for forecast airflow and adjusts the building's fitted heat loss for the difference from typical historical airflow. It learns sensible recovery per compressor Hz and defrost time from comparable operating runs and uses a cubic fan estimate configurable in the integration options. A temporary preset needs sufficient evidence of savings at comparable room and hot-water comfort. Otherwise the pump stays at Normal while data accumulates. Diagnostics show the estimates and sample coverage for each preset.
+The planner compares all five presets for the next decision and a bounded set of sequences across the full price and weather horizon, up to 24 hours. Only the next four-hour speed is confirmed at its boundary. Later blocks are provisional, and any final partial block uses Normal. Electricity includes the modulating compressor, fan, hot-water heating and available inline heat. The model uses the BS1 curve for forecast airflow and adjusts the building's fitted heat loss for the difference from typical historical airflow. It learns sensible recovery per compressor Hz and defrost time from comparable operating runs and uses a cubic fan estimate configurable in the integration options. A temporary preset needs sufficient evidence of savings at comparable room and hot-water comfort. Home Assistant diagnostics show the forecast blocks and sample coverage. The circuit diagram shows the live GQ2 fan percentage on the discharge-air duct.
 
 ## Provisional compressor output — v0.34.4
 

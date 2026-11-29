@@ -10,13 +10,13 @@ const readings = {
   electrical_power: ['Electrical input', 'kW'], cop: ['COP', ''], electricity_price: ['Electricity price', ''],
   operation: ['Operating mode', ''], compressor_status: ['Compressor status', ''], shower_minutes: ['Shower time', 'min'],
   condenser_water_out: ['Condenser water outlet', '°C'], air_flow: ['Extract airflow', ''],
-  reference_air_flow: ['Reference airflow', ''], pump_speed: ['GP1 speed', '%'],
+  reference_air_flow: ['Reference airflow', ''], pump_speed: ['GP1 speed', '%'], fan_speed: ['Exhaust fan speed', '%'],
   hot_water_charge: ['Hot water control', '°C'], hot_gas: ['Hot gas', '°C'], suction: ['Suction gas', '°C'],
   heating_supply: ['Heating supply after buffer', '°C'], heating_return: ['Heating return after buffer', '°C'], heater_out: ['Water after immersion heater', '°C'],
 };
 // F750 parameter IDs; myUplink unique IDs are `${device_id}-${parameter_id}`.
 // References and compatibility notes: docs/discovery.md.
-const points = {degree_minutes:[],system_status:[],heater_limit:[],pump_speed:[],outdoor:['40004'],room:['40033'],hot_water:['40013'],supply:['40008'],return:['40012'],exhaust_air:['40025'],leaving_air:['40026'],evaporator:['40020'],condenser:['40019'],compressor_frequency:['43136'],heater_power:['43084'],operation:['49994'],compressor_status:['43427','43435'],shower_minutes:[],condenser_water_out:['40017'],air_flow:['40050'],reference_air_flow:['43124'],hot_water_charge:['40014'],hot_gas:['40018'],suction:['40022'],heating_supply:['40047'],heating_return:['40048'],heater_out:[]};
+const points = {degree_minutes:[],system_status:[],heater_limit:[],pump_speed:[],fan_speed:['43108'],outdoor:['40004'],room:['40033'],hot_water:['40013'],supply:['40008'],return:['40012'],exhaust_air:['40025'],leaving_air:['40026'],evaporator:['40020'],condenser:['40019'],compressor_frequency:['43136'],heater_power:['43084'],operation:['49994'],compressor_status:['43427','43435'],shower_minutes:[],condenser_water_out:['40017'],air_flow:['40050'],reference_air_flow:['43124'],hot_water_charge:['40014'],hot_gas:['40018'],suction:['40022'],heating_supply:['40047'],heating_return:['40048'],heater_out:[]};
 // API names can vary from the older F-series register catalog. Match only
 // explicit measurement names/BT designations, scoped to the selected device.
 const aliases = {
@@ -24,6 +24,7 @@ const aliases = {
   system_status:[/^(?:vp )?status$/],
   heater_limit:[/(?:^| )(?:set )?max(?:imum)? (?:electrical add|electrical addition|inline heater power)$/],
   pump_speed: [/(?:^| )speed heating medium pump 1$/, /(?:^| )heating medium pump (?:1 |gp1 )?speed$/, /(?:^| )gp1 speed$/],
+  fan_speed: [/(?:^| )exhaust air fan speed$/, /(?:^| )fan speed exhaust air$/, /(?:^| )gq2 (?:fan )?speed$/],
   outdoor: [/(?:^| )outdoor temperature(?: bt1)?$/, /(?:^| )bt1(?: outdoor temperature)?$/],
   room: [/(?:^| )(?:room|indoor) temperature(?: bt50)?$/, /(?:^| )bt50(?: room temp(?:erature)?(?: s1)?)?$/],
   hot_water: [/(?:^| )hot water (?:top|temperature top)(?: bt7)?$/, /(?:^| )bt7(?: hw top)?$/],
@@ -279,6 +280,13 @@ export class NibeF750Card extends HTMLElement {
     const valve=(x,y)=>`<g data-component="diverter"><title>QN10 · changeover valve, heating or DHW</title><circle class="node" cx="${x}" cy="${y}" r="9"/><text class="sensor-code" x="${x-14}" y="${y+32}">QN10</text></g>`;
     const radiator=(x,y)=>`<rect class="node" x="${x-40}" y="${y}" width="80" height="50" rx="9"/><path d="M${x-26} ${y+10}V${y+40}M${x-13} ${y+10}V${y+40}M${x} ${y+10}V${y+40}M${x+13} ${y+10}V${y+40}M${x+26} ${y+10}V${y+40}" stroke="#dd8051" stroke-width="3"/>`;
     const pump=(x,y,angle,tx,ty)=>`<g data-component="circulation-pump"><title>GP1 · heating-medium pump on the common return to the condenser</title><circle class="node" cx="${x}" cy="${y}" r="14"/><path d="M-7 -8L9 0L-7 8Z" fill="#5a96bf" transform="translate(${x} ${y}) rotate(${angle})"/><text x="${tx}" y="${ty}" text-anchor="middle">${this.value('pump_speed')} %</text></g>`;
+    const fan=(x,y)=>{
+      const value=Number(this.state('fan_speed')?.state);
+      const speed=this.available(this.state('fan_speed')) && Number.isFinite(value) && value>=0 && value<=100
+        ? `${this.value('fan_speed')} %` : '—';
+      const blades=[0,120,240].map(angle=>`<path d="M0 -2C-5 -3 -5 -9 0 -9C3 -9 3 -5 1 -2Z" transform="rotate(${angle})"/>`).join('');
+      return `<g data-component="exhaust-fan"><title>GQ2 · exhaust fan on the discharge duct after the evaporator</title><circle class="node" cx="${x}" cy="${y}" r="12"/><g transform="translate(${x} ${y})" fill="#3988c2">${blades}<circle r="1.8"/></g><text x="${x+18}" y="${y+4}" data-reading="fan_speed">${speed}</text></g>`;
+    };
     const shell=portrait?'0 -65 400 1335':'0 -65 1160 620';
     const desc='BT20 inlet air and BT21 outlet air are on the air duct. BT14 hot gas, BT17 suction, BT15 liquid line and BT16 evaporator are on the refrigerant side. BT12 is before the common heater; BT63 is after it and before QN10. BT61 and BT62 are on the heating circuit after the buffer. BT7 and BT6 are tank sensors. Arrows show normal flow; motion is illustrative, not measured flow.';
     return `<svg class="${portrait?'portrait':'landscape'}" viewBox="${shell}" role="img" aria-labelledby="${prefix}-title ${prefix}-desc"><title id="${prefix}-title">Combined F750 refrigerant and hydraulic circuits</title><desc id="${prefix}-desc">${desc}</desc>${this.ambientDeck(portrait)}<g transform="translate(0 ${portrait?160:0})">${portrait?`
@@ -288,13 +296,14 @@ export class NibeF750Card extends HTMLElement {
       ${pipe('refrigerant-liquid','M170 400H100V365','ref-high',a.refrigerant)}
       ${pipe('refrigerant-evaporator','M100 335V270','ref-low',a.refrigerant)}
       ${pipe('air-inlet','M30 100V230H70','air-in',a.air)}
-      ${pipe('air-outlet','M70 250H30V350','air-out',a.air)}
-      ${arrow(30,205,90,'air-in')}${arrow(30,338,90,'air-out')}${arrow(310,130,0,'ref-high')}${arrow(100,295,-90,'ref-low')}
+      ${pipe('air-outlet','M70 250H30V369','air-out',a.air)}
+      ${arrow(30,205,90,'air-in')}${arrow(30,330,90,'air-out')}${arrow(310,130,0,'ref-high')}${arrow(100,295,-90,'ref-low')}
       <rect class="node" x="70" y="210" width="60" height="60" rx="12"/><path d="M80 220L91 232L80 244L91 258M120 220L109 232L120 244L109 258" fill="none" stroke="#67aaa6" stroke-width="2"/>
       ${compressor(220,130)}<path class="node" d="M89 335L111 365V335L89 365Z"/>
       <rect class="node" x="170" y="375" width="80" height="80" rx="12"/><path d="M170 400H250" stroke="#9171ba" stroke-width="5"/><path d="M170 432H250" stroke="#dd8051" stroke-width="5"/><path d="M178 413L190 421L202 413L214 421L226 413L240 421" fill="none" stroke="#b5c8d1" stroke-width="2"/>
       ${sensor('BT20','exhaust_air',30,155,8,65)}
       ${sensor('BT21','leaving_air',30,310,8,380)}
+      ${fan(30,352)}
       ${sensor('BT17','suction',150,130,140,70)}
       ${sensor('BT14','hot_gas',300,130,350,70,'end')}
       ${sensor('BT16','evaporator',100,240,160,235)}<text x="160" y="285" class="energy">Q = ${this.heatValue('qEvaporator')}</text>
@@ -322,12 +331,13 @@ export class NibeF750Card extends HTMLElement {
       ${pipe('refrigerant-discharge','M345 130H466V220','ref-high',a.refrigerant)}
       ${pipe('refrigerant-liquid','M466 300V410H332','ref-high',a.refrigerant)}
       ${pipe('refrigerant-evaporator','M308 410H165V300','ref-low',a.refrigerant)}
-      ${pipe('air-inlet','M65 115V240H120','air-in',a.air)}${pipe('air-outlet','M120 280H55V420','air-out',a.air)}
-      ${arrow(65,210,90,'air-in')}${arrow(55,400,90,'air-out')}${arrow(430,130,0,'ref-high')}${arrow(165,360,-90,'ref-low')}
+      ${pipe('air-inlet','M65 115V240H120','air-in',a.air)}${pipe('air-outlet','M120 280H55V433','air-out',a.air)}
+      ${arrow(65,210,90,'air-in')}${arrow(55,394,90,'air-out')}${arrow(430,130,0,'ref-high')}${arrow(165,360,-90,'ref-low')}
       <rect class="node" x="120" y="220" width="90" height="80" rx="12"/><path d="M132 233L145 247L132 261L145 285M198 233L185 247L198 261L185 285" fill="none" stroke="#67aaa6" stroke-width="2"/>
       ${compressor(320,130)}<path class="node" d="M308 398L332 422V398L308 422Z"/>
       <rect class="node" x="440" y="220" width="104" height="80" rx="12"/><path d="M466 220V300" stroke="#9171ba" stroke-width="5"/><path d="M518 220V300" stroke="#dd8051" stroke-width="5"/><path d="M486 231L498 243L486 255L498 267L486 279L498 290" fill="none" stroke="#b5c8d1" stroke-width="2"/>
       ${sensor('BT20','exhaust_air',65,175,12,95)}${sensor('BT21','leaving_air',55,375,12,455)}
+      ${fan(55,416)}
       ${sensor('BT17','suction',230,130,200,85)}${sensor('BT14','hot_gas',400,130,430,85,'end')}
       ${sensor('BT16','evaporator',165,260,245,250)}<text x="245" y="302" class="energy">Q = ${this.heatValue('qEvaporator')}</text>
       ${sensor('BT15','condenser',466,350,425,345,'end')}${this.copLabel(320,355,a.refrigerant)}
