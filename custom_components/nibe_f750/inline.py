@@ -130,7 +130,8 @@ def compare_windows(slots, baseline, now, earliest, kw, replay, budget, preferre
 
     def cheapest(candidates):
         goals = limits if limits is not None else plan_limits((plan for _, plan in candidates), model)
-        return min(candidates, key=lambda candidate: (selection_key(candidate[1], goals), len(candidate[0])))
+        return min(candidates, key=lambda candidate: (selection_key(candidate[1], goals, baseline.get('heat_balance')),
+                                                       len(candidate[0])))
 
     if preferred is not None:
         windows = [(w['start'], w['end']) for w in preferred['windows']

@@ -23,6 +23,12 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Heat balance across the forecast — v0.39.0
+
+Smart Control first simulates a schedule that uses the F750’s available space-heating capacity while respecting the upper room limit and hot-water reserve. It compares price-driven schedules against that reference across the full forecast. The comparison includes sustained output after defrost, native ramp and write timing, hot-water interruptions, building heat loss and the heat already stored in the house. If the compressor cannot keep up, savings alone cannot justify a deeper or longer shortfall at comparable room and hot-water comfort. The heat-delivery reference is available even if the optional price search reaches its time budget.
+
+When the provisional overnight fit improves the measured heat balance, its paired heat-loss and background-gain estimates are applied together. Home Assistant diagnostics report the estimated heat delivered, net losses and colder-room temperatures for the selected schedule, the capacity reference and an evaluated coast when available. Recent decisions keep these figures for later review.
+
 ## Four-hour ventilation optimisation — v0.37.0
 
 Confirm the F750's existing fan percentages for modes 0–4 are **78%, 68%, 85%, 92%, 98%**, and set their temporary return times to **four hours** in menu **1.9.6**. Then enable **Optimise four-hour ventilation presets** in the integration options. Smart Control sends preset IDs through `myuplink.set_datapoint` (datapoint 47260) using the device associated with its fan-speed sensor. It shares the existing cloud-write budget and uses the F750's timer for native return to Normal.

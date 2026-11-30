@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from .air_limit import FLOW, INLET, airflow
 from .building import BT1, CONDENSER, FREQUENCY, HEARTBEAT, OUTLET, STATUS
-from .economics import Recovery, plan_limits, selection_key
+from .economics import Recovery, plan_limits, room_heat_shortfall, selection_key
 from .engine import PRIORITY, SUPPLY, fresh, number
 
 FAN_SPEED = 'sensor.vp_exhaust_air_fan_speed'
@@ -239,6 +239,9 @@ def equivalent(candidate, baseline):
     limits = plan_limits([baseline], baseline['model'])
     comfort, water = Recovery.from_plan(candidate).misses(limits)
     if max(*comfort, water) > 1e-8:
+        return False
+    if ('heat_balance' in candidate and 'heat_balance' in baseline
+            and room_heat_shortfall(candidate['heat_balance'], baseline['heat_balance']) > 0.):
         return False
     # Require comparable terminal energy so the fan change cannot buy savings
     # by spending heat already stored in the rooms or cylinder.

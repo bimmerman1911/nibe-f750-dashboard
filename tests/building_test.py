@@ -5,7 +5,7 @@ import unittest
 
 from integration_test import load
 from adaptive_test import states_at
-from joint_scenarios_test import joint, readings, timeline, NOW, MODEL
+from joint_scenarios_test import joint, readings, timeline, LimitedBudget, NOW, MODEL
 
 building = load('building')
 
@@ -52,6 +52,20 @@ class BuildingTests(unittest.TestCase):
         plan = joint._search(timeline(count=8, outdoor=-7.), states, NOW,
                             {**MODEL, 'building_heat_loss': result}, width=1, strategy='flex')
         self.assertAlmostEqual(plan['model']['heat_loss_kw_per_k'], .145)
+
+    def test_provisional_gain_and_heat_loss_are_applied_together(self):
+        history = building.BuildingModel('Europe/Stockholm')
+        prior = {'heat_loss_kw_per_k': .32, 'thermal_capacity_kwh_per_k': 20., 'internal_gain_kw': 5.}
+        for day, (lift, change) in enumerate(((22., -.6), (23., -.8), (24., -1.)), 1):
+            energy = .22 * lift * 9 + 20 * change - 2.5 * 9
+            history.nights.append(building.Night(day, 9., lift * 9, energy, change, change))
+        estimate = history.estimate(NOW, prior)
+        self.assertFalse(estimate['validated'])
+        self.assertAlmostEqual(estimate['provisional_heat_loss_kw_per_k'], .22)
+        self.assertAlmostEqual(estimate['provisional_holdout_mae_c'], 0.)
+        plan = joint._search(timeline(count=4), readings(), NOW,
+                             {**MODEL, **prior, 'building_heat_loss': estimate}, width=1, strategy='flex')
+        self.assertEqual(plan['model']['internal_gain_kw'], 2.5)
 
     def test_complete_defrost_cycle_counts_lost_heat_and_ramp(self):
         model = building.BuildingModel('Europe/Stockholm')
@@ -135,6 +149,43 @@ class BuildingTests(unittest.TestCase):
         command = result['commands'][0]
         self.assertTrue(command['protect_heating_capacity'])
         self.assertGreater(command['offset'], -10)
+
+    def test_full_heat_budget_rejects_coasting_that_cannot_be_recovered(self):
+        states = readings(room=19.425, tank=52.)
+        for entity, value in ((joint.ROOM1, 19.55), (joint.ROOM2, 19.30), (joint.C1, -3),
+                              (joint.SUPPLY, 30.8), (joint.REQUIRED, 29.3), (building.DM, -750),
+                              (building.FREQUENCY, 70), (joint.DHW, 'Economy')):
+            states[entity].state = str(value)
+        model = {**MODEL, 'room_min_c': 18.5, 'thermal_capacity_kwh_per_k': 20., 'heat_loss_kw_per_k': .24,
+                 'internal_gain_kw': .5, 'c1_direction': -1, 'c1_changed': NOW - 960}
+        slots = [{**slot, 'sustained_heat_kw': 2.3}
+                 for slot in timeline(count=64, price=lambda i: 4.2 if i < 5 else 1.8)]
+        plan = joint.plan(slots, states, NOW, model)
+        heat = plan['planning']['heat_balance']
+        self.assertGreater(float(states[joint.ROOM2].state), model['room_min_c'] + .6)
+        self.assertGreater(heat['capacity_reference']['net_heat_loss_kwh'], heat['capacity_reference']['delivered_kwh'])
+        self.assertLess(heat['coast']['cost'], heat['selected']['cost'])
+        self.assertGreater(heat['coast']['extra_room_shortfall_c'], .05)
+        self.assertEqual(heat['selected']['extra_room_shortfall_c'], 0.)
+        self.assertEqual(plan['commands'][0]['action'], 'heat')
+        self.assertTrue(all(s['inline_kw'] == 0. for s in plan['steps']))
+        self.assertIn('falls short', plan['message'])
+
+        limited = joint.plan(slots, states, NOW, model, budget=LimitedBudget())
+        self.assertEqual(limited['horizon_end'], slots[-1]['end'])
+        self.assertEqual(limited['commands'][0]['action'], 'heat')
+        self.assertEqual(limited['planning']['selected_strategy'], 'price-aware capacity')
+
+    def test_coasting_remains_available_with_adequate_stored_heat(self):
+        slots = [{**slot, 'sustained_heat_kw': 3.25}
+                 for slot in timeline(count=32, price=lambda i: 4.2 if i < 5 else 1.8, outdoor=5.)]
+        plan = joint.plan(slots, readings(room=19.425, tank=52.), NOW,
+                          {**MODEL, 'room_min_c': 18.5, 'thermal_capacity_kwh_per_k': 20.,
+                           'heat_loss_kw_per_k': .10, 'internal_gain_kw': .5})
+        heat = plan['planning']['heat_balance']
+        self.assertEqual(plan['commands'][0]['action'], 'off')
+        self.assertGreaterEqual(heat['selected']['coldest_room_c'], heat['selected']['comfort_floor_c'])
+        self.assertLess(heat['selected']['cost'], heat['capacity_reference']['cost'])
 
     def test_sensible_heat_uses_sensor_units_and_excludes_defrost(self):
         states = states_at(NOW, room=19., outdoor=-7., q=3.55)

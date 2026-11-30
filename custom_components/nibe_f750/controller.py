@@ -738,7 +738,9 @@ class Controller:
                 self.predictor.last_refresh=None
 
     def _record_decision(self, now, attempts, states):
+        heat_balance = self.forecast.get('planning', {}).get('heat_balance')
         self.decision_log=(self.decision_log+[{'time':now,'control':dict(self.control),
             'targets':self.targets[:],'attempts':attempts,
+            **({'heat_balance': heat_balance} if heat_balance else {}),
             'rooms':[states[e].state if e in states else None for e in
                 ('sensor.ovanvaning_temperature','sensor.nedervaning_temperature')]}])[-512:]

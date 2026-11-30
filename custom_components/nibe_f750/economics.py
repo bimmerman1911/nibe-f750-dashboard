@@ -66,13 +66,22 @@ def recovery_limits(candidates, uncertainty):
     return Recovery(rms_limit, worst_limit, end_limit, deadline, morning_limit)
 
 
-def selection_key(plan, limits=None):
+def room_heat_shortfall(balance, reference):
+    """Measure extra exposure to the cold-room comfort floor over a full plan."""
+    floor = balance['comfort_floor_c']
+    average_deficit = (balance['deficit_degree_hours'] - reference['deficit_degree_hours']) / balance['hours']
+    return max(0., max(average_deficit, min(floor, reference['coldest_room_c']) - balance['coldest_room_c'],
+                       min(floor, reference['end_room_c']) - balance['end_room_c']) - EPSILON)
+
+
+def selection_key(plan, limits=None, room_reference=None):
     """Rank feasible or comparable recoveries by electricity and terminal cost."""
     recovery = Recovery.from_plan(plan)
     constraint, morning = (recovery.misses(limits) if limits else
                            ((recovery.rms_deficit_c, recovery.last_deficit_hours), recovery.morning_shortfall_c))
+    room_shortfall = room_heat_shortfall(plan['heat_balance'], room_reference) if room_reference else 0.
     cost = plan['selection_score'][1] if 'selection_score' in plan else plan['model_cost']
-    return (constraint, morning, cost, plan.get('comfort_risk', 0.), plan['inline_kwh'],
+    return (constraint, (morning, room_shortfall), cost, plan.get('comfort_risk', 0.), plan['inline_kwh'],
             plan.get('objective_components', {}).get('control_penalties', 0.))
 
 

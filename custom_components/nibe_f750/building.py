@@ -147,8 +147,12 @@ def _temperature_change(night, model):
 
 
 def _provisional_loss(nights, baseline):
-    """Fit only loss while heat capacity and gains remain provisional."""
+    """Fit overnight loss with the provisional mass and bounded gains."""
     _, mass, gain = baseline
+    # The short-window fit can trade very large gains for high losses when
+    # outdoor conditions hardly vary. Fit the slope with the gain we will
+    # actually use rather than extrapolating that cancellation to other days.
+    gain = min(2.5, max(-1.5, gain))
     cold = sorted(nights, key=lambda night: night.degree_hours / night.hours, reverse=True)
     cold = cold[:max(3, min(7, len(cold) // 3))]
     if len(cold) < 3:
@@ -164,8 +168,8 @@ def _provisional_loss(nights, baseline):
     prior_error = sum(abs(_temperature_change(night, baseline) - night.change) for night in cold)
     # Leave each night out in turn and only prefer the refit if it improves the
     # previous model without predicting much more recovery than observed.
-    if .01 <= fitted <= 1. and sum(map(abs, errors)) < prior_error and sum(errors) <= .3 * len(cold):
-        return fitted
+    if .01 <= fitted <= .6 and sum(map(abs, errors)) < prior_error and sum(errors) <= .3 * len(cold):
+        return fitted, gain, sum(map(abs, errors)) / len(cold)
     return None
 
 
@@ -407,8 +411,11 @@ class BuildingModel:
         baseline = (h, c, prior.get('internal_gain_kw', 0.))
         provisional = _provisional_loss(nights, baseline)
         if provisional is not None:
-            result.update({'provisional_heat_loss_kw_per_k': provisional,
-                           'effective_heat_loss_kw_per_k': provisional})
+            loss, gain, error = provisional
+            result.update({'provisional_heat_loss_kw_per_k': loss,
+                           'provisional_internal_gain_kw': gain,
+                           'provisional_holdout_mae_c': error,
+                           'effective_heat_loss_kw_per_k': loss})
         if len(nights) < 6:
             return result
         # Keep the latest two nights near the cold end of the observed range
@@ -434,6 +441,8 @@ class BuildingModel:
         if mae <= min(.55, baseline_mae + .05) and max(errors) <= .50 and bias <= .25:
             loss, thermal_mass, gain = fitted
             result.pop('provisional_heat_loss_kw_per_k', None)
+            result.pop('provisional_internal_gain_kw', None)
+            result.pop('provisional_holdout_mae_c', None)
             result.update({'validated': True, 'heat_loss_kw_per_k': loss,
                            'effective_heat_loss_kw_per_k': loss,
                            'thermal_capacity_kwh_per_k': thermal_mass, 'internal_gain_kw': gain,
