@@ -1,5 +1,6 @@
 /* NIBE F750 Dashboard — MIT license. Uses Home Assistant's built-in myUplink entities. */
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const EXHAUST_FAN_ENTITY = 'sensor.vp_exhaust_air_fan_speed';
 const readings = {
   outdoor: ['Outdoor', '°C'], room: ['Indoor', '°C'], room_c1:['Indoor · C1','°C'], room_c2:['Indoor · C2','°C'],
   degree_minutes:['Degree minutes',''],system_status:['Status',''],heater_limit:['Maximum inline power','kW'], hot_water: ['Hot water', '°C'],
@@ -16,7 +17,7 @@ const readings = {
 };
 // F750 parameter IDs; myUplink unique IDs are `${device_id}-${parameter_id}`.
 // References and compatibility notes: docs/discovery.md.
-const points = {degree_minutes:[],system_status:[],heater_limit:[],pump_speed:[],fan_speed:['43108'],outdoor:['40004'],room:['40033'],hot_water:['40013'],supply:['40008'],return:['40012'],exhaust_air:['40025'],leaving_air:['40026'],evaporator:['40020'],condenser:['40019'],compressor_frequency:['43136'],heater_power:['43084'],operation:['49994'],compressor_status:['43427','43435'],shower_minutes:[],condenser_water_out:['40017'],air_flow:['40050'],reference_air_flow:['43124'],hot_water_charge:['40014'],hot_gas:['40018'],suction:['40022'],heating_supply:['40047'],heating_return:['40048'],heater_out:[]};
+const points = {degree_minutes:[],system_status:[],heater_limit:[],pump_speed:[],fan_speed:[],outdoor:['40004'],room:['40033'],hot_water:['40013'],supply:['40008'],return:['40012'],exhaust_air:['40025'],leaving_air:['40026'],evaporator:['40020'],condenser:['40019'],compressor_frequency:['43136'],heater_power:['43084'],operation:['49994'],compressor_status:['43427','43435'],shower_minutes:[],condenser_water_out:['40017'],air_flow:['40050'],reference_air_flow:['43124'],hot_water_charge:['40014'],hot_gas:['40018'],suction:['40022'],heating_supply:['40047'],heating_return:['40048'],heater_out:[]};
 // API names can vary from the older F-series register catalog. Match only
 // explicit measurement names/BT designations, scoped to the selected device.
 const aliases = {
@@ -68,7 +69,7 @@ export function discoverEntities(registry, deviceId, states = {}) {
         (aliases[key] || []).some(pattern=>pattern.test(normalize(name)))));
     return [key,matches.length===1 ? matches[0].entity_id : undefined];
   }).filter(([,id])=>id));
-  for(const [key,id] of Object.entries({degree_minutes:'sensor.vp_degree_minutes_2',system_status:'sensor.vp_status',heater_limit:'select.vp_set_max_electrical_add'})) {
+  for(const [key,id] of Object.entries({degree_minutes:'sensor.vp_degree_minutes_2',system_status:'sensor.vp_status',heater_limit:'select.vp_set_max_electrical_add',fan_speed:EXHAUST_FAN_ENTITY})) {
     if(rows.some(e=>e.entity_id===id))entities[key]=id;
   }
   return {entities};
@@ -135,6 +136,9 @@ export class NibeF750Card extends HTMLElement {
     this._manual = config.entities !== undefined;
     this._selectedDevice = config.device_id;
     this.config = {title:'F750', entities:{}, ...config};
+    if (this._manual && !this.config.entities.fan_speed && Object.values(this.config.entities).some(id=>/^(sensor|number|select)\.vp_/.test(id))) {
+      this.config.entities={...this.config.entities,fan_speed:EXHAUST_FAN_ENTITY};
+    }
     this._discoveryMessage = this._manual ? '' : 'Discovering your myUplink heat pump…';
     this._discovered = false; this._discoveryFailed=false;
     this.render();

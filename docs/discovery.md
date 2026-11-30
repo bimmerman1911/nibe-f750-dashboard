@@ -25,7 +25,7 @@ The card excludes disabled entities and other integrations, scopes every match t
 | Condenser water outlet | 40017 | BT12, before auxiliary heating |
 | Reference airflow | 43124 | `reference_air_speed_sensor`, reference airflow / airflow ref aliases; sensible-Q estimate requires physical volume/time units |
 | Airflow | 40050 | BS1, requires physical volume/time units (unitless readings are not assumed to be m³/h) |
-| Exhaust fan speed | 43108 | GQ2 actual fan percentage, including `exhaust_air_fan_speed` aliases |
+| Exhaust fan speed | — | `sensor.vp_exhaust_air_fan_speed` or a matching GQ2 exhaust fan speed name on the selected device |
 | Tank control temperature | 40014 | BT6, separate from BT7 |
 | Hot gas / suction | 40018 / 40022 | BT14 after compressor / BT17 before compressor |
 | Heating flow / return | 40047 / 40048 | BT61 / BT62 after buffer |

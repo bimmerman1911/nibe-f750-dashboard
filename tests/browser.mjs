@@ -54,6 +54,16 @@ try {
   assert.equal(headerMappings.system_status,'sensor.vp_status');
   assert.equal(headerMappings.heater_limit,'select.vp_set_max_electrical_add');
   assert.equal(headerMappings.fan_speed,'sensor.vp_exhaust_air_fan_speed');
+  const fanMappings=await page.evaluate(async()=>{
+    const {discoverEntities}=await import('/dist/nibe-f750-card.js');
+    const row=(entity_id,unique_id,device_id='pump')=>({entity_id,unique_id,device_id,platform:'myuplink'});
+    const recorded=row('sensor.vp_exhaust_air_fan_speed','cloud-live-fan');
+    const generic=row('sensor.current_fan_speed','cloud-43108');
+    const alias=row('sensor.second_f750_gq2_fan_speed','cloud-gq2');
+    const find=rows=>discoverEntities(rows,'pump').entities.fan_speed;
+    return [find([generic,alias,recorded]),find([generic,alias]),find([generic,{...recorded,device_id:'other'}])];
+  });
+  assert.deepEqual(fanMappings,['sensor.vp_exhaust_air_fan_speed','sensor.second_f750_gq2_fan_speed',undefined]);
   const extraSensors=await page.evaluate(async()=>{
     const {discoverEntities}=await import('/dist/nibe-f750-card.js');
     const entries=[['charge','40014'],['gas','40018'],['suction','40022'],['heating_out','40047'],['heating_back','40048']].map(([name,id])=>({platform:'myuplink',device_id:'pump',entity_id:`sensor.${name}`,unique_id:`cloud-${id}`}));
