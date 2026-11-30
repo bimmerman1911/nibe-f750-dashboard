@@ -32,13 +32,6 @@ class OptionsFlow(config_entries.OptionsFlow):
         self._entry = entry
 
     async def async_step_init(self, user_input=None):
-        phones = {'': 'Off'}
-        phones.update({name: name.removeprefix('mobile_app_').replace('_', ' ').title()
-                       for name in self.hass.services.async_services().get('notify', {})
-                       if name.startswith('mobile_app_')})
-        saved_phone = self._entry.options.get('inline_notify_service', '')
-        if saved_phone not in phones:
-            phones[saved_phone] = saved_phone + ' (unavailable)'
         errors = {}
         if user_input is not None:
             errors = {key: 'invalid_weather_parameter' for key, default in DEFAULT_CORRECTION.items()
@@ -62,7 +55,6 @@ class OptionsFlow(config_entries.OptionsFlow):
         }
         for key, validator in correction_fields.items():
             fields[vol.Optional(key, default=self._entry.options.get(key, DEFAULT_CORRECTION[key]))] = validator
-        fields[vol.Optional('inline_notify_service', default=saved_phone)] = vol.In(phones)
         fields[vol.Optional('inline_max_kw', default=self._entry.options.get('inline_max_kw', 6.5))] = vol.In(
             [n / 2 for n in range(1, 14)])
         fields[vol.Optional('active_compressor_heat_kw', default=active_compressor_heat(self._entry.options))] = vol.All(

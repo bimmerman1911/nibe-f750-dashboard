@@ -57,7 +57,7 @@ On update, Smart Control reads available Recorder data in the background and con
 
 Smart Control chooses the lowest estimated electricity cost among evaluated plans that meet configured room and hot-water limits. If capacity prevents meeting a limit, it compares plans with similar average, worst and final shortfalls and a recovery deadline within 30 minutes of the earliest comparable trajectory. A reachable deadline carries into the next replan. The final energy cost includes an estimate of heat still needed beyond the forecast to reach the configured minimums. Temperature uncertainty breaks cost ties.
 
-Inline-heater proposals compare compressor and inline electricity together against a compressor-only run. The search tests adjacent cheap quarters as one continuous permission window and can replace a separated expensive run. A proposed run must justify its cost through the same recovery requirements. The F750 determines how much power it draws up to the approved cap.
+Inline-heater proposals compare compressor and inline electricity together against a compressor-only run. The search tests adjacent cheap quarters as one continuous permission window and can replace a separated expensive run. A proposed run must justify its cost through the same recovery requirements. The F750 determines how much power it draws up to the configured cap.
 
 Since v0.33.1, when the compressor plan reaches the room and hot-water targets, optional inline heat competes against its existing recovery deadline. A faster inline trial cannot make that deadline earlier. The bounded search also tests later cheap quarters as standalone runs against early and contiguous runs.
 
@@ -79,19 +79,13 @@ The forecast now models the F750 resetting degree minutes and stopping space hea
 
 The planner now continues updating degree minutes from C1 supply and its target during hot-water charging. It carries that balance into the forecast for when the compressor can resume space heating.
 
-## Phone approval for inline heat — v0.32.1
+## Dashboard permission for inline heat — v0.38.0
 
-In NIBE F750 Smart Control’s integration settings, select **Phone for inline-heater approvals** and leave **Maximum approved inline power** at 6.5 kW for the full available cap. The Home Assistant Companion App supplies the phone notification service. Select **Off** to leave the cap under native/manual control. For managed windows, allow additional heat in the F750's native operating settings and leave its normal power cap at 0 kW. An independent native block can still prevent the heater running.
+The **Inline heater** toggle beside **Pause control** is the permission for planned inline heating. **Allowed** gives Smart Control permission to open the power cap during economical windows when live heating demand supports the plan. **Blocked** keeps the cap at 0 kW or restores it at the next permitted write. The orange **Inline estimate** stays visible in either state. The setting is saved across restarts. Installations without a previously configured inline switch start blocked.
 
-Smart Control first plans with the compressor alone. It considers inline heat if the plan predicts a room or tank at least 0.1°C below its minimum, or at least 0.5°C short of the 06:00 charge target. It tests low-price windows together for the upcoming 12 hours shown on the card. The orange **Inline estimate** shows the modelled heater draw while approval is pending, declined or expired.
+Smart Control first plans with the compressor alone. It considers inline heat if the plan predicts a room or tank at least 0.1°C below its minimum, or at least 0.5°C short of the 06:00 charge target. It tests low-price windows together for the next 12 hours. Set **Maximum inline power** in the integration options and allow additional heat in the F750's native settings if you want it to run during planned windows.
 
-The phone normally gets one request about an hour before the first window. Requests that would fall between 22:00 and 06:00 local time are sent from 21:45 if the forecast already shows the need. New overnight estimates can be requested from 06:00 for windows still ahead. **Approve plan** covers every listed window. Later forecasts can skip a listed window if it is no longer needed. Extra windows and extensions require a new approval after the original horizon ends. **Decline**, no reply or a reply at or after the first start leaves the cap at 0 kW for that plan.
-
-On iPhone, press and hold the notification to reveal **Approve plan** and **Decline**. A normal tap opens **Approve NIBE inline plan** in Home Assistant, where you can review the pending request and press the approval button before its deadline.
-
-The **Inline heater requests** switch beside **Pause control** shows the current state, **Allowed** or **Blocked**. Tap it to change that state. Blocking stops requests and revokes pending or unused approvals while keeping estimates visible. If an approved run is active, Smart Control restores the cap to 0 kW at the next permitted write. The setting is saved across restarts.
-
-Windows start on a price-quarter boundary. Each window is modeled over 16 minutes, with consecutive selected quarters combined into one run. The existing 902-second write separation and one-minute polling can shift the actual start and restoration. The approved value is a power cap. NIBE determines heater staging and demand. The controller restores 0 kW at the first permitted end-of-window write and waits for the reported value to confirm it. A Home Assistant or myUplink outage can delay restoration, including after an approved run. A Home Assistant restart preserves the plan decision and gives closing the cap priority if a previous write might have left it open.
+Windows start on a price-quarter boundary. Each window is modelled over 16 minutes, with consecutive selected quarters combined into one run. The existing 902-second write separation and one-minute polling can shift the actual start and restoration. NIBE determines heater staging and demand within the cap. The controller restores 0 kW at the first permitted end-of-window write and waits for confirmation. A Home Assistant or myUplink outage can delay restoration. On restart, the controller prioritises closing the cap if a previous write might have left it open.
 
 ## Indoor temperature history and plan — v0.29.0
 

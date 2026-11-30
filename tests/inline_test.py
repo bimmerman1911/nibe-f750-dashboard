@@ -1,8 +1,8 @@
-"""Verify proposed inline windows and the shared cloud-write/approval gates."""
+"""Verify estimated inline windows and toggle-controlled power caps."""
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
-from zoneinfo import ZoneInfo
+from unittest.mock import patch
 
 from integration_test import Fixture, Store, engine, load, runtime
 from joint_scenarios_test import NOW, MODEL, joint, readings, timeline
@@ -13,16 +13,6 @@ work = load('work')
 
 
 class WindowTests(unittest.TestCase):
-    def test_night_request_timing_uses_local_clock_across_dst(self):
-        zone = ZoneInfo('Europe/Stockholm')
-        def at(value):
-            return datetime.fromisoformat(value).replace(tzinfo=zone).timestamp()
-        start = at('2026-03-29T06:30')
-        for value, expected in (('2026-03-28T21:44', False), ('2026-03-28T21:45', True),
-                                ('2026-03-28T22:00', False), ('2026-03-29T05:59', False),
-                                ('2026-03-29T06:00', True)):
-            self.assertEqual(inline.request_due(at(value), start, zone), expected, value)
-
     def test_compares_cheapest_usable_windows_and_checks_actual_native_draw(self):
         now = NOW
         slots = timeline(now, count=28, price=lambda i: .3 if 4 <= i <= 5 else 2.)
@@ -147,43 +137,38 @@ class WindowTests(unittest.TestCase):
 
 class DispatchTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        Store.saved = None
-        Store.other = {}
+        Store.saved, Store.other = None, {}
         self.hass = Fixture()
         self.hass.time = NOW
         self.cap = '0.0 kw'
-        self.notifications = []
         self.cap_writes = []
         self.reject_cap = False
         self.clock = lambda: self.hass.time
-        self.predictor = Predictor({'inline_notify_service': 'mobile_app_test', 'inline_max_kw': 6.5})
-        self.controller = runtime.Controller(self.hass, clock=self.clock, predictor=self.predictor)
-        self.controller.inline_approval_entity = 'button.nibe_inline_approval'
-        self.offer = {'start': NOW+1200, 'end': NOW+2160, 'kw': 6.5, 'estimated_cost': 1.23}
+        self.controller = runtime.Controller(self.hass, clock=self.clock, predictor=Predictor())
+        self.window = {'start': NOW+1200, 'end': NOW+2160, 'kw': 6.5, 'estimated_cost': 1.23}
         self.later = {'start': NOW+4800, 'end': NOW+5760, 'kw': 6.5, 'estimated_cost': .65}
-        self.plan = {'windows': [self.offer, self.later], 'horizon_end': NOW+43200}
+        self.plan = {'windows': [self.window, self.later], 'horizon_end': NOW+43200}
         self.publish(NOW)
-        self.hass.services.has_service = lambda domain, service: (domain, service)==('notify','mobile_app_test')
 
         async def call(domain, service, data, blocking):
-            if domain == 'notify':
-                self.notifications.append(data)
-                return
-            assert Store.saved['inline_restore']
-            assert Store.saved['last_attempt'] == self.hass.time
+            self.assertEqual((domain, service, data['entity_id']), ('select', 'select_option', inline.CAP_ENTITY))
+            self.assertTrue(Store.saved['inline_restore'])
+            self.assertEqual(Store.saved['last_attempt'], self.hass.time)
             self.cap_writes.append(data['option'])
             if self.reject_cap:
                 raise RuntimeError('Native write failed')
             self.cap = data['option']
 
         self.hass.services.async_call = call
+        self.hass.states.async_all = lambda: [SimpleNamespace(entity_id=key, **vars(state))
+                                               for key, state in self.states().items()]
 
     def states(self):
         reported = datetime.fromtimestamp(self.hass.time, timezone.utc)
         def state(value, **attributes):
             return SimpleNamespace(state=value, attributes=attributes, last_reported=reported)
         return {
-            inline.CAP_ENTITY: state(self.cap, options=['0.0 kw','6.50 kw']),
+            inline.CAP_ENTITY: state(self.cap, options=['0.0 kw', '6.50 kw']),
             inline.STATUS_ENTITY: state('Blocked' if self.cap == '0.0 kw' else 'Active'),
             engine.PRIORITY: state('Heating'),
             engine.ROOM1: state('19.1'),
@@ -191,248 +176,104 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
             'sensor.vp_degree_minutes_2': state('-800'),
         }
 
-    async def ask(self):
-        await self.controller._offer_inline(self.hass.time)
-        return self.notifications[-1]['data']['actions']
-
-    async def answer(self, action):
-        await self.controller._inline_response(SimpleNamespace(data={'action':action}))
-
-    async def tick(self, at):
+    async def tick(self, at, *, allow_start=True):
         self.hass.time = at
-        await self.controller._inline_tick(self.states(), at)
+        return await self.controller._inline_tick(self.states(), at, allow_start=allow_start)
 
-    def publish(self, at, plan=None):
-        self.controller.forecast = {'inline_plan': self.plan if plan is None else plan, 'generated_at': at}
+    def publish(self, at):
+        self.controller.forecast = {'inline_plan': self.plan, 'generated_at': at}
 
-    async def test_one_approval_covers_two_runs_and_both_return_to_zero(self):
-        actions = await self.ask()
-        self.assertEqual(actions[0]['title'], 'Approve plan')
-        self.assertIn('1.88 SEK total', self.notifications[0]['message'])
-        await self.controller._offer_inline(NOW+30)
-        self.assertEqual(len(self.notifications), 1)
-        await self.answer('NIBE_INLINE_APPROVE_wrong')
-        self.assertFalse(self.controller.inline.approved)
-        await self.answer(actions[0]['action'])
-        await self.tick(self.offer['start']-1)
+    async def test_permission_dispatches_both_planned_windows_without_approval(self):
+        self.controller.data['inline_heat_allowed'] = True
+        self.assertFalse(await self.tick(self.window['start'], allow_start=False))
         self.assertEqual(self.cap_writes, [])
-        await self.tick(self.offer['start'])
+        await self.tick(self.window['start'])
         self.assertEqual(self.cap_writes, ['6.50 kw'])
-        self.assertTrue(Store.saved['inline_restore'])
-        await self.tick(self.offer['start']+900)
-        self.assertEqual(self.cap_writes, ['6.50 kw'])
-        await self.tick(self.offer['end'])
-        self.assertEqual(self.cap_writes, ['6.50 kw','0.0 kw'])
-        self.assertTrue(Store.saved['inline_restore'])
-        await self.tick(self.offer['end']+60)
-        self.assertFalse(Store.saved['inline_restore'])
-        self.assertTrue(self.controller.inline.approved)
-        self.publish(self.later['start']-60, {**self.plan, 'windows': [self.later]})
-        await self.controller._offer_inline(self.later['start']-60)
-        await self.tick(self.later['start'])
-        await self.tick(self.later['end'])
-        await self.tick(self.later['end']+60)
-        self.assertEqual(self.cap_writes, ['6.50 kw','0.0 kw','6.50 kw','0.0 kw'])
-        self.assertEqual(len(self.notifications), 1)
-
-    async def test_tap_links_to_current_plan_and_local_approval_shares_deadline(self):
-        self.controller.inline_approval_entity = 'button.renamed_nibe_approval'
-        await self.ask()
-        notification, = self.notifications
-        self.assertIn('Press and hold for actions or tap to review', notification['message'])
-        self.assertEqual(notification['data']['url'], '/?more-info-entity-id=button.renamed_nibe_approval')
-        self.assertEqual(notification['data']['clickAction'], notification['data']['url'])
-        self.assertTrue(self.controller.inline_approval_pending)
-        self.assertTrue(await self.controller.async_respond_inline(approve_current=True))
-        self.assertTrue(Store.saved['inline_request']['approved'])
-        self.assertFalse(await self.controller.async_respond_inline(approve_current=True))
-
-    async def test_disabling_requests_invalidates_offer_without_hiding_estimate(self):
-        actions = await self.ask()
-        async def no_tick():
-            pass
-        self.controller.async_tick = no_tick
-        await self.controller.async_enable_inline_requests(False)
-        await self.answer(actions[0]['action'])
-        self.assertFalse(await self.controller.async_respond_inline(approve_current=True))
-        self.assertFalse(Store.saved['inline_requests_enabled'])
-        self.assertIsNone(Store.saved['inline_request']['offer'])
-        await self.controller._offer_inline(NOW+30)
-        self.assertEqual(len(self.notifications), 1)
-        self.assertEqual(self.controller._inline_status()['state'], 'Requests blocked')
-        self.assertEqual(self.controller._latest_inline_plan(NOW), self.plan)
-        await self.tick(self.offer['start'])
-        self.assertEqual(self.cap_writes, [])
-
-    async def test_disabled_switch_survives_restart_and_requires_a_new_approval(self):
-        actions = await self.ask()
-        async def no_tick():
-            pass
-        self.controller.async_tick = no_tick
-        await self.controller.async_enable_inline_requests(False)
-        self.hass.bus = SimpleNamespace(async_listen=lambda *_: lambda: None)
-        restored = runtime.Controller(self.hass, clock=self.clock, predictor=self.predictor)
-        restored.async_tick = no_tick
-        restored.inline_approval_entity = self.controller.inline_approval_entity
-        await restored.async_start()
-        self.controller = restored
-        self.publish(NOW)
-        self.assertFalse(restored.inline_requests_allowed)
-        await restored._offer_inline(NOW)
-        self.assertEqual(len(self.notifications), 1)
-        await restored.async_enable_inline_requests(True)
-        fresh_actions = await self.ask()
-        self.assertNotEqual(actions[0]['action'], fresh_actions[0]['action'])
-        await self.answer(actions[0]['action'])
-        self.assertFalse(restored.inline.approved)
-        await self.answer(fresh_actions[0]['action'])
-        self.assertTrue(restored.inline.approved)
-
-    async def test_disabling_during_active_run_preserves_write_spacing_and_restores_zero(self):
-        actions = await self.ask()
-        await self.answer(actions[0]['action'])
-        await self.tick(self.offer['start'])
-        async def no_tick():
-            pass
-        self.controller.async_tick = no_tick
-        await self.controller.async_enable_inline_requests(False)
-        self.assertTrue(Store.saved['inline_restore'])
-        await self.tick(self.offer['start']+900)
-        self.assertEqual(self.cap_writes, ['6.50 kw'])
-        await self.tick(self.offer['start']+902)
+        self.assertEqual(Store.saved['inline_used_until'], self.window['end'])
+        await self.tick(self.window['end'])
         self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
-
-    async def test_late_reply_defaults_to_off(self):
-        actions = await self.ask()
-        self.hass.time = self.offer['start']
-        await self.answer(actions[0]['action'])
-        await self.tick(self.offer['start'])
-        self.assertEqual(self.cap_writes, [])
-        self.assertIsNone(self.controller.inline.offer)
-        self.assertEqual(self.controller.inline.closed_until, self.plan['horizon_end'])
-        self.publish(self.later['start']-1800, {**self.plan, 'windows': [self.later]})
-        await self.controller._offer_inline(self.later['start']-1800)
-        await self.tick(self.later['start'])
-        self.assertEqual(len(self.notifications), 1)
-        self.assertEqual(self.cap_writes, [])
-
-    async def test_decline_and_modified_offer_do_not_reuse_approval(self):
-        actions = await self.ask()
-        await self.answer(actions[1]['action'])
-        await self.tick(self.offer['start'])
-        self.assertEqual(self.cap_writes, [])
-        self.assertIsNone(self.controller.inline.offer)
-        self.controller.inline.closed_until = 0
-        self.hass.time = NOW
-        actions = await self.ask()
-        await self.answer(actions[0]['action'])
-        changed = {**self.offer, 'end': self.offer['end']+900}
-        self.publish(NOW+60, {**self.plan, 'windows': [changed, self.later]})
-        await self.controller._offer_inline(NOW+60)
-        await self.tick(self.offer['start'])
-        self.assertEqual(self.cap_writes, [])
-        self.publish(self.later['start']-60, {**self.plan, 'windows': [self.later]})
-        await self.tick(self.later['start'])
-        self.assertEqual(self.cap_writes, ['6.50 kw'])
-
-    async def test_requests_only_in_hour_before_first_window(self):
-        later_plan = {**self.plan, 'windows': [self.later]}
-        self.publish(NOW, later_plan)
-        await self.controller._offer_inline(NOW)
-        self.assertEqual(self.notifications, [])
-        await self.controller._offer_inline(self.later['start']-3600)
-        self.assertEqual(len(self.notifications), 1)
-
-    async def test_night_request_covers_the_plan_and_decline_keeps_the_estimate(self):
-        zone = self.controller.accounting.zone
-        def at(value):
-            return datetime.fromisoformat(value).replace(tzinfo=zone).timestamp()
-        now = at('2026-11-09T21:45')
-        first = {**self.offer, 'start': at('2026-11-10T02:00'), 'end': at('2026-11-10T02:16')}
-        second = {**self.later, 'start': at('2026-11-10T06:30'), 'end': at('2026-11-10T06:46')}
-        plan = {'windows': [first, second], 'horizon_end': now+43200}
-        self.hass.time = now
-        self.publish(now, plan)
-        actions = await self.ask()
-        self.assertIn('02:00', self.notifications[0]['message'])
-        self.assertIn('06:30', self.notifications[0]['message'])
-        await self.answer(actions[1]['action'])
-        self.assertEqual(self.controller._inline_status()['state'], 'Not approved')
-        self.publish(first['start']-60, plan)
-        await self.tick(first['start'])
-        self.assertEqual(self.controller._latest_inline_plan(first['start']), plan)
-        self.assertEqual(self.cap_writes, [])
-        self.publish(second['start']-1800, plan)
-        await self.controller._offer_inline(second['start']-1800)
-        self.assertEqual(len(self.notifications), 1)
-
-    async def test_new_need_during_quiet_hours_only_offers_still_future_windows_at_six(self):
-        zone = self.controller.accounting.zone
-        def at(value):
-            return datetime.fromisoformat('2026-11-10T'+value).replace(tzinfo=zone).timestamp()
-        first = {**self.offer, 'start': at('05:30'), 'end': at('05:46')}
-        second = {**self.later, 'start': at('06:30'), 'end': at('06:46')}
-        plan = {'windows': [first, second], 'horizon_end': at('15:30')}
-        self.hass.time = at('05:00')
-        self.publish(self.hass.time, plan)
-        await self.controller._offer_inline(self.hass.time)
-        self.assertEqual(self.notifications, [])
-        await self.tick(first['start'])
-        self.assertEqual(self.cap_writes, [])
-        self.hass.time = at('06:00')
-        self.publish(self.hass.time, plan)
-        await self.ask()
-        self.assertEqual(self.controller.inline.offer['windows'], [second])
-
-    async def test_persistence_that_crosses_ten_does_not_send(self):
-        zone = self.controller.accounting.zone
-        now = datetime(2026, 11, 9, 21, 59, 50, tzinfo=zone).timestamp()
-        self.hass.time = now
-        window = {**self.offer, 'start': now+7200, 'end': now+8160}
-        self.publish(now, {'windows': [window], 'horizon_end': now+43200})
-        save = self.controller._save_inline_request
-        async def delay_save():
-            self.hass.time += 15
-            await save()
-        self.controller._save_inline_request = delay_save
-        await self.controller._offer_inline(now)
-        self.assertEqual(self.notifications, [])
-        self.assertIsNone(Store.saved['inline_request']['offer'])
-
-    async def test_restart_preserves_the_phone_reply_for_the_remaining_windows(self):
-        actions = await self.ask()
-        saved = Store.saved['inline_request']
-        self.controller.inline = inline.Approval()
-        self.controller.inline.restore(saved, 'mobile_app_test', NOW+60)
-        await self.answer(actions[0]['action'])
-        await self.tick(self.offer['start'])
-        await self.tick(self.offer['end'])
-        await self.tick(self.offer['end']+60)
-        saved = Store.saved['inline_request']
-        self.controller.inline = inline.Approval()
-        self.controller.inline.restore(saved, 'mobile_app_test', self.hass.time)
+        await self.tick(self.window['end']+60)
+        self.assertFalse(Store.saved['inline_restore'])
         self.publish(self.later['start']-60)
         await self.tick(self.later['start'])
-        self.assertEqual(self.cap_writes, ['6.50 kw','0.0 kw','6.50 kw'])
-        self.assertEqual(len(self.notifications), 1)
+        await self.tick(self.later['end'])
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw', '6.50 kw', '0.0 kw'])
+
+    async def test_blocked_toggle_keeps_estimate_and_closes_an_external_cap(self):
+        self.assertFalse(self.controller.inline_heat_allowed)
+        await self.tick(self.window['start'])
+        self.assertEqual(self.cap_writes, [])
+        self.assertEqual(self.controller.forecast['inline_plan'], self.plan)
+        self.cap = '6.50 kw'
+        await self.tick(self.window['start']+60)
+        self.assertEqual(self.cap_writes, ['0.0 kw'])
+
+    async def test_turning_off_during_a_window_closes_cap_at_next_allowed_write(self):
+        self.controller.data['inline_heat_allowed'] = True
+        await self.tick(self.window['start'])
+        self.hass.time += 60
+        await self.controller.async_enable_inline_heat(False)
+        self.assertFalse(Store.saved['inline_heat_allowed'])
+        self.assertEqual(self.cap_writes, ['6.50 kw'])
+        await self.tick(self.window['start']+901)
+        self.assertEqual(self.cap_writes, ['6.50 kw'])
+        await self.tick(self.window['start']+902)
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
+
+    async def test_stale_or_no_longer_needed_plan_cannot_open_cap(self):
+        self.controller.data['inline_heat_allowed'] = True
+        self.publish(self.window['start']-1201)
+        await self.tick(self.window['start'])
+        self.assertFalse(self.cap_writes)
+        self.publish(self.window['start'])
+        states = self.states()
+        states['sensor.vp_degree_minutes_2'].state = '-20'
+        await self.controller._inline_tick(states, self.window['start'])
+        self.assertFalse(self.cap_writes)
 
     async def test_restart_closes_an_ambiguous_write_at_first_permitted_tick(self):
-        actions = await self.ask()
-        await self.answer(actions[0]['action'])
+        self.controller.data['inline_heat_allowed'] = True
         self.reject_cap = True
         with self.assertLogs(runtime._LOGGER, level='ERROR'):
-            await self.tick(self.offer['start'])
+            await self.tick(self.window['start'])
         self.assertTrue(Store.saved['inline_restore'])
         self.reject_cap = False
         restored = runtime.Controller(self.hass, clock=self.clock, predictor=Predictor())
         restored.data.update(Store.saved)
         self.controller = restored
-        await self.tick(self.offer['start']+900)
+        await self.tick(self.window['start']+901)
         self.assertEqual(self.cap_writes, ['6.50 kw'])
-        await self.tick(self.offer['start']+902)
-        self.assertEqual(self.cap_writes, ['6.50 kw','0.0 kw'])
-        await self.tick(self.offer['start']+960)
+        await self.tick(self.window['start']+902)
+        await self.tick(self.window['start']+960)
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
         self.assertFalse(Store.saved['inline_restore'])
+
+    async def test_migration_preserves_the_existing_switch_and_defaults_unmanaged_to_blocked(self):
+        for had_phone, previous, expected in ((True, True, True), (True, False, False), (False, True, False)):
+            with self.subTest(had_phone=had_phone, previous=previous):
+                Store.saved = {'inline_requests_enabled': previous}
+                options = {'inline_notify_service': 'mobile_app_test'} if had_phone else {}
+                controller = runtime.Controller(self.hass, clock=self.clock, predictor=Predictor(options))
+                await controller.async_start()
+                self.assertEqual(controller.data['inline_heat_allowed'], expected)
+
+    async def test_forecast_estimates_inline_heat_without_phone_setup(self):
+        from predictive_test import BASE, SourceTests, f
+
+        hass, states, _ = SourceTests().make()
+        for key, value in ((inline.CAP_ENTITY, '0.0 kw'), (inline.STATUS_ENTITY, 'Blocked')):
+            states[key] = SimpleNamespace(state=value, last_reported=datetime.fromtimestamp(BASE, timezone.utc),
+                                          attributes={'options': ['0.0 kw', '6.50 kw']})
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        def plan(slots, _states, _now, model, *_args, **_kwargs):
+            self.assertEqual(model['auxiliary_limit_kw'], 0)
+            return {'horizon_end': slots[-1]['end'], 'steps': slots}
+
+        with patch.object(f, 'joint_plan', side_effect=plan), patch.object(
+                f, 'compare_windows', return_value=self.plan) as compare:
+            result = await predictor.async_update(states, BASE)
+        compare.assert_called_once()
+        self.assertEqual(result['inline_plan'], self.plan)
 
 
 if __name__=='__main__':
