@@ -23,17 +23,25 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Persistent building heat-loss coefficient — v0.40.0
+
+The building HLC is saved and expressed at a reference airflow of **150 m³/h**. The forecast adds **0.34 W/K per m³/h** of airflow above that reference and subtracts the same amount below it. The measured airflow affects the heat budget even when automatic ventilation control is off. Changes in airflow are also accounted for in the historical heat balance before it can change the stored coefficient.
+
+HLC learning uses complete 6–12 hour night balances with estimated delivered heat, indoor–outdoor temperature difference and room temperature change. Updating HLC requires at least eight nights with airflow data, a range of temperature differences and a successful check on two nights held out of fitting. An accepted update changes the coefficient by at most **5 W/K or 5% per new night**, whichever is smaller. Background heat gains adapt separately from recent night balances.
+
+The upgrade uses the configured starting HLC and reuses the saved night and defrost history. It fills in airflow from Recorder where that history is available. Diagnostics show the reference coefficient, effective coefficient at the measured airflow, and evidence for the last accepted update.
+
 ## Heat balance across the forecast — v0.39.0
 
 Smart Control first simulates a schedule that uses the F750’s available space-heating capacity while respecting the upper room limit and hot-water reserve. It compares price-driven schedules against that reference across the full forecast. The comparison includes sustained output after defrost, native ramp and write timing, hot-water interruptions, building heat loss and the heat already stored in the house. If the compressor cannot keep up, savings alone cannot justify a deeper or longer shortfall at comparable room and hot-water comfort. The heat-delivery reference is available even if the optional price search reaches its time budget.
 
-When the provisional overnight fit improves the measured heat balance, its paired heat-loss and background-gain estimates are applied together. Home Assistant diagnostics report the estimated heat delivered, net losses and colder-room temperatures for the selected schedule, the capacity reference and an evaluated coast when available. Recent decisions keep these figures for later review.
+Home Assistant diagnostics report the estimated heat delivered, net losses and colder-room temperatures for the selected schedule, the capacity reference and an evaluated coast when available. Recent decisions keep these figures for later review.
 
 ## Four-hour ventilation optimisation — v0.37.0
 
 Confirm the F750's existing fan percentages for modes 0–4 are **78%, 68%, 85%, 92%, 98%**, and set their temporary return times to **four hours** in menu **1.9.6**. Then enable **Optimise four-hour ventilation presets** in the integration options. Smart Control sends preset IDs through `myuplink.set_datapoint` (datapoint 47260) using the device associated with its fan-speed sensor. It shares the existing cloud-write budget and uses the F750's timer for native return to Normal.
 
-The planner compares all five presets for the next decision and a bounded set of sequences across the full price and weather horizon, up to 24 hours. Only the next four-hour speed is confirmed at its boundary. Later blocks are provisional, and any final partial block uses Normal. Electricity includes the modulating compressor, fan, hot-water heating and available inline heat. The model uses the BS1 curve for forecast airflow and adjusts the building's fitted heat loss for the difference from typical historical airflow. It learns sensible recovery per compressor Hz and defrost time from comparable operating runs and uses a cubic fan estimate configurable in the integration options. A temporary preset needs sufficient evidence of savings at comparable room and hot-water comfort. Home Assistant diagnostics show the forecast blocks and sample coverage. The circuit diagram shows the live GQ2 fan percentage on the discharge-air duct.
+The planner compares all five presets for the next decision and a bounded set of sequences across the full price and weather horizon, up to 24 hours. Only the next four-hour speed is confirmed at its boundary. Later blocks are provisional, and any final partial block uses Normal. Electricity includes the modulating compressor, fan, hot-water heating and available inline heat. The model uses the BS1 curve for forecast airflow and applies the same airflow correction to the building HLC for each preset. It learns sensible recovery per compressor Hz and defrost time from comparable operating runs and uses a cubic fan estimate configurable in the integration options. A temporary preset needs sufficient evidence of savings at comparable room and hot-water comfort. Home Assistant diagnostics show the forecast blocks and sample coverage. The circuit diagram shows the live GQ2 fan percentage on the discharge-air duct.
 
 ## Provisional compressor output — v0.34.4
 
@@ -43,7 +51,7 @@ Since v0.34.5, the planner estimates typical output from the weighted median of 
 
 Since v0.34.6, sustained space heating observed in the previous 24 hours can raise the estimated evaporator limit. The planner reduces the observed speed for colder extract air or lower airflow and respects the F750's current reported maximum.
 
-On upgrade, the room model converts its existing fit to the new compressor reference and keeps learning from local measurements. Recent cold nights can provide a provisional heat-loss coefficient if a refit better predicts their cooling in leave-one-out checks. A validated overnight fit takes precedence.
+The room-response learner converts legacy state to the active compressor heat reference and keeps learning from local measurements.
 
 ## Local outdoor estimate — v0.35.0
 
@@ -57,7 +65,7 @@ Smart Control learns the building’s heat-loss coefficient from 6–12 hour ove
 
 The model estimates compressor heat from myUplink airflow, BT20, BT21, BT12 and compressor frequency. It averages output over complete defrost cycles and uses comparable airflow, supply temperature, outdoor temperature and compressor limits to estimate sustained capacity. When that capacity is needed to hold rooms near the configured minimum, the planner preserves heating demand.
 
-On update, Smart Control reads available Recorder data in the background and continues learning from live observations. The overnight fit replaces the existing loss coefficient after it predicts separate cold nights with enough variation in the training data. Integration diagnostics show the sample coverage, validation status and estimated sustained output. Air-side heat is an estimate of sensible heat recovery and omits latent heat from moisture.
+Smart Control reads available Recorder data in the background and continues learning from live observations. Integration diagnostics show the sample coverage, validation status and estimated sustained output. The air-side calculation estimates sensible heat recovery. Latent heat from moisture is outside that calculation.
 
 ## Lowest-cost heating and comparable recovery — v0.33.0
 

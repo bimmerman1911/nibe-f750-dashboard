@@ -128,6 +128,21 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['tomorrow_unavailable'])
         self.assertEqual(count,2)
 
+    async def test_measured_airflow_changes_heat_loss_with_ventilation_optimisation_off(self):
+        hass, states, _ = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows()[:8]
+        model = load('building').BuildingModel('Europe/Stockholm')
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        predictor.adaptive_model = {'building_heat_loss': model.estimate(BASE)}
+        states['sensor.vp_reference_air_speed_sensor'] = SimpleNamespace(
+            state='180', attributes={'unit_of_measurement': 'm³/h'},
+            last_reported=datetime.fromtimestamp(BASE, timezone.utc))
+        result = await predictor.async_update(states, BASE)
+        self.assertEqual(result['status'], 'Adaptive schedule')
+        self.assertEqual(result['model']['heat_loss_kw_per_k'], .1)
+        self.assertAlmostEqual(result['planning']['building_heat_loss']['effective_heat_loss_kw_per_k'], .1102)
+        self.assertTrue(all(abs(slot['ventilation_loss_delta'] - .0102) < 1e-8 for slot in result['steps']))
+
     async def test_missing_current_temperatures_stop_recommendations(self):
         hass,states,calls=self.make()
         states[engine.ROOM1].state='unavailable'

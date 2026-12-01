@@ -205,7 +205,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             return await hass.call(domain,service,data,kwargs.get('blocking'))
         hass.services.async_call=call
         from _nibe_test.forecast import Predictor
-        predictor=Predictor(hass,{'weather_entity':'weather.home'})
+        predictor=Predictor(hass,{'weather_entity':'weather.home', 'heat_loss_kw_per_k': .135})
         controller=runtime.Controller(hass,clock=lambda:hass.time,predictor=predictor)
         # This scenario tests a trained controller: qualified capacity evidence
         # is required too; a current/startup frequency is not a maximum.
@@ -216,7 +216,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         controller.learner.revision+=1
         await controller.async_start()
         self.assertEqual(controller.control['mode'],'Adaptive')
-        self.assertAlmostEqual(controller.forecast['model']['heat_loss_kw_per_k'],.15)
+        self.assertAlmostEqual(controller.learner.parameters()['heat_loss_kw_per_k'], .15)
+        self.assertAlmostEqual(controller.forecast['model']['heat_loss_kw_per_k'], .135)
+        self.assertAlmostEqual(controller.forecast['learning']['model']['heat_loss_kw_per_k'], .135)
         self.assertEqual(controller.forecast['learning']['windows'],10)
         self.assertIn('offset_c1',controller.control)
         self.assertEqual(controller.control['target_c'],20)

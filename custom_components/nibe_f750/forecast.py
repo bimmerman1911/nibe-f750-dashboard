@@ -9,7 +9,7 @@ from .joint import plan as joint_plan, _search as replay_plan
 from .inline import compare_windows, supports_window, START_GRACE
 from .dhw import next_deadline
 from .work import PlanningBudget, ReservedBudget
-from .building import BT1, planning_capacity
+from .building import AIR_HEAT, BT1, planning_capacity
 from .air_limit import airflow
 from .local_weather import anchor_smhi, correct_outdoor
 from .ventilation import INLET, plan_slots as ventilation_slots, read_number
@@ -133,6 +133,13 @@ class Predictor:
             active_kw = model.get('active_compressor_heat_kw', active_compressor_heat(self.options))
             if flow is None:
                 flow = airflow(states, now)
+            reference_flow = building.get('reference_airflow_m3h')
+            loss_delta = 0.
+            if reference_flow is not None:
+                planning_flow = flow if flow is not None and 50 <= flow <= 500 else reference_flow
+                loss_delta = AIR_HEAT * (planning_flow - reference_flow)
+                building['planning_airflow_m3h'] = planning_flow
+                building['effective_heat_loss_kw_per_k'] = max(.001, building['heat_loss_kw_per_k'] + loss_delta)
             for slot in slots:
                 temperature_change = measured - slot['outdoor'] if measured is not None else 0.
                 supply = max(24., min(55., (current_supply or 35.) + .8 * temperature_change))
@@ -140,6 +147,8 @@ class Predictor:
                 slot['sustained_heat_kw'] = estimate['heat_kw']
                 slot['defrost_minutes_per_hour'] = estimate['defrost_minutes_per_hour']
                 slot['capacity_source'] = estimate['source']
+                if reference_flow is not None:
+                    slot['ventilation_loss_delta'] = loss_delta
             if slots:
                 building['sustained_heat_kw'] = slots[0]['sustained_heat_kw']
                 building['defrost_minutes_per_hour'] = slots[0]['defrost_minutes_per_hour']

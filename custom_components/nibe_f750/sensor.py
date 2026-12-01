@@ -57,7 +57,7 @@ class ModelSensor(ControllerEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self):
-        return {'controller_domain': DOMAIN, **self.controller.learner.diagnostics()}
+        return {'controller_domain': DOMAIN, **self.controller.learning_diagnostics()}
 
 
 class CostSensor(ControllerEntity, SensorEntity):

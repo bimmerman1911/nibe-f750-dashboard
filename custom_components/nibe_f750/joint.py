@@ -265,13 +265,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     cap=m['compressor_heat_kw']*max_hz/reference_hz
     building = m.get('building_heat_loss', {})
     validated = building.get('validated', False)
-    if validated:
+    if 'heat_loss_kw_per_k' in building:
         for key in ('heat_loss_kw_per_k', 'thermal_capacity_kwh_per_k', 'internal_gain_kw'):
             m[key] = building[key]
         m['heating_lag_hours'] = 1.
-    elif 'provisional_heat_loss_kw_per_k' in building:
-        m['heat_loss_kw_per_k'] = building['provisional_heat_loss_kw_per_k']
-        m['internal_gain_kw'] = building.get('provisional_internal_gain_kw', m['internal_gain_kw'])
     # Keep the native speed and supply simulation on its learned scale.
     # Apply observed sustained capacity to the heat reaching the rooms.
     def native_capacity(chunk):
@@ -302,7 +299,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     max_supply_diff = m['compressor_max_supply_diff_c']
     gain=response.get('offset_gain',2.5)
     if not isinstance(gain,(int,float)) or not math.isfinite(gain) or not 0<gain<=10:raise ValueError('Invalid native offset gain')
-    balance_uncertainty = building.get('provisional_holdout_mae_c', building.get('holdout_mae_c', 0.))
+    balance_uncertainty = building.get('recent_balance_error_c') or 0.
     uncertainty=min(.25,max(.05,m['response_uncertainty_c']*.5,balance_uncertainty*.5),max(0,(m['room_max_c']-m['room_min_c'])/4))
     comfort_floor = m['room_min_c'] + uncertainty
     room_response=m.get('room_response',{})

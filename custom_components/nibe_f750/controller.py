@@ -64,7 +64,7 @@ class Controller:
         self.native_heat_kw = options.get('compressor_heat_kw', DEFAULTS['compressor_heat_kw'])
         self.thermal_options = {**options, 'compressor_heat_kw': active_compressor_heat(options)}
         self.learner = ThermalLearner(self.thermal_options)
-        self.building = BuildingModel(str(self.accounting.zone))
+        self.building = BuildingModel(str(self.accounting.zone), self.thermal_options)
         self.saved_learning_revision = 0
         self.offset_learner = OffsetLearner()
         self.offset_store = Store(hass,1,DOMAIN+'.offset_response')
@@ -165,6 +165,11 @@ class Controller:
         await self.learning_store.async_save({**self.learner.dump(), 'building': self.building.dump(),
                                               'ventilation': self.ventilation.dump()})
 
+    def learning_diagnostics(self):
+        diagnostics = self.learner.diagnostics()
+        diagnostics['model'].update(self.building.heat_balance.parameters())
+        return diagnostics
+
     async def async_backfill_ventilation(self):
         learning = self.ventilation
         try:
@@ -189,7 +194,8 @@ class Controller:
         try:
             from .history import backfill
             restored=await backfill(self.hass,cutoff,str(self.accounting.zone),
-                {**self.learner.prior,**self.learner.parameters()},now=self.clock())
+                {**self.learner.prior, **self.learner.parameters(), **self.building.heat_balance.parameters()},
+                now=self.clock())
             async with self.lock:
                 if self.stopping:
                     return
@@ -237,7 +243,7 @@ class Controller:
     async def async_reset_learning(self):
         async with self.lock:
             self.learner = ThermalLearner(self.thermal_options)
-            self.building = BuildingModel(str(self.accounting.zone))
+            self.building = BuildingModel(str(self.accounting.zone), self.thermal_options)
             self.building.history_checked = True
             self.ventilation = VentilationHistory()
             self.ventilation.history_checked = True
@@ -359,9 +365,9 @@ class Controller:
         if self.predictor and not hold_inline_writes:
             try:
                 learned = self.learner.parameters()
-                building = self.building.estimate(now, learned)
+                building = self.building.estimate(now)
                 self.predictor.adaptive_model = {**learned, 'building_heat_loss': building,'c1_direction':self.data['c1_direction'],'c1_changed':self.data['c1_changed'],'dhw_morning_pending':self.data['dhw_morning_pending'],'dhw_morning_completed':self._morning_completed(now)}
-                self.predictor.learning = self.learner.diagnostics()
+                self.predictor.learning = self.learning_diagnostics()
                 self.predictor.offset_response = self.offset_learner.parameters()
                 self.predictor.air_limit = self.offset_learner.air_limit
                 next_inline = self._next_inline_window(now)
@@ -393,7 +399,8 @@ class Controller:
                 self.predictor.retry_after = 120
                 _LOGGER.exception('NIBE forecast evaluation failed')
         try:
-            self.accounting.observe(states,now,{**self.learner.prior,**self.learner.parameters()},self.forecast)
+            self.accounting.observe(states,now,
+                {**self.learner.prior, **self.learner.parameters(), **self.building.heat_balance.parameters()}, self.forecast)
             if now-self.last_accounting_save>=300:
                 self.costs=self.accounting.view(now)
                 await self.accounting_store.async_save(self.accounting.dump())

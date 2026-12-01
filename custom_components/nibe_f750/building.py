@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .air_limit import FLOW, INLET, airflow
 from .engine import PRIORITY, ROOM1, ROOM2, SUPPLY, fresh, number
-from .predictive import ACTIVE_COMPRESSOR_HEAT_KW
+from .predictive import ACTIVE_COMPRESSOR_HEAT_KW, DEFAULTS
 
 OUTLET = 'sensor.vp_extract_air_bt21'
 CONDENSER = 'sensor.vp_condenser_bt12'
@@ -26,6 +26,9 @@ TEMPERATURES = (INLET, OUTLET, CONDENSER)
 HEARTBEAT = (*TEMPERATURES, FREQUENCY, DM, SUPPLY)
 SUSTAINED_COMPRESSOR_HEAT_KW = 2.0
 SUSTAINED_REFERENCE_HZ = 70.
+AIR_HEAT = .00034  # kW per (m³/h × K)
+REFERENCE_FLOW = 150.  # The persistent HLC is expressed at this airflow.
+HISTORY_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -92,6 +95,13 @@ class Night:
     heat_kwh: float
     change: float
     coldest_change: float
+    airflow_degree_hours: float | None = None  # integral of airflow × room/outdoor lift
+
+    @property
+    def reference_heat_kwh(self):
+        if self.airflow_degree_hours is None:
+            return self.heat_kwh
+        return self.heat_kwh - AIR_HEAT * (self.airflow_degree_hours - REFERENCE_FLOW * self.degree_hours)
 
 
 @dataclass(frozen=True)
@@ -109,68 +119,113 @@ class Capacity:
 def _fit(nights, prior_h, prior_c):
     """Fit Q = H × degree-hours + C × temperature change − gains × hours."""
     lift = [n.degree_hours / n.hours for n in nights]
+    rates = [n.change / n.hours for n in nights]
+    fit_mass = max(rates) - min(rates) >= .06
     center = median(lift)
-    rows = [(1., (d - center) / 10., 10. * n.change / n.hours, n.heat_kwh / n.hours)
-            for d, n in zip(lift, nights)]
-    prior = (prior_h * center, 10. * prior_h, prior_c / 10.)
+    rows = [(1., (d - center) / 10.) for d in lift]
+    prior = (prior_h * center, 10. * prior_h)
+    targets = [n.reference_heat_kwh / n.hours - (0. if fit_mass else prior_c * rate)
+               for n, rate in zip(nights, rates)]
+    if fit_mass:
+        rows = [(*row, 10. * rate) for row, rate in zip(rows, rates)]
+        prior = (*prior, prior_c / 10.)
     penalty = (.04, .12, .18)
+    columns = range(len(prior))
     weights = [1.] * len(rows)
     for _ in range(3):
         matrix = [
             [sum(w * r[i] * r[j] for w, r in zip(weights, rows)) + (penalty[i] if i == j else 0.)
-             for j in range(3)]
-            + [sum(w * r[i] * r[3] for w, r in zip(weights, rows)) + penalty[i] * prior[i]]
-            for i in range(3)
+             for j in columns]
+            + [sum(w * r[i] * q for w, r, q in zip(weights, rows, targets)) + penalty[i] * prior[i]]
+            for i in columns
         ]
-        for i in range(3):
-            pivot = max(range(i, 3), key=lambda j: abs(matrix[j][i]))
+        for i in columns:
+            pivot = max(range(i, len(prior)), key=lambda j: abs(matrix[j][i]))
             matrix[i], matrix[pivot] = matrix[pivot], matrix[i]
             divisor = matrix[i][i]
             matrix[i] = [v / divisor for v in matrix[i]]
-            for j in range(3):
+            for j in columns:
                 if j != i:
                     factor = matrix[j][i]
                     matrix[j] = [a - factor * b for a, b in zip(matrix[j], matrix[i])]
-        base, slope, change = (r[-1] for r in matrix)
-        h, c = slope / 10., change * 10.
+        fitted = [r[-1] for r in matrix]
+        base, slope = fitted[:2]
+        h, c = slope / 10., fitted[2] * 10. if fit_mass else prior_c
         gain = h * center - base
-        errors = [abs(base + slope * x + change * y - q) for _, x, y, q in rows]
+        errors = [abs(sum(coefficient * value for coefficient, value in zip(fitted, r)) - q)
+                  for r, q in zip(rows, targets)]
         weights = [min(1., .25 / max(error, 1e-6)) for error in errors]
-    if .02 <= h <= .6 and 3 <= c <= 70 and -1.5 <= gain <= 2.5:
+    if .02 <= h <= .6 and (not fit_mass or 3 <= c <= 70) and -1.5 <= gain <= 2.5:
         return h, c, gain
     return None
 
 
 def _temperature_change(night, model):
     loss, thermal_mass, gain = model
-    return (night.heat_kwh - loss * night.degree_hours + gain * night.hours) / thermal_mass
+    return (night.reference_heat_kwh - loss * night.degree_hours + gain * night.hours) / thermal_mass
 
 
-def _provisional_loss(nights, baseline):
-    """Fit overnight loss with the provisional mass and bounded gains."""
-    _, mass, gain = baseline
-    # The short-window fit can trade very large gains for high losses when
-    # outdoor conditions hardly vary. Fit the slope with the gain we will
-    # actually use rather than extrapolating that cancellation to other days.
-    gain = min(2.5, max(-1.5, gain))
-    cold = sorted(nights, key=lambda night: night.degree_hours / night.hours, reverse=True)
-    cold = cold[:max(3, min(7, len(cold) // 3))]
-    if len(cold) < 3:
-        return None
+def _toward(current, target, step):
+    return current + max(-step, min(step, target - current))
 
-    def fit(rows):
-        heat = sum(night.heat_kwh - mass * night.change + gain * night.hours for night in rows)
-        return heat / sum(night.degree_hours for night in rows)
 
-    fitted = fit(cold)
-    errors = [_temperature_change(night, (fit(cold[:i] + cold[i + 1:]), mass, gain)) - night.change
-              for i, night in enumerate(cold)]
-    prior_error = sum(abs(_temperature_change(night, baseline) - night.change) for night in cold)
-    # Leave each night out in turn and only prefer the refit if it improves the
-    # previous model without predicting much more recovery than observed.
-    if .01 <= fitted <= .6 and sum(map(abs, errors)) < prior_error and sum(errors) <= .3 * len(cold):
-        return fitted, gain, sum(map(abs, errors)) / len(cold)
-    return None
+@dataclass(frozen=True)
+class HeatBalance:
+    heat_loss_kw_per_k: float
+    thermal_capacity_kwh_per_k: float
+    internal_gain_kw: float = 0.
+    evaluated_day: int = 0
+    validated_day: int = 0
+    holdout_mae_c: float | None = None
+
+    def parameters(self):
+        return {'heat_loss_kw_per_k': self.heat_loss_kw_per_k,
+                'thermal_capacity_kwh_per_k': self.thermal_capacity_kwh_per_k,
+                'internal_gain_kw': self.internal_gain_kw, 'heating_lag_hours': 1.}
+
+    def learn(self, nights, *, refreshed_history=False):
+        """Update once per completed night or once after the Recorder backfill."""
+        if len(nights) < 3 or (not refreshed_history and nights[-1].day <= self.evaluated_day):
+            return self
+        loss = self.heat_loss_kw_per_k
+        mass = self.thermal_capacity_kwh_per_k
+        gains = self.internal_gain_kw
+        validated_day = self.validated_day
+        error = self.holdout_mae_c
+
+        # A slope is identifiable only across several airflow-normalised
+        # windows at differing indoor-outdoor lifts. Leave out a recent night
+        # from each half of the temperature range to check the prediction.
+        known = [n for n in nights if n.airflow_degree_hours is not None]
+        if len(known) >= 8 and nights[-1].day > self.validated_day:
+            by_lift = sorted(known, key=lambda n: n.degree_hours / n.hours)
+            middle = len(by_lift) // 2
+            holdout = [max(group, key=lambda n: n.day) for group in (by_lift[:middle], by_lift[middle:])]
+            train = [n for n in by_lift if n not in holdout]
+            span = train[-2].degree_hours / train[-2].hours - train[1].degree_hours / train[1].hours
+            if span >= 3.:
+                candidate = _fit(train, loss, mass)
+                if candidate is not None:
+                    errors = [_temperature_change(n, candidate) - n.change for n in holdout]
+                    mae = sum(map(abs, errors)) / len(errors)
+                    old_mae = sum(abs(_temperature_change(n, (loss, mass, gains)) - n.change)
+                                  for n in holdout) / len(holdout)
+                    if mae <= min(.5, old_mae + .02) and max(map(abs, errors)) <= .6 and abs(sum(errors)) <= .5:
+                        loss = _toward(loss, candidate[0], min(.005, loss * .05))
+                        mass = _toward(mass, candidate[1], mass * .05)
+                        validated_day = nights[-1].day
+                        error = mae
+
+        # Re-centre the background balance on recent nights at a held HLC.
+        # Unknown legacy airflow is usable for the level until Recorder fills it in.
+        recent = nights[-5:]
+        typical_lift = median(n.degree_hours / n.hours for n in recent)
+        typical_rate = median(n.change / n.hours for n in recent)
+        shifted_gains = gains + (loss - self.heat_loss_kw_per_k) * typical_lift + (mass - self.thermal_capacity_kwh_per_k) * typical_rate
+        target_gains = median((loss * n.degree_hours + mass * n.change - n.reference_heat_kwh) / n.hours
+                              for n in recent)
+        gains = target_gains if not self.evaluated_day else _toward(shifted_gains, target_gains, .15)
+        return HeatBalance(loss, mass, max(-1.5, min(2.5, gains)), nights[-1].day, validated_day, error)
 
 
 def capacity_at(samples, outside, supply, flow, limit):
@@ -217,8 +272,11 @@ def planning_capacity(samples, outside, supply, flow, limit, active_kw):
 
 
 class BuildingModel:
-    def __init__(self, zone):
+    def __init__(self, zone, options=None):
         self.zone = ZoneInfo(zone)
+        options = options or {}
+        self.heat_balance = HeatBalance(*(options.get(key, DEFAULTS[key])
+                                         for key in ('heat_loss_kw_per_k', 'thermal_capacity_kwh_per_k')))
         self.nights = deque(maxlen=45)
         self.capacity = deque(maxlen=96)
         self.history_checked = False
@@ -234,7 +292,8 @@ class BuildingModel:
 
     def dump(self):
         return {'nights': [asdict(n) for n in self.nights], 'capacity': [asdict(c) for c in self.capacity],
-                'history_checked': self.history_checked}
+                'history_version': HISTORY_VERSION, 'history_checked': self.history_checked,
+                'heat_balance': asdict(self.heat_balance)}
 
     def restore(self, data):
         if not data:
@@ -242,28 +301,44 @@ class BuildingModel:
         try:
             nights = [Night(**row) for row in data['nights']]
             capacity = [Capacity(**row) for row in data['capacity']]
-            if any(not all(isfinite(v) for v in asdict(row).values()) for row in (*nights, *capacity)):
+            if any(not all(isfinite(v) for v in asdict(row).values() if v is not None) for row in (*nights, *capacity)):
                 return
-            if (any(not (0 < n.day and 6 <= n.hours <= 12 and 5 <= n.degree_hours / n.hours <= 65
+            if (any(not (0 < n.day and 6. - 1e-6 <= n.hours <= 12. and 5 <= n.degree_hours / n.hours <= 65
                          and 0 <= n.heat_kwh <= 8 * n.hours and abs(n.change) <= 4
-                         and abs(n.coldest_change) <= 4) for n in nights)
+                         and abs(n.coldest_change) <= 4 and (n.airflow_degree_hours is None
+                             or 50 <= n.airflow_degree_hours / n.degree_hours <= 500)) for n in nights)
                     or any(not (c.end >= 0 and .3 <= c.hours <= 3.01 and .15 <= c.heat_kw <= 8
                                 and -45 <= c.outside <= 40 and 5 <= c.supply <= 90 and 50 <= c.flow <= 500
                                 and 20 <= c.limit <= 150 and 0 <= c.defrost_fraction <= .7) for c in capacity)):
                 return
             self.nights.extend(nights[-self.nights.maxlen:])
             self.capacity.extend(capacity[-self.capacity.maxlen:])
-            self.history_checked = data.get('history_checked') is True
+            self.history_checked = data.get('history_version') == HISTORY_VERSION and data.get('history_checked') is True
         except (KeyError, TypeError, ValueError):
             return
+        try:
+            fit = HeatBalance(**data['heat_balance'])
+            if (.001 <= fit.heat_loss_kw_per_k <= 1. and 2 <= fit.thermal_capacity_kwh_per_k <= 100
+                    and -1.5 <= fit.internal_gain_kw <= 2.5 and 0 <= fit.validated_day <= fit.evaluated_day
+                    and isinstance(fit.evaluated_day, int) and isinstance(fit.validated_day, int)
+                    and (fit.holdout_mae_c is None or 0 <= fit.holdout_mae_c <= .5)):
+                self.heat_balance = fit
+                return
+        except (KeyError, TypeError, ValueError):
+            pass
+        self.heat_balance = self.heat_balance.learn(list(self.nights))
 
     def merge(self, history):
-        nights = {n.day: n for n in (*history.nights, *self.nights)}
+        nights = {n.day: n for n in history.nights}
+        for n in self.nights:
+            if n.airflow_degree_hours is not None or n.day not in nights:
+                nights[n.day] = n
         cycles = {round(c.end / 240): c for c in (*history.capacity, *self.capacity)}
         self.nights.clear()
         self.nights.extend(sorted(nights.values(), key=lambda n: n.day))
         self.capacity.clear()
         self.capacity.extend(sorted(cycles.values(), key=lambda c: c.end))
+        self.heat_balance = self.heat_balance.learn(list(self.nights), refreshed_history=not self.history_checked)
         self.history_checked = True
         self.revision += 1
 
@@ -325,11 +400,16 @@ class BuildingModel:
             return
         if self.night is None:
             self.night = {'day': day, 'hours': 0., 'degree_hours': 0., 'heat_kwh': 0.,
+                          'airflow_degree_hours': 0.,
                           'start_room': previous_room, 'start_heat': old_heat,
                           'start_coldest': min(previous.rooms)}
         self.night['hours'] += hours
         self.night['degree_hours'] += lift * hours
         self.night['heat_kwh'] += (previous.heat + current.heat) / 2 * hours
+        if previous.flow is None or current.flow is None:
+            self.night['airflow_degree_hours'] = None
+        elif self.night['airflow_degree_hours'] is not None:
+            self.night['airflow_degree_hours'] += (previous.flow + current.flow) / 2 * lift * hours
         self.night['room'] = room
         self.night['coldest'] = min(current.rooms)
         self.night['end_heat'] = self.filtered_heat
@@ -342,10 +422,11 @@ class BuildingModel:
         # at the boundaries. DHW and defrost already contributed zero input.
         heat = max(0., row['heat_kwh'] + row['start_heat'] - row['end_heat'])
         night = Night(row['day'], row['hours'], row['degree_hours'], heat, row['room'] - row['start_room'],
-                      row['coldest'] - row['start_coldest'])
+                      row['coldest'] - row['start_coldest'], row['airflow_degree_hours'])
         if ((not self.nights or self.nights[-1].day != night.day)
                 and abs(night.change) <= 4 and abs(night.coldest_change) <= 4):
             self.nights.append(night)
+            self.heat_balance = self.heat_balance.learn(list(self.nights))
             self.revision += 1
 
     def _capacity(self, previous, current, hours):
@@ -396,57 +477,22 @@ class BuildingModel:
                                           ('outside', 'supply', 'flow', 'limit')), defrost))
             self.revision += 1
 
-    def estimate(self, now, prior):
+    def estimate(self, now):
         nights = list(self.nights)
+        fit = self.heat_balance
         capacities = [asdict(c) for c in self.capacity if 0 <= now - c.end <= 21 * 86400]
+        parameters = (fit.heat_loss_kw_per_k, fit.thermal_capacity_kwh_per_k, fit.internal_gain_kw)
+        recent_error = median(abs(_temperature_change(n, parameters) - n.change) for n in nights[-5:]) if nights else None
         result = {'nights': len(nights), 'capacity_periods': len(capacities),
-                  'capacity_samples': capacities, 'validated': False,
-                  'effective_heat_loss_kw_per_k': prior['heat_loss_kw_per_k'],
+                  'capacity_samples': capacities, 'validated': bool(fit.validated_day),
+                  **asdict(fit), 'reference_airflow_m3h': REFERENCE_FLOW,
+                  'effective_heat_loss_kw_per_k': fit.heat_loss_kw_per_k,
+                  'recent_balance_error_c': recent_error,
+                  'airflow_nights': sum(n.airflow_degree_hours is not None for n in nights),
                   'stored_heat_kw': self.filtered_heat if self.continuous_hours >= 1. and not self.missing_since else None,
                   'source': 'Airflow and sensible heat plus compressor power estimate'}
         if self.recent_capacity and 0 <= now - self.recent_capacity[0] <= 7200:
             result['recent_heating_kw'] = self.recent_capacity[1]
-        h = prior['heat_loss_kw_per_k']
-        c = prior['thermal_capacity_kwh_per_k']
-        baseline = (h, c, prior.get('internal_gain_kw', 0.))
-        provisional = _provisional_loss(nights, baseline)
-        if provisional is not None:
-            loss, gain, error = provisional
-            result.update({'provisional_heat_loss_kw_per_k': loss,
-                           'provisional_internal_gain_kw': gain,
-                           'provisional_holdout_mae_c': error,
-                           'effective_heat_loss_kw_per_k': loss})
-        if len(nights) < 6:
-            return result
-        # Keep the latest two nights near the cold end of the observed range
-        # out of fitting entirely. Check both total error and optimism.
-        cold = sorted(nights, key=lambda n: n.degree_hours / n.hours)[len(nights) // 2:]
-        verify = sorted(cold, key=lambda n: n.day)[-2:]
-        train = [n for n in nights if n not in verify]
-        lifts = [n.degree_hours / n.hours for n in train]
-        result['training_lift_span_c'] = max(lifts) - min(lifts)
-        if max(lifts) - min(lifts) < 3. or max(n.change / n.hours for n in train) - min(n.change / n.hours for n in train) < .06:
-            return result
-        fitted = _fit(train, h, c)
-        if fitted is None:
-            return result
-        errors = [_temperature_change(n, fitted) - n.change for n in verify]
-        baseline_errors = [_temperature_change(n, baseline) - n.change for n in verify]
-        mae = sum(map(abs, errors)) / len(errors)
-        bias = sum(errors) / len(errors)
-        baseline_mae = sum(map(abs, baseline_errors)) / len(baseline_errors)
-        result.update({'holdout_nights': [n.day for n in verify], 'holdout_mae_c': mae,
-                       'baseline_mae_c': baseline_mae, 'holdout_bias_c': bias,
-                       'holdout_coldest_room_change_c': [n.coldest_change for n in verify]})
-        if mae <= min(.55, baseline_mae + .05) and max(errors) <= .50 and bias <= .25:
-            loss, thermal_mass, gain = fitted
-            result.pop('provisional_heat_loss_kw_per_k', None)
-            result.pop('provisional_internal_gain_kw', None)
-            result.pop('provisional_holdout_mae_c', None)
-            result.update({'validated': True, 'heat_loss_kw_per_k': loss,
-                           'effective_heat_loss_kw_per_k': loss,
-                           'thermal_capacity_kwh_per_k': thermal_mass, 'internal_gain_kw': gain,
-                           'observed_lift_c': [min(lifts), max(lifts)]})
         return result
 
 

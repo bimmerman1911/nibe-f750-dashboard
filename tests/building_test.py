@@ -38,34 +38,42 @@ class BuildingTests(unittest.TestCase):
         self.assertEqual(recurring['source'], 'Observed defrost cycles')
         self.assertLess(recurring['heat_kw'], 1.1)
 
-    def test_provisional_fit_uses_delivered_heat_and_actual_cooling(self):
-        model = building.BuildingModel('Europe/Stockholm')
-        prior = {'heat_loss_kw_per_k': .1, 'thermal_capacity_kwh_per_k': 9.,
-                 'internal_gain_kw': .5}
-        for day, (lift, change) in enumerate(((20., -.2), (23., -.7), (25., -1.5)), 1):
-            energy = .145 * lift * 9 + 9 * change - .5 * 9
-            model.nights.append(building.Night(day, 9., lift * 9, energy, change, change))
-        result = model.estimate(NOW, prior)
+    def test_migrating_legacy_nights_anchors_heating_level_without_refitting_hlc(self):
+        model = building.BuildingModel('Europe/Stockholm', {'heat_loss_kw_per_k': .145})
+        nights = [{'day': day, 'hours': 9., 'degree_hours': lift * 9,
+                   'heat_kwh': .145 * lift * 9 + 9 * change - .5 * 9,
+                   'change': change, 'coldest_change': change}
+                  for day, (lift, change) in enumerate(((20., -.2), (23., -.7), (25., -1.5)), 1)]
+        model.restore({'nights': nights, 'capacity': [], 'history_checked': True})
+        result = model.estimate(NOW)
         self.assertFalse(result['validated'])
-        self.assertAlmostEqual(result['provisional_heat_loss_kw_per_k'], .145)
+        self.assertFalse(model.history_checked)
+        self.assertEqual(result['airflow_nights'], 0)
+        self.assertAlmostEqual(result['heat_loss_kw_per_k'], .145)
+        self.assertAlmostEqual(result['internal_gain_kw'], .5)
         states = readings(room=19.5, tank=53., q=4.2)
         plan = joint._search(timeline(count=8, outdoor=-7.), states, NOW,
-                            {**MODEL, 'building_heat_loss': result}, width=1, strategy='flex')
+                            {**MODEL, 'heat_loss_kw_per_k': .395, 'internal_gain_kw': 5.,
+                             'thermal_capacity_kwh_per_k': 29., 'building_heat_loss': result},
+                            width=1, strategy='flex')
         self.assertAlmostEqual(plan['model']['heat_loss_kw_per_k'], .145)
+        self.assertAlmostEqual(plan['model']['internal_gain_kw'], .5)
+        self.assertEqual(plan['model']['thermal_capacity_kwh_per_k'], 9.)
 
-    def test_provisional_gain_and_heat_loss_are_applied_together(self):
+    def test_flow_and_background_gains_do_not_move_hlc_at_one_temperature(self):
         history = building.BuildingModel('Europe/Stockholm')
-        prior = {'heat_loss_kw_per_k': .32, 'thermal_capacity_kwh_per_k': 20., 'internal_gain_kw': 5.}
-        for day, (lift, change) in enumerate(((22., -.6), (23., -.8), (24., -1.)), 1):
-            energy = .22 * lift * 9 + 20 * change - 2.5 * 9
-            history.nights.append(building.Night(day, 9., lift * 9, energy, change, change))
-        estimate = history.estimate(NOW, prior)
-        self.assertFalse(estimate['validated'])
-        self.assertAlmostEqual(estimate['provisional_heat_loss_kw_per_k'], .22)
-        self.assertAlmostEqual(estimate['provisional_holdout_mae_c'], 0.)
-        plan = joint._search(timeline(count=4), readings(), NOW,
-                             {**MODEL, **prior, 'building_heat_loss': estimate}, width=1, strategy='flex')
-        self.assertEqual(plan['model']['internal_gain_kw'], 2.5)
+        for day in range(1, 13):
+            flow = 145. if day < 6 else 180.
+            gain = .25 if day < 6 else .5
+            dh = 20 * 9
+            energy = (.10 + building.AIR_HEAT * (flow - building.REFERENCE_FLOW)) * dh - gain * 9
+            history.nights.append(building.Night(day, 9., dh, energy, 0., 0., flow * dh))
+            history.heat_balance = history.heat_balance.learn(list(history.nights))
+        fit = history.estimate(NOW)
+        self.assertFalse(fit['validated'])
+        self.assertEqual(fit['heat_loss_kw_per_k'], .1)
+        self.assertAlmostEqual(fit['internal_gain_kw'], .5)
+        self.assertAlmostEqual(history.nights[0].reference_heat_kwh, 15.75)
 
     def test_complete_defrost_cycle_counts_lost_heat_and_ramp(self):
         model = building.BuildingModel('Europe/Stockholm')
@@ -98,6 +106,7 @@ class BuildingTests(unittest.TestCase):
         night, = model.nights
         self.assertAlmostEqual(night.hours, 9.)
         self.assertAlmostEqual(night.degree_hours, 225.)
+        self.assertAlmostEqual(night.airflow_degree_hours, 145 * 225.)
         self.assertAlmostEqual(night.heat_kwh, 2.6 * (9 - 1.25), delta=.08)
 
     def test_short_dropouts_preserve_night_but_inline_run_excludes_it(self):
@@ -112,22 +121,47 @@ class BuildingTests(unittest.TestCase):
                 model.observe(sample)
             self.assertEqual(len(model.nights), expected_nights)
 
-    def test_fits_long_heat_balances_then_validates_cold_nights(self):
+    def test_supported_hlc_moves_gradually_and_persists_across_restart(self):
         model = building.BuildingModel('Europe/Stockholm')
-        prior = {'heat_loss_kw_per_k': .08, 'thermal_capacity_kwh_per_k': 11.}
-        for day, (lift, change) in enumerate(zip((13, 23, 17, 24, 20, 28, 30, 26),
+        lifts = (13, 23, 17, 24, 20, 28, 30, 26)
+        changes = (-.65, .5, 1., -.8, -.2, .45, -.25, -.9)
+        for day, (lift, change) in enumerate(zip(lifts * 2, changes * 2), 1):
+            flow = 145. if day <= 8 else 185.
+            dh = lift * 9.
+            energy = (.13 + building.AIR_HEAT * (flow - building.REFERENCE_FLOW)) * dh + 12 * change - .2 * 9
+            model.nights.append(building.Night(day, 9., dh, energy, change, change, flow * dh))
+            old = model.heat_balance.heat_loss_kw_per_k
+            model.heat_balance = model.heat_balance.learn(list(model.nights))
+            self.assertLessEqual(abs(old - model.heat_balance.heat_loss_kw_per_k), .0050001)
+        self.assertTrue(model.estimate(NOW)['validated'])
+        self.assertAlmostEqual(model.heat_balance.heat_loss_kw_per_k, .13, delta=.01)
+        restored = building.BuildingModel('Europe/Stockholm')
+        restored.restore(model.dump())
+        self.assertEqual(model.heat_balance, restored.heat_balance)
+        self.assertEqual(restored.heat_balance.learn(list(restored.nights)), model.heat_balance)
+        self.assertEqual(restored.estimate(NOW + 3600), model.estimate(NOW))
+
+    def test_inconsistent_holdout_windows_leave_hlc_fixed(self):
+        nights = []
+        for day, (lift, change) in enumerate(zip((13, 23, 17, 24, 20, 28, 30, 16),
                                                   (-.65, .5, 1., -.8, -.2, .45, -.25, -.9)), 1):
-            energy = .12 * lift * 9 + 12 * change - .2 * 9
-            model.nights.append(building.Night(day, 9., lift * 9, energy, change, change))
-        result = model.estimate(NOW, prior)
-        self.assertTrue(result['validated'])
-        self.assertEqual(result['holdout_nights'], [7, 8])
-        self.assertAlmostEqual(result['heat_loss_kw_per_k'], .12, delta=.015)
-        self.assertLess(result['holdout_mae_c'], result['baseline_mae_c'])
-        # A fit with the wrong sign on the cold nights never becomes active.
-        for i in (-2, -1):
-            model.nights[i] = replace(model.nights[i], change=-2.)
-        self.assertFalse(model.estimate(NOW, prior)['validated'])
+            dh = lift * 9.
+            energy = .13 * dh + 12 * change - .2 * 9
+            nights.append(building.Night(day, 9., dh, energy, change, change, 150 * dh))
+        for index in (-2, -1):
+            nights[index] = replace(nights[index], change=3.)
+        fit = building.HeatBalance(.1, 9.).learn(nights)
+        self.assertEqual(fit.heat_loss_kw_per_k, .1)
+        self.assertEqual(fit.validated_day, 0)
+
+    def test_steady_room_temperature_identifies_loss_without_changing_thermal_mass(self):
+        lifts = (13., 23., 17., 24., 20., 28., 30., 26.)
+        nights = [building.Night(day, 9., lift * 9, (.14 * lift - .2) * 9, 0., 0., 150 * lift * 9)
+                  for day, lift in enumerate(lifts, 1)]
+        fit = building.HeatBalance(.1, 9.).learn(nights)
+        self.assertAlmostEqual(fit.heat_loss_kw_per_k, .105)
+        self.assertEqual(fit.thermal_capacity_kwh_per_k, 9.)
+        self.assertEqual(fit.validated_day, 8)
 
     def test_lower_observed_capacity_reduces_forecast_recovery(self):
         states = readings(room=19.5, tank=53., q=4.2)

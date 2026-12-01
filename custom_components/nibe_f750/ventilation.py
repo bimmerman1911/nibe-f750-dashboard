@@ -8,14 +8,13 @@ from statistics import mean, median
 from types import SimpleNamespace
 
 from .air_limit import FLOW, INLET, airflow
-from .building import BT1, CONDENSER, FREQUENCY, HEARTBEAT, OUTLET, STATUS
+from .building import AIR_HEAT, BT1, CONDENSER, FREQUENCY, HEARTBEAT, OUTLET, STATUS
 from .economics import Recovery, plan_limits, room_heat_shortfall, selection_key
 from .engine import PRIORITY, SUPPLY, fresh, number
 
 FAN_SPEED = 'sensor.vp_exhaust_air_fan_speed'
 BS1 = 'sensor.vp_value_air_velocity_sensor_bs1'
 PERIOD = 4 * 3600
-AIR_HEAT = .00034
 MODE_DATAPOINT = 47260
 HISTORY_ENTITIES = tuple(dict.fromkeys((FAN_SPEED, BS1, FLOW, BT1, INLET, OUTLET, CONDENSER, SUPPLY,
                                        FREQUENCY, PRIORITY, *STATUS, *HEARTBEAT)))
@@ -259,10 +258,14 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
     starts = [start + i * PERIOD for i in range(max(0, int((horizon - start + 1e-6) // PERIOD)))]
     end = start + PERIOD
     inlet = context['inlet']
-    inlet_offset = inlet - context['room']
-    # The fitted building loss already includes some ventilation.
-    known_flows = [row['flow'] for row in context['capacity_samples']]
-    reference_flow = median(known_flows) if known_flows else NORMAL_FLOW
+    building = model.get('building_heat_loss', {})
+    reference_flow = building.get('reference_airflow_m3h')
+    inlet_offset = 0.
+    if reference_flow is None:
+        # A model without a normalised HLC contains its historical ventilation.
+        known_flows = [row['flow'] for row in context['capacity_samples']]
+        reference_flow = median(known_flows) if known_flows else NORMAL_FLOW
+        inlet_offset = inlet - context['room']
     fan_max_kw = context['options'].get('ventilation_fan_power_w', 140.) / 1000
     reference_hz = model['frequency_reference_hz']
     assessment = {'mode': 0, 'active_mode': active, 'start': start, 'end': end,
@@ -376,8 +379,8 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
                          for idx in range(len(PRESETS)))
     beam = [modes for modes in plans if modes[0] == 0 or
             (info[0][0]['confident'] and info[0][modes[0]]['confident'])]
-    base_loss = model.get('building_heat_loss', {}).get('effective_heat_loss_kw_per_k',
-                                                        model.get('heat_loss_kw_per_k', .1))
+    base_loss = building.get('heat_loss_kw_per_k', building.get('effective_heat_loss_kw_per_k',
+                                                               model.get('heat_loss_kw_per_k', .1)))
 
     def shortlist(depth):
         # Screen later branches with a cheap steady-load estimate, then use
