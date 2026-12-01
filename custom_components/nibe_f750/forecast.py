@@ -12,7 +12,8 @@ from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
 from .air_limit import airflow
 from .local_weather import anchor_smhi, correct_outdoor
-from .ventilation import INLET, apply_coasting, plan_slots as ventilation_slots, read_number
+from .ventilation import INLET, PRESETS, apply_coasting, plan_slots as ventilation_slots, read_number
+from .space_heat import make_table
 
 class Predictor:
     def __init__(self, hass, options=None):
@@ -127,6 +128,7 @@ class Predictor:
                 if max_hz<min_hz:raise ValueError('Estimated evaporator capacity is below the native minimum speed')
             building = dict(model.get('building_heat_loss', {}))
             samples = building.pop('capacity_samples', [])
+            space_heat_runs = building.pop('space_heat_runs', ())
             flow = model.get('air_limit', {}).get('airflow_m3h')
             supply_state = states.get('sensor.vp_supply_line_bt61')
             current_supply = number(supply_state.state) if fresh(supply_state, now) else None
@@ -164,6 +166,20 @@ class Predictor:
                 minimum_slots = {}
                 context = self.ventilation
                 inlet = read_number(states, INLET, now)
+                if inlet is not None and 5 <= inlet <= 40 and space_heat_runs:
+                    flows = {round(preset_flow, 1) for _, preset_flow in PRESETS} if context else set()
+                    if flow is not None and 50 <= flow <= 500:
+                        flows.add(round(flow, 1))
+                        model['_space_heat_flow'] = round(flow, 1)
+                    tables = {}
+                    for volume in sorted(flows):
+                        budget.check_cancelled()
+                        table = make_table(space_heat_runs, now, volume, inlet)
+                        if table:
+                            tables[volume] = table
+                    model['_space_heat_tables'] = tables
+                    model['space_heat_observations'] = {
+                        'runs': len(space_heat_runs), 'supported_hz_by_airflow': {str(v): t.bands for v, t in tables.items()}}
                 if context and measured is not None:
                     upper = model['frequency_reference_hz']
                     def preset_limit(idx, volume):

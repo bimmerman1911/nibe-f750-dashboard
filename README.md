@@ -23,6 +23,14 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Space-heating efficiency — v0.42.0
+
+The planner learns estimated space heat and compressor electricity from completed operating periods at comparable compressor speeds, airflow, exhaust-air temperature and condenser temperature. The energy totals include defrosts and restart ramps when recorded. Hot-water and inline heating are excluded from the fit. BT16 is recorded when available to help check how evaporation temperature varies with speed.
+
+The forecast uses the learned heat and electrical estimates together, with the original model filling gaps in observation coverage. Local estimates require a held-out run to agree with the fit before they can influence a plan. At each planning cycle, a candidate for steady space heating uses the C1 offset and degree-minute response to aim for the output the building needs. It competes with the existing price-shifting candidates on estimated electricity cost at comparable room comfort and water reserve.
+
+Recent usable Recorder history is imported automatically. Diagnostics include model coverage, estimated space-heating COP, heat and electrical energy, and minutes scheduled near maximum speed. These figures use estimated sensible recovery and compressor power.
+
 ## Persistent building heat-loss coefficient — v0.40.0
 
 The building HLC is saved and expressed at a reference airflow of **150 m³/h**. The forecast adds **0.34 W/K per m³/h** of airflow above that reference and subtracts the same amount below it. The measured airflow affects the heat budget even when automatic ventilation control is off. Changes in airflow are also accounted for in the historical heat balance before it can change the stored coefficient.

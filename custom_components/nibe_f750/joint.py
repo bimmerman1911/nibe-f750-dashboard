@@ -20,6 +20,7 @@ from .work import ReservedBudget
 from .coordination import committed_offset, differential_rate, sustaining_supply_target
 from .temporary_heat import EVENT_SECONDS, NO_HEAT, cooler_room_needs_heat, forecast_warmth, limit_offset_drop
 from .economics import Recovery, plan_limits, recovery_limits, room_heat_shortfall, selection_key
+from .space_heat import compressor_kw
 
 COMMAND_SECONDS=960.
 
@@ -124,7 +125,8 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
                     candidate['planning']['strategy'] = 'coast in next write interval'
                     results.append(candidate)
     n_baselines = len(results)
-    strategies=(['previous'] if keep else [])+['flex']+[DeferHeat(t,bridge) for t in windows for bridge in (False,True)]+[-3., -10., 0.]
+    strategies = ['steady'] if (model or {}).get('_space_heat_tables') else []
+    strategies += (['previous'] if keep else [])+['flex']+[DeferHeat(t,bridge) for t in windows for bridge in (False,True)]+[-3., -10., 0.]
     for strategy in strategies:
         if budget:
             budget.check_cancelled()
@@ -169,7 +171,7 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
     best=min(results,key=rank)
     seed=best
     expanded=sum(r['planning']['expanded'] for r in results)
-    alternatives=[r for r in results if r['planning']['strategy'] in ('price-aware previous','price-aware flex')]
+    alternatives=[r for r in results if r['planning']['strategy'] in ('price-aware previous','price-aware flex','price-aware steady')]
     best=improve_timing(seed,slots,offset_levels(states[C1]),replay,rank,budget,alternatives=alternatives)
     if best is not seed:results.append(best)
     best['planning']['search_seconds']=round(monotonic()-started,3)
@@ -178,11 +180,16 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
     best['planning']['defer_until_candidates']=windows
     best['planning']['candidate_schedules']=len(results)
     best['planning']['selected_strategy']=best['planning']['strategy']
+    if best['planning']['strategy'] == 'price-aware steady':
+        for command in best['commands']:
+            if command['action'] == 'heat' and command['reason'] == 'Price and stored-heat optimisation':
+                command['reason'] = 'Steady space-heating schedule'
     best['planning']['recovery_limits'] = asdict(limits)
     deadline = now + limits.last_deficit_hours * 3600
     best['planning']['recovery_deadline'] = deadline if now < deadline <= slots[-1]['end'] else None
     best['planning']['candidate_costs']=[{'strategy':r['planning']['strategy'],
         'cost':r['model_cost'],'violation':r['constraint_violation_score'],'recovery':r['recovery'],
+        'space_heat':r['planning']['space_heat'],
         'objective':r['selection_score'][1],'ranked_objective':rank(r)[2],'morning_shortfall':r['morning_shortfall'],'comfort_risk':r['comfort_risk'],**r['objective_components'],'defer_until':r['planning'].get('defer_until')} for r in results]
     best['planning']['search_limited']=any(r['planning']['search_limited'] for r in results) or not base_search_complete or best['planning']['timing_comparison']['budget_limited']
     if reference:
@@ -206,6 +213,8 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
 def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
          command_not_before=None, budget=None, emitter=None, width=18, strategy=None, incumbent=None):
     m={**DEFAULTS,**(model or {})};response=response or {}
+    tables = m.pop('_space_heat_tables', {})
+    measured_flow = m.pop('_space_heat_flow', None)
     def numeric(key, low, high):
         try:value=float(m[key])
         except (KeyError,TypeError,ValueError):raise ValueError('Invalid model parameter: '+key)
@@ -280,6 +289,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             sustained = building.get('sustained_heat_kw')
         return 1. if sustained is None else sustained / native_capacity(chunk)
 
+    def efficiency_table(chunk):
+        return tables.get(chunk.get('ventilation_airflow_m3h', measured_flow))
+
     def heat_loss(chunk, room):
         delta = chunk.get('ventilation_loss_delta', 0.)
         return (max(.001, m['heat_loss_kw_per_k'] + delta) * (room - chunk['outdoor'])
@@ -328,14 +340,21 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     beam=[first];cursor=now;slot_index=0;expanded=0;limited=False
     # Endpoint energy has an economic value, not a fixed 20°C equality/penalty.
     tail_price=max(0.,median([s['price'] for s in slots[-max(1,min(24,len(slots))):]]))
-    reference_power=max(.1,slots[-1].get('ventilation_max_hz',max_hz)*(.0161+.000208*(38-45)))
-    heat_price=tail_price/max(1.5,native_capacity(slots[-1])*heat_ratio(slots[-1])/reference_power)
+    last_slot = slots[-1]
+    reference_heat = native_capacity(last_slot)*heat_ratio(last_slot)
+    reference_speed = last_slot.get('ventilation_max_hz', max_hz)
+    reference_power = compressor_kw(reference_speed, 38.)
+    water_heat_price = tail_price/max(1.5,reference_heat/max(.1, reference_power))
+    if table := efficiency_table(last_slot):
+        reference_heat, reference_power, _ = table.estimate(reference_speed, 38., reference_heat,
+                                                            last_slot.get('ventilation_duty', 1.))
+    heat_price=tail_price/max(1.5,reference_heat/max(.1, reference_power))
     def terminal(n):
         load=max(0,heat_loss(slots[-1],n.room)-m.get('internal_gain_kw',0.))
         in_transit=max(0,n.stored-load)*m.get('heating_lag_hours',0.)
         deficit=max(0,(m['room_min_c']-cold_room(n))*m['thermal_capacity_kwh_per_k']-in_transit)
         water_deficit=max(0,m['tank_min_c']-n.water)*m['tank_capacity_kwh_per_k']
-        return heat_price*(deficit+water_deficit)
+        return heat_price*deficit + water_heat_price*water_deficit
     def metrics(n, hours, morning):
         return Recovery.measured(n.violation, hours, n.worst_deficit, n.end_deficit, n.last_deficit_hours, morning)
     def state_rank(n, recovery, limits):
@@ -366,10 +385,12 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                           'dhw_heat_kw': chunk.get('ventilation_dhw_heat_kw', m['dhw_heat_kw'])}
                          if 'ventilation_max_hz' in chunk else m)
             simulated_chunks.append((chunk, dt, h, warmth, heat_ratio(chunk), hz_limit,
-                                     native_capacity(chunk), dhw_model))
+                                     native_capacity(chunk), dhw_model, efficiency_table(chunk)))
         first_ratio = simulated_chunks[0][4]
+        first_hz = simulated_chunks[0][5]
         first_cap = simulated_chunks[0][6]
         first_dhw = simulated_chunks[0][7]
+        first_efficiency = simulated_chunks[0][8]
         candidates=[]
         due=next_deadline(stop-1e-4,str(zone))
         hours_to_due=max(0.,(due-stop)/3600)
@@ -405,7 +426,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 offsets=[min(levels,key=lambda v:abs(v-wanted))]
                 if reserve['dhw']=='Normal':modes=['Normal']
                 else:modes=['Normal' if cheap and previous.water<=m.get('dhw_start_c',m['tank_target_c']) else 'Economy']
-            if strategy is not None and strategy != 'capacity' and not holding:
+            if strategy is not None and strategy not in ('capacity', 'steady') and not holding:
                 # Compare the current price to known later prices, never a
                 # hard-coded clock window. Restore heat ahead of a predicted
                 # comfort shortfall, including heat already in transit.
@@ -445,6 +466,40 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             cold = cold_room(previous)
             warm = max(room_pair(previous.room, previous.room_delta, previous.temporary_warmth))
             available = first_cap * first_ratio
+            if first_efficiency:
+                available, _, _ = first_efficiency.estimate(first_hz, previous.supply+1.5, available,
+                                                             chunks[0].get('ventilation_duty', 1.))
+            if strategy == 'steady' and not holding:
+                load = heat_loss(chunks[0], indoor_mean) - m['internal_gain_kw']
+                target_room = min(m['room_target_c'], m['room_min_c'] + uncertainty + .45)
+                # Aim to cover ongoing losses, with slow correction for
+                # room error and the heat already moving through the emitters.
+                delay = min(1., m['heating_lag_hours'])
+                projected = cold + (previous.stored-load)*delay/m['thermal_capacity_kwh_per_k']
+                need = max(0., load + (target_room-projected)*m['thermal_capacity_kwh_per_k']/4.)
+                if warm > m['room_max_c'] - uncertainty:
+                    need = min(need, max(0., load))
+                nominal = min(first_cap, need/first_ratio)
+                if first_efficiency and need > 0.:
+                    # Consider attainable speeds with their corresponding
+                    # equilibrium condenser temperatures.
+                    for fraction in (.3, .4, .5, .6, .7, .8, .9, 1.):
+                        hz = max(min_hz, first_hz*fraction)
+                        nominal = first_cap*hz/first_hz
+                        bt12 = indoor_mean + nominal/conductance + 1.5
+                        produced, _, _ = first_efficiency.estimate(hz, bt12, nominal*first_ratio,
+                                                                    chunks[0].get('ventilation_duty', 1.))
+                        if produced >= need:
+                            break
+                desired = indoor_mean + nominal/conductance
+                if need > 0. and theta[0] > 0.:
+                    error = (nominal*(1-theta[2]) + theta[1]*previous.dm/100.-theta[3])/theta[0]
+                    if not previous.running:
+                        error = max(error, 2., (previous.dm-response.get('start_dm', -60.))/40.)
+                    desired = previous.supply + max(1.-max_supply_diff, min(8., error))
+                wanted = sample['offset'] + (desired - sample['required']
+                         + 1.2*(chunks[0]['outdoor']-sample['outside']))/gain
+                offsets = [min(levels, key=lambda offset: abs(offset-wanted))]
             load_at_minimum = max(0., heat_loss(chunks[0],m['room_min_c'])
                                    - m['internal_gain_kw'])
             protect = (not holding and 'sustained_heat_kw' in chunks[0] and available <= load_at_minimum
@@ -508,8 +563,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     coldest_room = previous.coldest_room_c
                     cold_deficit = previous.cold_deficit_degree_hours
                     delivered_energy = previous.delivered_kwh
-                    for chunk, dt, h, warmth, thermal_ratio, hz_limit, chunk_cap, dhw_model in simulated_chunks:
+                    for chunk, dt, h, warmth, thermal_ratio, hz_limit, chunk_cap, dhw_model, efficiency in simulated_chunks:
                         energy=extra_energy=0.;water_minutes=0.;activity=[]
+                        space_heat = space_electric = learned_minutes = heating_minutes = high_minutes = 0.
                         allowed_aux = aux_limit if chunk.get('inline_allowed', True) else 0.
                         fan_kw = chunk.get('ventilation_fan_kw', 0.)
                         duty = chunk.get('ventilation_duty', 1.)
@@ -536,12 +592,22 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             ambient = r + sum(extra_warmth) / 2
                             equilibrium=ambient+q/conductance
                             supply=max(15.,min(80.,supply+(equilibrium-supply)*(1-math.exp(-h/.5))))
-                            stored,delivered=filtered_heat(stored,compressor*thermal_ratio+extra,h,m.get('heating_lag_hours',1.))
-                            r,w=thermal_step(r,w,chunk['outdoor'],h,delivered,qw,m,draw,vent_delta,inlet_offset)
                             hz=reference_hz*fraction if dhw else hz_limit*compressor/chunk_cap
                             bt12=m.get('dhw_supply_c',55.) if dhw else supply+1.5
-                            power=max(0,hz*(.0161+.000208*(bt12-45)))
-                            energy+=(power*(1. if dhw else duty)+extra+water_aux)*h;extra_energy+=(extra+water_aux)*h
+                            power=compressor_kw(hz,bt12)
+                            production=compressor*thermal_ratio
+                            if compressor > 0.:
+                                power *= duty
+                                if efficiency:
+                                    production, power, support = efficiency.estimate(hz, bt12, production, duty)
+                                    learned_minutes += h*60*support
+                                space_heat += production*h
+                                space_electric += power*h
+                                heating_minutes += h*60
+                                high_minutes += h*60*(hz >= .85*hz_limit)
+                            stored,delivered=filtered_heat(stored,production+extra,h,m.get('heating_lag_hours',1.))
+                            r,w=thermal_step(r,w,chunk['outdoor'],h,delivered,qw,m,draw,vent_delta,inlet_offset)
+                            energy+=(power+extra+water_aux)*h;extra_energy+=(extra+water_aux)*h
                             water_minutes+=h*60 if dhw else 0
                             activity_start=chunk['start']+k*h*3600
                             activity_end=chunk['start']+(k+1)*h*3600
@@ -589,6 +655,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                 miss+=short;penalty+=300*short*short
                         cost+=(energy+fan_kw*dt)*chunk['price'];auxiliary_energy+=extra_energy
                         pieces.append({**chunk,'activity':activity,'offset':offset,'dhw_mode':mode,
+                            'space_heat_kwh':space_heat,'space_electric_kwh':space_electric,
+                            'space_heating_minutes':heating_minutes,'space_high_minutes':high_minutes,
+                            'space_learned_minutes':learned_minutes,
                             'dhw_reason':reserve['dhw_reason'] if reserve['dhw']=='Normal' or mode=='Economy' else 'Scheduled DHW period',
                             'action':'dhw' if water_minutes else 'heat' if energy>.02*dt else 'off',
                             'room':r+sum(extra_warmth)/2,'room1':room1,'room2':room2,'water':w,
@@ -646,16 +715,21 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     commands.reverse();pieces.reverse()
     # Merge split command segments back into original price/weather intervals.
     output=[]
+    efficiency_keys = ('space_heat_kwh', 'space_electric_kwh', 'space_heating_minutes',
+                       'space_high_minutes', 'space_learned_minutes')
     for s in slots:
         matches=[q for q in pieces if s['start']<=q['start']<s['end']]
         if not matches:continue
         duration=sum(q['end']-q['start'] for q in matches)
         last=matches[-1]
         output.append({**s,**{k:last[k] for k in ('offset','dhw_mode','dhw_reason','room','room1','room2','water','hz','degree_minutes','required_supply','supply')},
+            **{key:sum(q[key] for q in matches) for key in efficiency_keys},
             'compressor_kw':sum(q['compressor_kw']*(q['end']-q['start']) for q in matches)/duration,
             'inline_kw':sum(q['inline_kw']*(q['end']-q['start']) for q in matches)/duration,
             'activity':[{'start':a,'end':b,'action':mode,'inline_kw':kw} for q in matches for a,b,mode,kw in q['activity']],
             'action':'dhw' if any(q['action']=='dhw' for q in matches) else 'heat' if any(q['action']=='heat' for q in matches) else 'off'})
+    space = {key:sum(q[key] for q in output) for key in efficiency_keys}
+    space['cop'] = space['space_heat_kwh']/space['space_electric_kwh'] if space['space_electric_kwh'] else None
     recovery=any(min(s['room1'],s['room2'])<m['room_min_c'] or max(s['room1'],s['room2'])>m['room_max_c'] or s['water']<m['tank_min_c'] for s in output)
     # Delivered heat minus the change stored in the building is the net loss
     # after gains. This includes varying outdoor temperature and airflow.
@@ -679,7 +753,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             'search_limited':limited,'comfort_margin_c':uncertainty,'known_hours':(end-now)/3600,'frequency_limit':m.get('air_limit'),'available_compressor_heat_kw':cap,'frequency_reference_hz':reference_hz,'short_horizon':end-now<21600,
             'native_tank_goal_limited':native_goal_limited,'requested_tank_target_c':requested_tank_target,'terminal_heat_value_sek_per_kwh':heat_price,
             'heat_basis':building.get('capacity_source', building.get('source')) if validated or building.get('sustained_heat_kw') is not None else 'Frequency-based nominal heat; not metered',
-            'building_heat_loss':building, 'available_building_heat_kw':native_capacity(slots[0])*heat_ratio(slots[0])},
+            'building_heat_loss':building, 'space_heat':space,
+            'available_building_heat_kw':native_capacity(slots[0])*heat_ratio(slots[0])},
         'selection_score':[best.violation,best.cost+terminal(best)],
         'morning_shortfall':best.shortfall,'comfort_risk':best.comfort_risk,'recovery':asdict(completed[id(best)]),
         'objective_components':{'electricity':best.cost,'control_penalties':best.penalty,'terminal_reserve':terminal(best)},

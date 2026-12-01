@@ -11,9 +11,11 @@ from zoneinfo import ZoneInfo
 from .air_limit import FLOW, INLET, airflow
 from .engine import PRIORITY, ROOM1, ROOM2, SUPPLY, fresh, number
 from .predictive import ACTIVE_COMPRESSOR_HEAT_KW, DEFAULTS
+from .space_heat import SpaceHeatHistory, compressor_kw
 
 OUTLET = 'sensor.vp_extract_air_bt21'
 CONDENSER = 'sensor.vp_condenser_bt12'
+EVAPORATOR = 'sensor.vp_evaporator_bt16'
 BT1 = 'sensor.vp_current_outd_temp_bt1'
 FREQUENCY = 'sensor.vp_current_compressor_frequency'
 MAXIMUM = 'sensor.vp_max_compressor_frequency'
@@ -21,14 +23,14 @@ INLINE = 'sensor.vp_power_internal_add_heat'
 DM = 'sensor.vp_degree_minutes_2'
 STATUS = ('sensor.vp_status', 'sensor.vp_status_compressor')
 IDS = (ROOM1, ROOM2, PRIORITY, SUPPLY, FLOW, INLET, OUTLET, CONDENSER,
-       BT1, FREQUENCY, MAXIMUM, INLINE, DM, *STATUS)
+       BT1, FREQUENCY, MAXIMUM, INLINE, DM, EVAPORATOR, *STATUS)
 TEMPERATURES = (INLET, OUTLET, CONDENSER)
 HEARTBEAT = (*TEMPERATURES, FREQUENCY, DM, SUPPLY)
 SUSTAINED_COMPRESSOR_HEAT_KW = 2.0
 SUSTAINED_REFERENCE_HZ = 70.
 AIR_HEAT = .00034  # kW per (m³/h × K)
 REFERENCE_FLOW = 150.  # The persistent HLC is expressed at this airflow.
-HISTORY_VERSION = 2
+HISTORY_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,10 @@ class Reading:
     demand: bool
     defrost: bool
     dhw: bool
+    electric_kw: float | None = None
+    inlet: float | None = None
+    bt12: float | None = None
+    evaporator: float | None = None
 
 
 def reading(states, now, recent_flow=None):
@@ -67,24 +73,30 @@ def reading(states, now, recent_flow=None):
         return None
     defrost = any('defrost' in state or 'avfrost' in state for state in status)
     dhw = priority.state == 'Hot water'
-    flow = airflow(states, now)
-    if flow is not None and not 50 <= flow <= 500:
-        flow = None
-    if flow is None:
-        flow = recent_flow
+    measured_flow = airflow(states, now)
+    qualified_flow = measured_flow is None or 50 <= measured_flow <= 500
+    flow = measured_flow if measured_flow is not None and qualified_flow else recent_flow
+    inlet, outlet, condenser = (value(entity) for entity in TEMPERATURES)
+    if not (condenser is not None and 10 <= condenser <= 80
+            and states[CONDENSER].attributes.get('unit_of_measurement') in ('°C', 'C')):
+        condenser = None
+    electric = 0. if frequency == 0 else compressor_kw(frequency, condenser) if condenser is not None else None
+    evaporator = value(EVAPORATOR)
+    if not (evaporator is not None and -40 <= evaporator <= 40
+            and states[EVAPORATOR].attributes.get('unit_of_measurement') in ('°C', 'C')):
+        evaporator = None
     heat = 0.
     if priority.state == 'Heating' and not defrost and frequency >= 20:
-        inlet, outlet, condenser = (value(entity) for entity in TEMPERATURES)
         if (flow is None or None in (inlet, outlet, condenser)
                 or any(states[e].attributes.get('unit_of_measurement') not in ('°C', 'C') for e in TEMPERATURES)
                 or not (5 <= inlet <= 40 and -35 <= outlet <= 45 and 10 <= condenser <= 80)):
             heat = None
         else:
             sensible = 1.206 * flow / 3600 * max(0., inlet - outlet)
-            electric = frequency * (.0161 + .000208 * (condenser - 45))
             heat = sensible + electric
     return Reading(now, rooms, outside, heat, inline, frequency, limit, flow, supply,
-                   minutes <= -120, defrost, dhw)
+                   minutes <= -120, defrost, dhw, electric if qualified_flow or not heat else None,
+                   inlet, condenser, evaporator)
 
 
 @dataclass(frozen=True)
@@ -279,6 +291,7 @@ class BuildingModel:
                                          for key in ('heat_loss_kw_per_k', 'thermal_capacity_kwh_per_k')))
         self.nights = deque(maxlen=45)
         self.capacity = deque(maxlen=96)
+        self.space_heat = SpaceHeatHistory()
         self.history_checked = False
         self.previous = None
         self.missing_since = None
@@ -293,7 +306,8 @@ class BuildingModel:
     def dump(self):
         return {'nights': [asdict(n) for n in self.nights], 'capacity': [asdict(c) for c in self.capacity],
                 'history_version': HISTORY_VERSION, 'history_checked': self.history_checked,
-                'heat_balance': asdict(self.heat_balance)}
+                'heat_balance': asdict(self.heat_balance),
+                'space_heat_runs': [asdict(r) for r in self.space_heat.runs]}
 
     def restore(self, data):
         if not data:
@@ -313,6 +327,8 @@ class BuildingModel:
                 return
             self.nights.extend(nights[-self.nights.maxlen:])
             self.capacity.extend(capacity[-self.capacity.maxlen:])
+            if isinstance(data.get('space_heat_runs'), list):
+                self.space_heat.restore(data['space_heat_runs'][-self.space_heat.runs.maxlen:])
             self.history_checked = data.get('history_version') == HISTORY_VERSION and data.get('history_checked') is True
         except (KeyError, TypeError, ValueError):
             return
@@ -330,6 +346,8 @@ class BuildingModel:
 
     def merge(self, history):
         nights = {n.day: n for n in history.nights}
+        airflow_added = any(n.airflow_degree_hours is None and (updated := nights.get(n.day))
+                            and updated.airflow_degree_hours is not None for n in self.nights)
         for n in self.nights:
             if n.airflow_degree_hours is not None or n.day not in nights:
                 nights[n.day] = n
@@ -338,12 +356,14 @@ class BuildingModel:
         self.nights.extend(sorted(nights.values(), key=lambda n: n.day))
         self.capacity.clear()
         self.capacity.extend(sorted(cycles.values(), key=lambda c: c.end))
-        self.heat_balance = self.heat_balance.learn(list(self.nights), refreshed_history=not self.history_checked)
+        self.space_heat.merge(history.space_heat)
+        self.heat_balance = self.heat_balance.learn(list(self.nights), refreshed_history=airflow_added)
         self.history_checked = True
         self.revision += 1
 
     def observe(self, current, disturbed=False):
         if current is None or current.heat is None:
+            self.space_heat.window = None
             if disturbed:
                 self.night = None
             if self.missing_since is None and self.previous is not None:
@@ -366,6 +386,7 @@ class BuildingModel:
         if previous is None or not 30 <= current.time - previous.time <= 600:
             self._finish_night()
             self.cycle = None
+            self.space_heat.window = None
             self.continuous_hours = 0.
             self.filtered_heat = current.heat
             return
@@ -377,6 +398,8 @@ class BuildingModel:
         self.filtered_heat = heat + (old_heat - heat) * exp(-hours)
 
         self._capacity(previous, current, hours)
+        if self.space_heat.observe(previous, current):
+            self.revision += 1
         self._overnight(previous, current, hours, old_heat, disturbed)
 
     def _overnight(self, previous, current, hours, old_heat, disturbed):
@@ -484,7 +507,8 @@ class BuildingModel:
         parameters = (fit.heat_loss_kw_per_k, fit.thermal_capacity_kwh_per_k, fit.internal_gain_kw)
         recent_error = median(abs(_temperature_change(n, parameters) - n.change) for n in nights[-5:]) if nights else None
         result = {'nights': len(nights), 'capacity_periods': len(capacities),
-                  'capacity_samples': capacities, 'validated': bool(fit.validated_day),
+                  'capacity_samples': capacities, 'space_heat_runs': tuple(self.space_heat.runs),
+                  'validated': bool(fit.validated_day),
                   **asdict(fit), 'reference_airflow_m3h': REFERENCE_FLOW,
                   'effective_heat_loss_kw_per_k': fit.heat_loss_kw_per_k,
                   'recent_balance_error_c': recent_error,

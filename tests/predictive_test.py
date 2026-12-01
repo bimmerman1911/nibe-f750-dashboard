@@ -1,5 +1,6 @@
 """Forecast parsing, thermal model and background source integration checks."""
 from datetime import datetime, timezone, timedelta
+from dataclasses import replace
 import unittest
 import sys
 from types import ModuleType
@@ -160,6 +161,24 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(event['action'] == 'dhw' for step in hour for event in step['activity']))
         self.assertTrue(load('ventilation').coasting_hour(hour, BASE, BASE+3600))
         self.assertTrue(all(step['ventilation_mode'] == 1 for step in hour))
+
+    async def test_qualified_compressor_runs_reach_the_live_forecast(self):
+        from space_heat_test import NOW, efficiency_runs
+        hass, states, _ = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
+        for entity, state, unit in (('sensor.vp_reference_air_speed_sensor', '170', 'm³/h'),
+                                    ('sensor.vp_exhaust_air_bt20', '20', '°C')):
+            states[entity] = SimpleNamespace(state=state, attributes={'unit_of_measurement': unit},
+                                             last_reported=datetime.fromtimestamp(BASE, timezone.utc))
+        building = load('building').BuildingModel('Europe/Stockholm')
+        building.space_heat.runs.extend(replace(row, end=BASE+(row.end-NOW)) for row in efficiency_runs())
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home', 'room_min_c': 19.})
+        predictor.adaptive_model = {'building_heat_loss': building.estimate(BASE)}
+        result = await predictor.async_update(states, BASE)
+        self.assertEqual(result['status'], 'Adaptive schedule')
+        self.assertIn(50, result['model']['space_heat_observations']['supported_hz_by_airflow']['170.0'])
+        self.assertTrue(any(row['strategy'] == 'price-aware steady' for row in result['planning']['candidate_costs']))
+        self.assertNotIn('_space_heat_tables', result['model'])
 
     async def test_missing_current_temperatures_stop_recommendations(self):
         hass,states,calls=self.make()
