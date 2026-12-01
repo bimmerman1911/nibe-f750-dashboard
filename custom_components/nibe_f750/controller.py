@@ -14,11 +14,11 @@ from .accounting import Accounting
 from .degree_recovery import DegreeMinuteRecovery
 from .predictive import DEFAULTS, active_compressor_heat
 from .supervisor import request as adaptive_request
-from .engine import restore_dhw, calculate, fresh, number, C1, SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY
+from .engine import restore_dhw, calculate, fresh, number, C1, C2, SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY
 from .inline import CAP_ENTITY, START_GRACE, WRITE_INTERVAL, power_option, supports_window
-from .ventilation import (FAN_SPEED, MODE_DATAPOINT, PERIOD as FAN_PERIOD, VentilationHistory,
-                          backfill as backfill_ventilation, lease_end, normal_commitment,
-                          observed_mode, requested_mode)
+from .ventilation import (FAN_SPEED, MINIMUM_MODE, MODE_DATAPOINT, NATIVE_PERIOD, VentilationHistory,
+                          backfill as backfill_ventilation, hourly_choice, lease_end, native_expiry,
+                          observed_mode, owned_preset, requested_mode)
 
 _LOGGER = logging.getLogger(__name__)
 DOMAIN = 'nibe_f750'
@@ -311,12 +311,13 @@ class Controller:
             self.data['ventilation_lease'] = lease = {}
         fan_mode = observed_mode(states, now) if device else None
         fan_until = lease_end(lease, now)
-        held = fan_until > now
+        held = fan_until > now and fan_mode == lease.get('mode')
+        fan_managed = fan_mode == 0 or owned_preset(fan_mode, lease, now)
         ventilation_state = (device, fan_mode, held, self.data['enabled'])
         if self.predictor and ventilation_state != self.ventilation_state:
             self.ventilation_state = ventilation_state
             self.predictor.last_refresh = None
-        if ventilation_enabled and device and fan_mode == 0 and not held and self.data['enabled']:
+        if ventilation_enabled and device and fan_managed and not held and self.data['enabled']:
             preview = self.forecast.get('ventilation', {})
             preview_start = number(preview.get('start'))
             if (preview_start is not None and self._write_window_open(now)
@@ -376,9 +377,8 @@ class Controller:
                     self.predictor.last_refresh = None
                 self.predictor.command_not_before = max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)
                 self.predictor.ventilation = {'runs': tuple(self.ventilation.runs), 'active_mode': fan_mode,
-                                              'until': fan_until if held else 0., 'options': options} if (
-                    ventilation_enabled and self.data['enabled'] and device and
-                    (fan_mode == 0 or (held and fan_mode == lease.get('mode')))) else None
+                    'until': fan_until if held else 0., 'native_expires_at': native_expiry(lease, now),
+                    'options': options} if ventilation_enabled and self.data['enabled'] and device and fan_managed else None
                 self.forecast = await asyncio.wait_for(self.predictor.async_update(states, now), timeout=30)
                 generated = self.forecast.get('generated_at')
                 if generated is not None and generated != self.last_prediction:
@@ -478,30 +478,37 @@ class Controller:
             self.control['c1_commitment_until']=self.data['c1_changed']+2880. if self.data['c1_direction'] else None
         self.control['command_not_before']=max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)
         self.control['inline_heat'] = self._inline_status()
+        fan_choice = None
         if device:
             actual = observed_mode(states, now)
             forecast_ready = bool(self.forecast.get('steps') and result['targets'] and self.data['enabled']
                                   and self.control.get('mode') != 'Thermostat fallback')
-            can_commit = ventilation_enabled and forecast_ready
-            normal_until = normal_commitment(actual, now, lease, self.forecast, can_commit)
-            fan_request = requested_mode(actual, now, lease, self.forecast, can_commit)
+            fan_choice = hourly_choice(actual, now, lease, self.forecast, ventilation_enabled and forecast_ready)
+            fan_request = requested_mode(actual, now, lease, fan_choice)
+            if (fan_request == MINIMUM_MODE and fan_choice and fan_choice.get('coast_override')
+                    and len(result['writes']) >= 3):
+                # The mandatory hourly fan change takes the secondary shunt's
+                # place in this batch. C1 and hot-water writes are preserved.
+                result['writes'] = [write for write in result['writes'] if write[0] != C2]
             if fan_request is not None and len(result['writes']) < 3:
                 result['writes'].append((VENTILATION_ACTION, fan_request))
-            elif normal_until:
-                self.data['ventilation_lease'] = {'mode': 0, 'until': normal_until, 'device': device}
-                self.predictor.last_refresh = None
+            elif fan_request is None and fan_choice:
+                self.data['ventilation_lease'] = {'mode': actual, 'until': fan_choice['end'], 'device': device,
+                                                 'native_expires_at': native_expiry(lease, now) if actual else None}
                 await self.store.async_save(dict(self.data))
-            elif actual == 0 and fan_until and now >= fan_until:
+            elif actual == 0 and lease and now >= fan_until:
                 self.data['ventilation_lease'] = {}
                 await self.store.async_save(dict(self.data))
+            current_lease = self.data['ventilation_lease']
+            active_lease = actual == current_lease.get('mode')
             self.control['ventilation'] = {**self.forecast.get('ventilation', {}), 'active_mode': actual,
-                                           'committed_until': normal_until or (fan_until if held else None),
-                                           'native_expires_at': fan_until if held and lease.get('mode') else None}
+                'committed_until': (lease_end(current_lease, now) or None) if active_lease else None,
+                'native_expires_at': (native_expiry(current_lease, now) or None) if active_lease else None}
             if not ventilation_enabled:
                 self.control['ventilation']['reason'] = 'Ventilation optimisation is off'
             elif actual is None:
                 self.control['ventilation']['reason'] = 'Waiting for a matching preset fan speed'
-            elif actual and not held:
+            elif actual and not owned_preset(actual, current_lease, now):
                 self.control['ventilation']['reason'] = 'Waiting for the heat pump to return to Normal'
             else:
                 self.control['ventilation'].setdefault('reason', 'Waiting for a usable ventilation forecast')
@@ -546,8 +553,6 @@ class Controller:
             if not self.data['enabled'] and not release:
                 continue
             self.data['last_attempt'] = self.clock()
-            if entity == VENTILATION_ACTION and value != 0:
-                self.data['ventilation_lease'] = {'mode': value, 'until': self.clock() + FAN_PERIOD, 'device': device}
             # A failed durable reservation must prevent the cloud call.
             await self.store.async_save(dict(self.data))
             if self.stopping:
@@ -560,6 +565,9 @@ class Controller:
                 if entity == VENTILATION_ACTION:
                     await self.hass.services.async_call('myuplink', 'set_datapoint',
                         {'device_id': device, 'datapoint_id': MODE_DATAPOINT, 'value': str(value)}, blocking=True)
+                    self.data['ventilation_lease'] = {'mode': value, 'device': device,
+                        'until': fan_choice['end'] if fan_choice else 0.,
+                        'native_expires_at': self.clock() + NATIVE_PERIOD if value else None}
                     if self.predictor:
                         self.predictor.last_refresh = None
                 else:

@@ -1,4 +1,4 @@
-"""Four-hour F750 preset decisions and observed sensible heat recovery."""
+"""Hourly F750 preset decisions and observed sensible heat recovery."""
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -14,7 +14,9 @@ from .engine import PRIORITY, SUPPLY, fresh, number
 
 FAN_SPEED = 'sensor.vp_exhaust_air_fan_speed'
 BS1 = 'sensor.vp_value_air_velocity_sensor_bs1'
-PERIOD = 4 * 3600
+PERIOD = 3600
+NATIVE_PERIOD = 4 * 3600
+MINIMUM_MODE = 1
 MODE_DATAPOINT = 47260
 HISTORY_ENTITIES = tuple(dict.fromkeys((FAN_SPEED, BS1, FLOW, BT1, INLET, OUTLET, CONDENSER, SUPPLY,
                                        FREQUENCY, PRIORITY, *STATUS, *HEARTBEAT)))
@@ -45,31 +47,78 @@ def lease_end(lease, now):
     return end if end is not None and 0 < end <= now + PERIOD else 0.
 
 
-def requested_mode(actual, now, lease, forecast, active):
-    """Wait for native expiry before renewing a preset, including the same ID."""
-    until = lease_end(lease, now)
-    if actual is None or now < until:
-        return None
-    if actual != 0:
-        # Allow a poll for the native return, then restore an owned preset
-        # if the timer did not switch it back. Respect manual selections.
-        return 0 if until and now >= until + 180 and actual == lease.get('mode') else None
-    recommendation = forecast.get('ventilation', {})
-    start = number(recommendation.get('start'))
-    if (active and recommendation.get('mode') in range(1, 5) and start is not None
-            and 0 <= now - start <= 180):
-        return recommendation['mode']
-    return None
+def native_expiry(lease, now):
+    # Older stores used the four-hour native return for both expiries.
+    expiry = number(lease.get('native_expires_at', lease.get('until'))) if lease.get('mode') else None
+    return expiry if expiry is not None and 0 < expiry <= now + NATIVE_PERIOD else 0.
 
 
-def normal_commitment(actual, now, lease, forecast, enabled):
+def owned_preset(actual, lease, now):
+    return bool(actual and actual == lease.get('mode') and native_expiry(lease, now))
+
+
+def hourly_choice(actual, now, lease, forecast, enabled):
     choice = forecast.get('ventilation', {})
     start, end = number(choice.get('start')), number(choice.get('end'))
-    if (enabled and actual == 0 and now >= lease_end(lease, now) and choice.get('committable')
-            and choice.get('mode') == 0 and start is not None and end is not None
+    if (enabled and (actual == 0 or owned_preset(actual, lease, now))
+            and (actual != lease.get('mode') or now >= lease_end(lease, now))
+            and choice.get('committable') and choice.get('mode') in range(5) and start is not None
             and 0 <= now - start <= 180 and end == start + PERIOD):
-        return end
+        return choice
     return None
+
+
+def requested_mode(actual, now, lease, choice):
+    expiry = native_expiry(lease, now)
+    if choice:
+        mode = choice['mode']
+        if mode != actual or (mode and expiry < choice['end'] - 60):
+            return mode
+    # Allow a poll for the native return, then restore an owned preset if its
+    # timer did not switch it back. A manually selected speed is left alone.
+    if owned_preset(actual, lease, now) and now >= expiry + 180:
+        return 0
+    return None
+
+
+def coasting_hour(steps, start, end):
+    """Require a full hour with no space-heat activity. DHW counts as coast."""
+    covered = 0.
+    for step in steps:
+        if step['end'] <= start or step['start'] >= end:
+            continue
+        for event in step.get('activity', [step]):
+            seconds = min(end, event['end']) - max(start, event['start'])
+            if seconds <= 1e-4:
+                continue
+            if event['action'] not in ('off', 'dhw'):
+                return False
+            covered += seconds
+    return covered >= end - start - 1e-3
+
+
+def apply_coasting(slots, assessment, forecast, minimum_slots, *, first_only=False):
+    blocks = assessment.get('blocks', ())
+    coast = []
+    updated = []
+    for block in blocks:
+        start, end = block['start'], block['end']
+        if (start >= assessment['start'] and end - start == PERIOD
+                and (not first_only or start == assessment['start'])
+                and start in minimum_slots and coasting_hour(forecast['steps'], start, end)):
+            if block['mode'] != MINIMUM_MODE:
+                coast.append(start)
+            block = {**block, 'mode': MINIMUM_MODE, 'fan_percent': PRESETS[MINIMUM_MODE][0], 'coasting': True}
+        updated.append(block)
+    first = next((block for block in updated if block['start'] == assessment['start']), None)
+    if first and first.get('coasting'):
+        assessment = {**assessment, 'mode': MINIMUM_MODE, 'coast_override': True,
+                      'reason': 'Minimum ventilation during planned space-heating coast'}
+    assessment = {**assessment, 'blocks': updated}
+    if not coast:
+        return slots, assessment
+    replacements = {row['start']: row for start in coast for row in minimum_slots[start]}
+    return [replacements.get(row['start'], row) for row in slots], assessment
 
 
 @dataclass(frozen=True)
@@ -253,6 +302,7 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
     """Simulate complete preset sequences and retain a small, diverse set of continuations."""
     active = context['active_mode']
     until = context['until']
+    native_until = context.get('native_expires_at', until)
     start = max(now, earliest, until)
     horizon = slots[-1]['end']
     starts = [start + i * PERIOD for i in range(max(0, int((horizon - start + 1e-6) // PERIOD)))]
@@ -269,21 +319,23 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
     fan_max_kw = context['options'].get('ventilation_fan_power_w', 140.) / 1000
     reference_hz = model['frequency_reference_hz']
     assessment = {'mode': 0, 'active_mode': active, 'start': start, 'end': end,
-                  'native_expires_at': until if active and until else None,
+                  'native_expires_at': native_until if active and native_until else None,
                   'committable': False, 'candidates': []}
-    original = list(split_slots(slots, until, *starts, start + len(starts) * PERIOD))
+    original = list(split_slots(slots, native_until, *starts, start + len(starts) * PERIOD))
     caps = [air_limit(idx, flow) for idx, (_, flow) in enumerate(PRESETS)]
     observed = [[] for _ in PRESETS]
     for run in context['runs']:
         observed[int(run.mode)].append(run)
 
-    def preset_slots(idx, source):
+    def preset_slots(idx, source, *, fallback=False):
         if not source:
             return [], []
         percent, flow = PRESETS[idx]
         cap = caps[idx]
         if cap is None or cap < min_hz:
-            return None, []
+            if not fallback:
+                return None, []
+            cap = max(min_hz, context['actual_max_hz'] * min(1., flow / PRESETS[active][1]))
         rows, fits = [], []
         for slot in source:
             supply = max(24., min(55., context['supply'] + .8 * (context['outside'] - slot['outdoor'])))
@@ -310,25 +362,23 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
         return rows, fits
 
     head = [s for s in original if s['start'] < start]
-    head_slots, _ = preset_slots(active, [s for s in head if s['start'] < until])
-    bridge, _ = preset_slots(0, [s for s in head if s['start'] >= until])
-    tail, _ = preset_slots(0, [s for s in original if s['start'] >= start + len(starts) * PERIOD])
-    if any(part is None for part in (head_slots, bridge, tail)):
-        return slots, {**assessment, 'reason': 'Normal or active preset capacity cannot be estimated'}
-
-    variants, info, prices = [], [], []
+    head_slots, _ = preset_slots(active, [s for s in head if s['start'] < native_until], fallback=True)
+    bridge, _ = preset_slots(0, [s for s in head if s['start'] >= native_until], fallback=True)
+    tail, _ = preset_slots(0, [s for s in original if s['start'] >= start + len(starts) * PERIOD], fallback=True)
+    variants, info, prices, minimum_slots = [], [], [], {}
     for begin in starts:
         block = [s for s in original if begin <= s['start'] < begin + PERIOD]
         rows, options = {}, {}
         for idx, (percent, flow) in enumerate(PRESETS):
-            rows[idx], fits = preset_slots(idx, block)
+            rows[idx], fits = preset_slots(idx, block, fallback=idx == 0)
             spread = max((fit['spread'] for fit in fits), default=1.)
             options[idx] = {'mode': idx, 'fan_percent': percent, 'flow_m3h': flow,
                             'samples': min((fit['samples'] for fit in fits), default=0),
                             'confident': bool(fits) and spread <= .25
                             and all(fit['recovery_per_hz'] is not None for fit in fits), 'spread': spread}
-        if rows[0] is None:
-            return slots, {**assessment, 'reason': 'Normal capacity cannot be estimated'}
+        minimum_slots[begin] = rows[MINIMUM_MODE]
+        if minimum_slots[begin] is None:
+            minimum_slots[begin], _ = preset_slots(MINIMUM_MODE, block, fallback=True)
         variants.append(rows)
         info.append(options)
         prices.append(sum(abs(s['price']) * s['dt'] for s in block))
@@ -352,7 +402,11 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
     normal = (0,) * len(starts)
     if not starts:
         return scenario(normal), {**assessment, 'blocks': display(normal),
-                                  'reason': 'A complete four-hour price and weather window is unavailable'}
+                                  'committable': start < horizon,
+                                  'reason': 'A complete hourly price and weather window is unavailable'}, {}
+    if not context.get('compare_presets', True):
+        return scenario(normal), {**assessment, 'blocks': display(normal), 'committable': True,
+                                  'reason': 'Waiting for an exhaust-air reading for preset comparison'}, minimum_slots
 
     plans = {}
     limited = False
@@ -448,7 +502,7 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
             exposure = sum(prices[i] for i in changed)
             total_exposure = sum(prices)
             cost_share = abs(base_cost) * exposure / total_exposure if total_exposure else 0.
-            margin = max(.10, exposure * .025, cost_share * max(.025, spread / 2))
+            margin = max(.025, exposure * .025, cost_share * max(.025, spread / 2))
             score = selection_key(plan)[2]
             saving = base_cost - score
             stats[idx].update(cost=plan['model_cost'], sequence=list(path), equivalent=bool(comparable),
@@ -462,4 +516,4 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
                       evaluated_sequences=len(plans), search_limited=limited,
                       reason='Lower modelled electricity cost at equivalent comfort' if selected[0] else
                       'Normal is the lowest confident option')
-    return scenario(selected), assessment
+    return scenario(selected), assessment, minimum_slots

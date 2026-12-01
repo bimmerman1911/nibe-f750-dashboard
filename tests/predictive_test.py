@@ -143,6 +143,24 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(result['planning']['building_heat_loss']['effective_heat_loss_kw_per_k'], .1102)
         self.assertTrue(all(abs(slot['ventilation_loss_delta'] - .0102) < 1e-8 for slot in result['steps']))
 
+    async def test_coasting_while_making_hot_water_forecasts_minimum_airflow(self):
+        hass, states, _ = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
+        for entity, value in ((engine.ROOM1, '21.5'), (engine.ROOM2, '21.5'),
+                              (engine.PRIORITY, 'Off'), (engine.DHW, 'Normal'),
+                              ('sensor.vp_degree_minutes_2', '0'), ('sensor.vp_current_compressor_frequency', '0'),
+                              ('sensor.vp_hot_water_top_bt7', '41'), ('sensor.vp_hot_water_charging_bt6', '41')):
+            states[entity].state = value
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home', 'room_min_c': 18.5, 'room_max_c': 24.})
+        predictor.ventilation = {'runs': (), 'active_mode': 0, 'until': 0., 'options': {}}
+        result = await predictor.async_update(states, BASE)
+        self.assertEqual(result['status'], 'Adaptive schedule')
+        self.assertTrue(result['ventilation']['coast_override'])
+        hour = result['steps'][:4]
+        self.assertTrue(any(event['action'] == 'dhw' for step in hour for event in step['activity']))
+        self.assertTrue(load('ventilation').coasting_hour(hour, BASE, BASE+3600))
+        self.assertTrue(all(step['ventilation_mode'] == 1 for step in hour))
+
     async def test_missing_current_temperatures_stop_recommendations(self):
         hass,states,calls=self.make()
         states[engine.ROOM1].state='unavailable'

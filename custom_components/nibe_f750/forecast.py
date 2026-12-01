@@ -12,7 +12,7 @@ from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
 from .air_limit import airflow
 from .local_weather import anchor_smhi, correct_outdoor
-from .ventilation import INLET, plan_slots as ventilation_slots, read_number
+from .ventilation import INLET, apply_coasting, plan_slots as ventilation_slots, read_number
 
 class Predictor:
     def __init__(self, hass, options=None):
@@ -161,9 +161,10 @@ class Predictor:
             def evaluate():
                 planned_slots, upper_hz = slots, max_hz
                 ventilation = None
+                minimum_slots = {}
                 context = self.ventilation
                 inlet = read_number(states, INLET, now)
-                if context and inlet is not None and 8 <= inlet <= 35 and measured is not None:
+                if context and measured is not None:
                     upper = model['frequency_reference_hz']
                     def preset_limit(idx, volume):
                         if self.air_limit:
@@ -174,11 +175,12 @@ class Predictor:
                         return replay_plan(rows, states, now, model, response, min_hz, upper,
                                            self.command_not_before, comparison_budget, response.get('emitter'),
                                            width=1, strategy='flex')
-                    ventilation_context = {**context, 'inlet': inlet, 'room': room, 'outside': measured,
-                                           'supply': current_supply or 35., 'actual_max_hz': max_hz,
-                                           'capacity_samples': samples}
+                    inlet_known = inlet is not None and 8 <= inlet <= 35
+                    ventilation_context = {**context, 'inlet': inlet if inlet_known else room,
+                        'compare_presets': inlet_known, 'room': room, 'outside': measured,
+                        'supply': current_supply or 35., 'actual_max_hz': max_hz, 'capacity_samples': samples}
                     try:
-                        planned_slots, ventilation = ventilation_slots(
+                        planned_slots, ventilation, minimum_slots = ventilation_slots(
                             slots, ventilation_context, now, self.command_not_before, model, min_hz,
                             preset_limit, compare, ReservedBudget(budget, 6.))
                     except (ValueError, RuntimeError) as err:
@@ -186,9 +188,26 @@ class Predictor:
                         ventilation = {'mode': 0, 'reason': f'Preset comparison unavailable. {err}'}
                     if planned_slots is not slots:
                         upper_hz = upper
+                inline_reserve = 3. if can_plan_inline else 0.
+                coast_reserve = 1. if minimum_slots else 0.
                 result=joint_plan(planned_slots,states,now,model,response,min_hz,upper_hz,
-                    command_not_before=self.command_not_before,budget=ReservedBudget(budget,3.) if can_plan_inline else budget,
+                    command_not_before=self.command_not_before,budget=ReservedBudget(budget,inline_reserve + coast_reserve),
                     emitter=response.get('emitter'),incumbent=self.result)
+                if minimum_slots:
+                    initial_balance = result['planning'].get('heat_balance', {})
+                    for first_only in (False, True):
+                        adjusted, ventilation = apply_coasting(planned_slots, ventilation, result, minimum_slots,
+                                                              first_only=first_only)
+                        if adjusted is planned_slots:
+                            break
+                        planned_slots = adjusted
+                        result = replay_plan(planned_slots, states, now, model, response, min_hz, upper_hz,
+                            self.command_not_before, ReservedBudget(budget, inline_reserve), response.get('emitter'),
+                            width=1, strategy='previous', incumbent=result)
+                        command = next((c for c in result['commands'] if not c['locked']), {})
+                        result['planning']['heat_balance'] = {**initial_balance, 'reference_before_coast_ventilation': True,
+                            'selected': {**result['heat_balance'], 'cost': result['model_cost'],
+                                'first_command': {k: command[k] for k in ('start', 'offset', 'action') if k in command}}}
                 if ventilation is not None:
                     result['ventilation'] = ventilation
                 if can_plan_inline:

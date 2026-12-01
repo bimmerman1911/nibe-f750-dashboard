@@ -37,11 +37,13 @@ Smart Control first simulates a schedule that uses the F750’s available space-
 
 Home Assistant diagnostics report the estimated heat delivered, net losses and colder-room temperatures for the selected schedule, the capacity reference and an evaluated coast when available. Recent decisions keep these figures for later review.
 
-## Four-hour ventilation optimisation — v0.37.0
+## Hourly ventilation optimisation — v0.41.0
 
-Confirm the F750's existing fan percentages for modes 0–4 are **78%, 68%, 85%, 92%, 98%**, and set their temporary return times to **four hours** in menu **1.9.6**. Then enable **Optimise four-hour ventilation presets** in the integration options. Smart Control sends preset IDs through `myuplink.set_datapoint` (datapoint 47260) using the device associated with its fan-speed sensor. It shares the existing cloud-write budget and uses the F750's timer for native return to Normal.
+Confirm the F750's existing fan percentages for modes 0–4 are **78%, 68%, 85%, 92%, 98%** and keep their temporary return times at **four hours** in menu **1.9.6**. Enable **Optimise ventilation hourly** in the integration options. Smart Control sends preset IDs through `myuplink.set_datapoint` (datapoint 47260) using the device associated with its fan-speed sensor. It shares the existing cloud-write budget and uses the four-hour timer as a fallback to Normal.
 
-The planner compares all five presets for the next decision and a bounded set of sequences across the full price and weather horizon, up to 24 hours. Only the next four-hour speed is confirmed at its boundary. Later blocks are provisional, and any final partial block uses Normal. Electricity includes the modulating compressor, fan, hot-water heating and available inline heat. The model uses the BS1 curve for forecast airflow and applies the same airflow correction to the building HLC for each preset. It learns sensible recovery per compressor Hz and defrost time from comparable operating runs and uses a cubic fan estimate configurable in the integration options. A temporary preset needs sufficient evidence of savings at comparable room and hot-water comfort. Home Assistant diagnostics show the forecast blocks and sample coverage. The circuit diagram shows the live GQ2 fan percentage on the discharge-air duct.
+The planner reviews the fan preset after each hourly decision period using the full known price and weather horizon, up to 24 hours. A full hour with no planned space heating uses **Speed 1 (68%)**, including hours that contain hot-water charging. Other hours use the usual comparison of electricity costs and comfort. The controller writes a preset when it changes or when the native timer is about to interrupt a temporary speed that is still needed. Later hours are provisional, and any final partial hour uses Normal.
+
+Electricity includes the modulating compressor, fan, hot-water heating and available inline heat. The model uses the BS1 curve for forecast airflow and applies the airflow correction to the building HLC for each preset. It learns sensible recovery per compressor Hz and defrost time from comparable operating runs. Home Assistant diagnostics show hourly decisions and sample coverage. The circuit diagram shows the live GQ2 fan percentage.
 
 ## Provisional compressor output — v0.34.4
 
