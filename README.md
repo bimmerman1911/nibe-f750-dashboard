@@ -23,6 +23,10 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Secondary room temperature balancing — v0.43.1
+
+C2 now follows the measured C1 room temperature. The controller raises the mixing-valve offset when downstairs is cooler and supply is available. It trims the offset when downstairs is warmer so the underfloor circuit leaves heat available for the radiators.
+
 ## Full-horizon heat optimisation — v0.43.0
 
 The planner uses HiGHS to optimise heat production across the overlap of published prices and weather, including tomorrow's prices when available. It models building heat storage, compressor load and startup, the write gate, COP, and the compressor time reserved by a candidate hot-water schedule. Home Assistant installs the solver as an integration dependency.

@@ -177,8 +177,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         states[engine.SUPPLY].state='30'
         self.assertIn(engine.C2,[e for e,v in engine.calculate(states,self.hass.time,12)['writes']])
         states[engine.ROOM2].state='19.6'
-        self.assertNotIn(engine.C2,[e for e,v in engine.calculate(states,self.hass.time,12)['writes']])
-        self.assertEqual(result['targets'], [20,20])
+        self.assertEqual(dict(engine.calculate(states,self.hass.time,12)['writes'])[engine.C2], -1)
+        self.assertEqual(result['targets'], [20, 19.1])
         states[engine.ROOM1].state = 'unknown'
         self.assertEqual(engine.calculate(states,self.hass.time,12)['targets'],[])
         states[engine.ROOM1].state = '20'

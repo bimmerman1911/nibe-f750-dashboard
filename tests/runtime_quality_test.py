@@ -17,11 +17,11 @@ class RuntimeQualityTests(unittest.IsolatedAsyncioTestCase):
         Store.saved=None;Store.other={}
         self.hass=Fixture()
 
-    async def test_fallback_uses_configured_preference_and_reports_its_bounds(self):
+    async def test_fallback_uses_configured_primary_preference_and_reports_its_bounds(self):
         predictor=Predictor({'room_min_c':18.,'room_target_c':21.,'room_max_c':22.})
         controller=runtime.Controller(self.hass,clock=lambda:self.hass.time,predictor=predictor)
         await controller.async_start()
-        self.assertEqual(controller.targets,[21,21])
+        self.assertEqual(controller.targets, [21, 20.5])
         self.assertEqual(controller.control['room_min_c'],18)
         self.assertEqual(controller.control['room_target_c'],21)
         self.assertEqual(controller.control['room_max_c'],22)

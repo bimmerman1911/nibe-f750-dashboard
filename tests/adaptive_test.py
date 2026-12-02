@@ -170,7 +170,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         hass=Fixture()
         hass.time=BASE
         hass.states.values['sensor.vp_degree_minutes_2']='-120'
-        hass.states.values.update({engine.ROOM1:'20',engine.ROOM2:'20',engine.C1:'0',engine.C2:'0',engine.DHW:'Normal'})
+        hass.states.values.update({engine.ROOM1:'21.57',engine.ROOM2:'20.46',engine.C1:'0',engine.C2:'-10',engine.DHW:'Normal'})
         class Predictor:
             options={}
             async def async_update(self,states,now):
@@ -182,9 +182,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         controller=runtime.Controller(hass,clock=lambda:hass.time,predictor=Predictor())
         await controller.async_start()
         self.assertEqual(controller.control['mode'],'Adaptive')
-        self.assertEqual(controller.targets,[20,20])
+        self.assertEqual(controller.targets, [20, 21.57])
         calls={data['entity_id']:data for _,_,_,data in hass.calls}
         self.assertEqual(calls[engine.C1]['value'],-1)
+        self.assertEqual(calls[engine.C2]['value'], -9)
         self.assertEqual(calls[engine.DHW]['option'],'Economy')
         count=len(hass.calls)
         await controller.async_tick()

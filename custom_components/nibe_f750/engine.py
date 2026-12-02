@@ -116,8 +116,6 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
     target1=preferred if preferred is not None and 5<=preferred<=35 else 20.
     if control is not None:
         target1 = float(control['target_c'])
-    target2 = target1
-    e1, e2 = target1-r1, target2-r2
     if control is not None and 'offset_c1' in control:
         next1=control['offset_c1']
         transition=control.get('c1_transition',{})
@@ -125,8 +123,8 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
             control.get('protect_heating_capacity') or min(r1,r2)<control.get('room_min_c',19.)
             or max(r1,r2)>control.get('room_max_c',20.5))
     else:
-        error=max(e1,e2)
-        next1=max(0.,current1)+min(4.,max(1.,round(3*error))) if error>.3 else current1-1 if e1<-.3 and e2<-.3 else current1
+        error = target1 - min(r1, r2)
+        next1=max(0.,current1)+min(4.,max(1.,round(3*error))) if error>.3 else current1-1 if error<-.3 else current1
     maximum=number((options or {}).get('room_max_c',max(20.5,target1)))
     if control is None and maximum is not None and max(r1,r2)>maximum:
         next1=min(next1,current1-1)
@@ -163,16 +161,20 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
         next1 = limit_offset_drop(next1, current1, value(SUPPLY), value(REQUIRED), gain, max_diff,
                               offset_levels(primary))
     shortfall = bool(heating and water_valid and value(SUPPLY) < value(REQUIRED)-2)
-    secondary_warmer = r2 > r1
+    # C2 follows the measured primary room so that the floor circuit does not
+    # draw more heat when it is already warmer than the radiator circuit.
+    secondary_error = r1 - r2
     secondary=states.get(C2_REQUIRED)
     secondary_target=number(secondary.state) if fresh(secondary,now) else None
     # Freeze upward shunt integration at primary supply saturation. This never
     # reduces the secondary offset merely because that room is colder.
     saturated=bool(balance or (water_valid and secondary_target is not None and secondary_target>=value(SUPPLY)-1.))
-    increase = bool(heating and water_valid and not saturated and (not shortfall or not secondary_warmer))
-    # This adjusts the native shunt target only. Primary production remains C1.
-    next2 = current2 + (-1 if e2 < -.3 or (persistent_shortfall and shortfall and secondary_warmer)
-                        else 1 if e2 > .3 and increase else 0)
+    if secondary_error < -.3 or (persistent_shortfall and shortfall and secondary_error < 0.):
+        next2 = current2 - 1
+    elif secondary_error > .3 and heating and water_valid and not saturated:
+        next2 = current2 + 1
+    else:
+        next2 = current2
     # Economy is an intentional DHW deferral preset, not a lower reserve.
     # Only a valid forecast supervisor may defer; fallback restores Normal.
     comfort = control['dhw'] if control is not None else 'Normal'
@@ -189,7 +191,7 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
             lo, hi = (number(state.attributes.get(k)) for k in ('min', 'max'))
             if lo is not None and hi is not None and lo <= proposed <= hi and abs(number(state.state)-proposed) > .01:
                 writes.append((entity, proposed))
-    return {'targets': [target1, target2], 'writes': writes, 'shortfall': shortfall,
+    return {'targets': [target1, r1], 'writes': writes, 'shortfall': shortfall,
             'capacity_balance': balance, 'offset_c1': next1, 'temporary_heat_trim': next1 != planned_offset}
 
 
