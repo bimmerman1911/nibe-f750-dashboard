@@ -12,6 +12,8 @@ DEFAULTS = {'heat_loss_kw_per_k': .10, 'thermal_capacity_kwh_per_k': 9.,
 
 # DEFAULTS also defines the units of the existing native offset simulation.
 ACTIVE_COMPRESSOR_HEAT_KW = 2.4
+# Two published market dates can cover 49 real hours at the autumn clock change.
+MARKET_HORIZON_SECONDS = 49 * 3600.
 
 
 def active_compressor_heat(options):
@@ -86,7 +88,7 @@ def timeline_from_points(price_rows, forecast, now):
         return []
     slots=[]
     cursor=now
-    limit=min(now+86400, price_rows[-1]['end'] if price_rows else now, forecast[-1][0] if forecast else now)
+    limit=min(now+MARKET_HORIZON_SECONDS, price_rows[-1]['end'] if price_rows else now, forecast[-1][0] if forecast else now)
     while cursor < limit:
         row=next((p for p in price_rows if p['start'] <= cursor < p['end']),None)
         if row is None:

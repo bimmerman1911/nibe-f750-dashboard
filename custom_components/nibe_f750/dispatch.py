@@ -1,0 +1,287 @@
+"""Full-horizon heat dispatch on the native command clock."""
+from dataclasses import dataclass
+from math import exp, inf, isfinite
+
+from .space_heat import compressor_kw
+
+
+@dataclass(frozen=True)
+class HeatSchedule:
+    heat_kw: tuple
+    scale: float = 1.
+
+
+class Problem:
+    """Small sparse mixed-integer model passed to the native solver in one batch."""
+    def __init__(self):
+        self.lower, self.upper, self.cost, self.binary = [], [], [], []
+        self.row_lower, self.row_upper = [], []
+        self.starts, self.indices, self.values = [0], [], []
+        self.fixed_cost = 0.
+
+    def variable(self, lower=0., upper=inf, cost=0., binary=False):
+        index = len(self.cost)
+        self.lower.append(lower)
+        self.upper.append(upper)
+        self.cost.append(cost)
+        self.binary.append(binary)
+        return index
+
+    def row(self, terms, lower, upper):
+        for variable, coefficient in terms:
+            if coefficient:
+                self.indices.append(variable)
+                self.values.append(coefficient)
+        self.starts.append(len(self.indices))
+        self.row_lower.append(lower)
+        self.row_upper.append(upper)
+
+    def equal(self, terms, value):
+        self.row(terms, value, value)
+
+    def solve(self, seconds):
+        import highspy
+        import numpy as np
+
+        h = highspy.Highs()
+        h.setOptionValue('output_flag', False)
+        h.setOptionValue('time_limit', max(.05, seconds))
+        h.setOptionValue('mip_rel_gap', .001)
+        # A job can be called from different executor threads over its lifetime.
+        # Use the HiGHS default scheduler and bound each call by its own deadline.
+        model = highspy.HighsLp()
+        model.num_col_, model.num_row_ = len(self.cost), len(self.row_lower)
+        model.col_cost_, model.col_lower_, model.col_upper_ = self.cost, self.lower, self.upper
+        model.offset_ = self.fixed_cost
+        model.row_lower_, model.row_upper_ = self.row_lower, self.row_upper
+        model.integrality_ = [highspy.HighsVarType.kInteger if b else highspy.HighsVarType.kContinuous
+                              for b in self.binary]
+        model.a_matrix_.format_ = highspy.MatrixFormat.kRowwise
+        model.a_matrix_.start_ = np.asarray(self.starts, dtype=np.int32)
+        model.a_matrix_.index_ = np.asarray(self.indices, dtype=np.int32)
+        model.a_matrix_.value_ = np.asarray(self.values, dtype=float)
+        if h.passModel(model) != highspy.HighsStatus.kOk:
+            raise RuntimeError('HiGHS could not load heat dispatch')
+        h.run()
+        solution = h.getSolution()
+        info = h.getInfo()
+        diag = {'status': h.modelStatusToString(h.getModelStatus()), 'solve_seconds': round(h.getRunTime(), 3),
+                'model': 'Heat and compressor dispatch with fixed DHW availability and ventilation'}
+        if not solution.value_valid or info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
+            return None, diag
+        diag['dispatch_objective_sek'] = info.objective_function_value
+        if isfinite(info.mip_dual_bound):
+            diag['dispatch_lower_bound_sek'] = info.mip_dual_bound
+            diag['dispatch_gap_sek'] = max(0., info.objective_function_value-info.mip_dual_bound)
+        return solution.col_value, diag
+
+
+def _overlap(row, start, end):
+    return max(0., min(row['end'], end)-max(row['start'], start))
+
+
+def _temperature(steps, initial, at):
+    before = initial
+    for row in steps:
+        if at <= row['end']:
+            share = (at - row['start'])/(row['end']-row['start'])
+            return tuple(a + (row[k]-a)*share for a,k in zip(before, ('room1','room2')))
+        before = (row['room1'], row['room2'])
+    return before
+
+
+def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
+    """Optimise all writable blocks, conditional on the replay's DHW/fan use.
+
+    The electrical curve is a convex envelope within each running interval.
+    Its bound is for this dispatch model. Native offset quantisation, frost,
+    DHW hysteresis and switch timing require the subsequent detailed replay.
+    """
+    steps = reference['steps']
+    requirements = requirements or reference
+    if not all('space_heat_kwh' in row for row in steps):
+        return None, {'status': 'Replay has no space-heating trace'}
+    initial = reference['planning']['initial_state']
+    model = {**model, **reference['model']}
+    hours_lag = model.get('heating_lag_hours', 1.)
+    loss = model['heat_loss_kw_per_k']
+    mass = model['thermal_capacity_kwh_per_k']
+    floor = reference['heat_balance']['comfort_floor_c']
+    estimate = model.get('building_heat_loss', {})
+    old_stored = estimate.get('stored_heat_kw')
+    if old_stored is None:
+        old_stored = model.get('initial_heat_kw', 0.)
+    old_rooms = tuple(initial['rooms'])
+    old_room = sum(old_rooms)/2.
+    old_on = float(initial['compressor_on'] and initial['mode'] == 'Heating')
+    offset_response = reference.get('offset_response', {})
+    offset_gain = offset_response.get('offset_gain', 2.5)
+    start_dm = offset_response.get('start_dm', -60.)
+    theta = offset_response.get('theta', (.35,.25,.75,0.))
+    carry = max(0., min(.98, theta[2]))
+    max_target = initial['required']+offset_gain*(initial['offset_grid'][-1]-initial['offset'])
+    old_temp = old_inventory = old_running = None
+    variables = []
+    writable = False
+    problem = Problem()
+    for command in reference['commands']:
+        start, end = command['start'], command['end']
+        duration = end - start
+        hours = duration/3600.
+        rows = [(row,_overlap(row,start,end)) for row in steps if row['start'] < end and start < row['end']]
+        if not rows:
+            return None, {'status': 'Replay has a gap'}
+        unlocked = not command['locked']
+        water = sum(_overlap(a,start,end) for row,_ in rows for a in row['activity'] if a['action']=='dhw')/duration
+        share = max(0., 1.-water)
+        q_base = sum(row['space_heat_kwh']*dt/(row['end']-row['start']) for row,dt in rows)/hours
+        problem.fixed_cost += sum(row['price']*dt/3600. *
+            (row['compressor_kw'] + row.get('inline_kw',0.) + row.get('ventilation_fan_kw',0.)
+             - (row['space_electric_kwh']*3600./(row['end']-row['start']) if unlocked else 0.))
+            for row,dt in rows)
+        bt12 = sum((row['supply']+1.5)*dt for row,dt in rows)/duration
+        base_loss = loss + sum(row.get('ventilation_loss_delta',0.)*dt for row,dt in rows)/duration
+        # Average heat and power across the published price intervals crossed
+        # by this command. Compressor availability is shared with DHW.
+        levels = []
+        for fraction in (0., .01, .35, .50, .65, .80, 1.):
+            power = heat = 0.
+            for row,dt in rows:
+                limit = row.get('ventilation_max_hz',max_hz)
+                speed = max(min_hz, limit*fraction) if fraction else 0.
+                output = row.get('sustained_heat_kw', model['compressor_heat_kw']*limit/max_hz)*speed/limit
+                duty = row.get('ventilation_duty',1.)
+                watts = compressor_kw(speed, bt12)*duty
+                table = model.get('_space_heat_tables',{}).get(row.get('ventilation_airflow_m3h',model.get('_space_heat_flow')))
+                if speed and table:
+                    output, watts, _ = table.estimate(speed,bt12,output,duty)
+                heat += output*dt
+                power += watts*row['price']*dt/3600.
+            levels.append((heat/duration*share,power*share))
+        cap = max(level[0] for level in levels)
+        room_end = _temperature(steps, initial['rooms'], end)
+        end_mean = sum(room_end)/2.
+        minimum = min(floor, min(_temperature(requirements['steps'], initial['rooms'], end)))
+        floor_at_end = minimum + (end_mean-min(room_end))
+        if end == reference['horizon_end']:
+            # Keep essentially the same useful heat at the end of the price
+            # horizon. Replay additionally checks the individual rooms/tank.
+            final = requirements['steps'][-1]
+            floor_at_end = max(floor_at_end, min(final['room1'],final['room2'])-.04+(end_mean-min(room_end)))
+        room = problem.variable(floor_at_end, max(end_mean, model['room_max_c']-(max(room_end)-end_mean)))
+        inventory = problem.variable(0., inf)
+        lag = exp(-hours/hours_lag) if hours_lag else 0.
+        mean_lag = (1.-lag)*hours_lag/hours if hours_lag else 0.
+        cooling = exp(-max(.001,base_loss)*hours/mass)
+        room_gain = (1.-cooling)/max(.001,base_loss)
+        q = problem.variable() if unlocked else problem.variable(q_base,q_base)
+        variables.append((q, water, command['dhw_mode']))
+        old_q = old_stored
+        predicted_baseline = cooling*old_room + room_gain*(mean_lag*old_q + (1.-mean_lag)*q_base)
+        room_terms = [(room,1.),(q,-room_gain*(1.-mean_lag))]
+        inv_terms = [(inventory,1.),(q,-(1.-lag))]
+        room_rhs = end_mean-predicted_baseline
+        if old_temp is None:
+            room_rhs += cooling*old_room + room_gain*mean_lag*old_q
+            inv_rhs = lag*old_q
+        else:
+            room_terms.extend(((old_temp,-cooling),(old_inventory,-room_gain*mean_lag)))
+            inv_terms.append((old_inventory,-lag))
+            inv_rhs = 0.
+        problem.equal(room_terms,room_rhs)
+        problem.equal(inv_terms,inv_rhs)
+        old_room, old_temp, old_inventory = end_mean, room, inventory
+        old_stored = lag*old_q+(1.-lag)*q_base
+        if unlocked:
+            on = problem.variable(0., float(share>.01), binary=True)
+            ramp = problem.variable(0.,1.)
+            weights = [problem.variable(0.,1.,cost=price) for _,price in levels[1:]]
+            problem.equal([(w,1.) for w in weights]+[(on,-1.)],0.)
+            problem.equal([(q,1.)]+[(w,-heat) for w,(heat,_) in zip(weights,levels[1:])],0.)
+            # A compressor restart loses output while degree minutes cross
+            # the threshold and frequency ramps. The first unlocked interval
+            # also accounts for the currently measured positive backlog.
+            if old_running is None:
+                problem.row([(ramp,1.),(on,-1.)],-old_on,inf)
+            else:
+                problem.row([(ramp,1.),(on,-1.),(old_running,1.)],0.,inf)
+            problem.row([(ramp,1.),(on,-1.)],-inf,0.)
+            start_backlog = initial['dm'] if old_running is None else 0.
+            outside = sum(row['outdoor']*dt for row,dt in rows)/duration
+            best_supply_error = max(1., min(60., max_target-1.2*(outside-initial['outside']))-(bt12-1.5))
+            blocked_minutes = max(0.,start_backlog-start_dm)/best_supply_error
+            ramp_minutes = 2. + carry*8.
+            start_loss = min(.85,(blocked_minutes+ramp_minutes)/max(1.,hours*60.*share))
+            problem.row([(q,1.),(on,-cap),(ramp,start_loss*cap)],-inf,0.)
+            old_running = on
+            writable = True
+        else:
+            old_on = float(q_base>.05)
+    if not writable:
+        return None, {'status': 'All commands held by the write gate'}
+    solution, diag = problem.solve(seconds)
+    if solution is None:
+        return None, diag
+    return HeatSchedule(tuple((cmd['start'], max(0.,solution[q]), water, mode)
+                              for cmd,(q,water,mode) in zip(reference['commands'],variables))), diag
+
+
+def transfers(reference, levels, schedule=None):
+    """Translate candidate price shifts into paired native command edits."""
+    commands = reference['commands']
+    if not commands:
+        return
+    predicted = {t:q for t,q,_,_ in schedule.heat_kw} if schedule else {}
+    steps = reference['steps']
+    cost = []
+    production = []
+    for c in commands:
+        start, end = c['start'], c['end']
+        overlap = [(row,_overlap(row,start,end)) for row in steps if row['start']<end and start<row['end']]
+        cost.append(sum(row['price']*dt for row,dt in overlap)/(end-start))
+        production.append(sum(row['space_heat_kwh']*dt/(row['end']-row['start']) for row,dt in overlap))
+    decay = reference['model']['heat_loss_kw_per_k']/reference['model']['thermal_capacity_kwh_per_k']
+    candidates = []
+    for i, current in enumerate(commands[1:], 1):
+        if current['locked'] or current['offset'] <= commands[i-1]['offset']:
+            continue
+        # A demand increase after a coast is where heat moved across a
+        # price boundary is most likely to avoid a high-speed recovery.
+        if not any(c['action']=='off' for c in commands[max(0,i-3):i]):
+            continue
+        for width in range(2,min(10,len(commands)-i)+1):
+            source = range(i,i+width)
+            heat = sum(production[k] for k in source)
+            if heat <= .03:
+                continue
+            source_price = sum(cost[k]*production[k] for k in source)/heat
+            for dest in range(1,i-width+1):
+                target = range(dest,dest+width)
+                if any(commands[k]['locked'] or production[k] > .08 for k in target):
+                    continue
+                distance = (current['start']-commands[dest]['start'])/3600.
+                destination_price = sum(cost[k] for k in target)/width
+                saving = heat * (source_price-destination_price*exp(decay*distance))
+                if saving <= 0.:
+                    continue
+                wanted = sum(predicted.get(commands[k]['start'],0.) for k in target)/width
+                candidates.append((saving + min(1.,wanted)*.025, i, dest, width))
+    # Round-robin across prices, lead times and widths. The native replay,
+    # including reserve and actuator commitment, determines whether they work.
+    ordered = sorted(candidates, reverse=True)
+    buckets = {}
+    for opportunity in ordered:
+        _, start, dest, width = opportunity
+        buckets.setdefault((start, width, (start-dest)//3), []).append(opportunity)
+    while buckets:
+        for key in list(buckets):
+            _, start, dest, width = buckets[key].pop(0)
+            if not buckets[key]:
+                del buckets[key]
+            for trim in (-2.,0.,2.):
+                adjusted = [dict(c) for c in commands]
+                for i in range(width):
+                    wanted = commands[start+i]['offset']+trim
+                    adjusted[dest+i]['offset'] = min(levels,key=lambda value:abs(value-wanted))
+                    adjusted[start+i]['offset'] = levels[0]
+                yield adjusted

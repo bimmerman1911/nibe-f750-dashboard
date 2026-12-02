@@ -23,6 +23,14 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Full-horizon heat optimisation — v0.43.0
+
+The planner uses HiGHS to optimise heat production across the overlap of published prices and weather, including tomorrow's prices when available. It models building heat storage, compressor load and startup, the write gate, COP, and the compressor time reserved by a candidate hot-water schedule. Home Assistant installs the solver as an integration dependency.
+
+The controller starts with a native-replayed schedule. It translates solver proposals into C1 offsets, checks them with the detailed degree-minute model, and reuses the actual predicted response in a second solve. It also checks paired changes that heat earlier and reduce expensive recovery. A replacement must score better in the native model, leave comparable warmth and hot-water reserve, and hold up when the forecast is 0.5°C colder and space-heating output is 5% lower.
+
+Diagnostics report solver runtime, objective bounds for the reduced dispatch model, native replays and their final estimated cost. The dispatch bounds are conditional on the hot-water and ventilation schedule used in that solve. Forecasts normally refresh every 15 minutes. Solver work runs in the background with an initial 24-second planning budget inside the controller deadline.
+
 ## Space-heating efficiency — v0.42.0
 
 The planner learns estimated space heat and compressor electricity from completed operating periods at comparable compressor speeds, airflow, exhaust-air temperature and condenser temperature. The energy totals include defrosts and restart ramps when recorded. Hot-water and inline heating are excluded from the fit. BT16 is recorded when available to help check how evaporation temperature varies with speed.
@@ -49,7 +57,7 @@ Home Assistant diagnostics report the estimated heat delivered, net losses and c
 
 Confirm the F750's existing fan percentages for modes 0–4 are **78%, 68%, 85%, 92%, 98%** and keep their temporary return times at **four hours** in menu **1.9.6**. Enable **Optimise ventilation hourly** in the integration options. Smart Control sends preset IDs through `myuplink.set_datapoint` (datapoint 47260) using the device associated with its fan-speed sensor. It shares the existing cloud-write budget and uses the four-hour timer as a fallback to Normal.
 
-The planner reviews the fan preset after each hourly decision period using the full known price and weather horizon, up to 24 hours. A full hour with no planned space heating uses **Speed 1 (68%)**, including hours that contain hot-water charging. Other hours use the usual comparison of electricity costs and comfort. The controller writes a preset when it changes or when the native timer is about to interrupt a temporary speed that is still needed. Later hours are provisional, and any final partial hour uses Normal.
+The planner reviews the fan preset after each hourly decision period using the full known price and weather horizon. A full hour with no planned space heating uses **Speed 1 (68%)**, including hours that contain hot-water charging. Other hours use the usual comparison of electricity costs and comfort. The controller writes a preset when it changes or when the native timer is about to interrupt a temporary speed that is still needed. Later hours are provisional, and any final partial hour uses Normal.
 
 Electricity includes the modulating compressor, fan, hot-water heating and available inline heat. The model uses the BS1 curve for forecast airflow and applies the airflow correction to the building HLC for each preset. It learns sensible recovery per compressor Hz and defrost time from comparable operating runs. Home Assistant diagnostics show hourly decisions and sample coverage. The circuit diagram shows the live GQ2 fan percentage.
 

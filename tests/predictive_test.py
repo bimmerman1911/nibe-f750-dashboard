@@ -19,6 +19,12 @@ def weather(hours=26):
     return [{'datetime':iso(BASE-3600+i*3600),'temperature':0} for i in range(hours)]
 
 class ModelTests(unittest.TestCase):
+    def test_published_tomorrow_extends_heat_planning_beyond_24_hours(self):
+        forecast = p.timeline_from_points(p.prices(rows(38), 'SEK/kWh'),
+                                           p.weather_points(weather(41), '°C'), BASE)
+        self.assertEqual(len(forecast), 38 * 4)
+        self.assertEqual(forecast[-1]['end'], BASE + 38 * 3600)
+
     def test_units_negative_prices_and_dst(self):
         r=[{'start':'2026-10-25T02:00:00+02:00','end':'2026-10-25T02:00:00+01:00','price':-200}]
         result=p.prices(r,'SEK/MWh')
@@ -95,6 +101,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['tomorrow_unavailable'])
         self.assertEqual(result['steps'][0]['sustained_heat_kw'], 2.)
         self.assertEqual(result['planning']['available_building_heat_kw'], 2.)
+        self.assertIn('dispatch', result['planning'])
         self.assertEqual(calls,[('weather','get_forecasts')])
         await predictor.async_update(states,BASE+60)
         self.assertEqual(len(calls),1)

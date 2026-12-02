@@ -35,6 +35,7 @@ class Predictor:
             return self.result
         self.last_refresh=now
         self.retry_after=900
+        budget=PlanningBudget(seconds=24.)
         try:
             candidates=[s for e,s in states.items() if e.startswith('weather.') and s.state not in ('unknown','unavailable')]
             weather_id=self.options.get('weather_entity')
@@ -158,7 +159,6 @@ class Predictor:
                 building['active_compressor_heat_kw'] = active_kw
             model['building_heat_loss'] = building
             # Pure model evaluation stays off HA's event loop.
-            budget=PlanningBudget()
             response=dict(self.offset_response)
             def evaluate():
                 planned_slots, upper_hz = slots, max_hz
@@ -198,7 +198,7 @@ class Predictor:
                     try:
                         planned_slots, ventilation, minimum_slots = ventilation_slots(
                             slots, ventilation_context, now, self.command_not_before, model, min_hz,
-                            preset_limit, compare, ReservedBudget(budget, 6.))
+                            preset_limit, compare, ReservedBudget(budget, 16.))
                     except (ValueError, RuntimeError) as err:
                         budget.check_cancelled()
                         ventilation = {'mode': 0, 'reason': f'Preset comparison unavailable. {err}'}
@@ -208,9 +208,10 @@ class Predictor:
                 coast_reserve = 1. if minimum_slots else 0.
                 result=joint_plan(planned_slots,states,now,model,response,min_hz,upper_hz,
                     command_not_before=self.command_not_before,budget=ReservedBudget(budget,inline_reserve + coast_reserve),
-                    emitter=response.get('emitter'),incumbent=self.result)
+                    emitter=response.get('emitter'),incumbent=self.result,optimise_dispatch=True)
                 if minimum_slots:
                     initial_balance = result['planning'].get('heat_balance', {})
+                    initial_dispatch = result['planning'].get('dispatch')
                     for first_only in (False, True):
                         adjusted, ventilation = apply_coasting(planned_slots, ventilation, result, minimum_slots,
                                                               first_only=first_only)
@@ -224,6 +225,9 @@ class Predictor:
                         result['planning']['heat_balance'] = {**initial_balance, 'reference_before_coast_ventilation': True,
                             'selected': {**result['heat_balance'], 'cost': result['model_cost'],
                                 'first_command': {k: command[k] for k in ('start', 'offset', 'action') if k in command}}}
+                        if initial_dispatch:
+                            result['planning']['dispatch'] = {**initial_dispatch,
+                                'replayed_cost_after_ventilation_sek': result['model_cost']}
                 if ventilation is not None:
                     result['ventilation'] = ventilation
                 if can_plan_inline:

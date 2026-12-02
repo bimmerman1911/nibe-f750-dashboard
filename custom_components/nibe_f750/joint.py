@@ -13,7 +13,7 @@ from .engine import ROOM1, ROOM2, C1, C2, SUPPLY, REQUIRED, DHW, fresh, number, 
 from .offset import inputs
 from .native import response_step, emitter_estimate, attainable_supply, primary_degree_minutes_step
 from .adaptive import filtered_heat
-from .predictive import DEFAULTS, thermal_step
+from .predictive import DEFAULTS, MARKET_HORIZON_SECONDS, thermal_step
 from .dhw import policy, charge, next_deadline
 from .timing import improve as improve_timing
 from .work import ReservedBudget
@@ -21,6 +21,7 @@ from .coordination import committed_offset, differential_rate, sustaining_supply
 from .temporary_heat import EVENT_SECONDS, NO_HEAT, cooler_room_needs_heat, forecast_warmth, limit_offset_drop
 from .economics import Recovery, plan_limits, recovery_limits, room_heat_shortfall, selection_key
 from .space_heat import compressor_kw
+from .dispatch import HeatSchedule, dispatch, transfers as dispatch_transfers
 
 COMMAND_SECONDS=960.
 
@@ -90,10 +91,11 @@ class State:
     coldest_room_c: float=math.inf
     cold_deficit_degree_hours: float=0.
     delivered_kwh: float=0.
+    dispatch_error: float=0.
 
 
 def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
-         command_not_before=None, budget=None, emitter=None, width=18, incumbent=None):
+         command_not_before=None, budget=None, emitter=None, width=18, incumbent=None, optimise_dispatch=False):
     """Compare complete price-aware rollouts with the bounded beam search.
 
     Rollouts retain deliberate coasting paths that a prefix-ranked beam can
@@ -101,6 +103,10 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
     uses the same native simulation, reserve policy and objective.
     """
     started=monotonic()
+    full_budget = budget
+    dispatch_available = optimise_dispatch and (not budget or budget.remaining() >= 5.)
+    if dispatch_available and budget:
+        budget = ReservedBudget(budget, min(10., budget.remaining()*.55))
     results=[]
     keep=bool(incumbent and 0<=now-incumbent.get('generated_at',0)<=1200 and incumbent.get('commands'))
     windows=cheaper_windows(slots,now)
@@ -174,8 +180,16 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
     alternatives=[r for r in results if r['planning']['strategy'] in ('price-aware previous','price-aware flex','price-aware steady')]
     best=improve_timing(seed,slots,offset_levels(states[C1]),replay,rank,budget,alternatives=alternatives)
     if best is not seed:results.append(best)
+    if dispatch_available:
+        budget = full_budget
+        timing = best['planning']['timing_comparison']
+        best, dispatch_diagnostics = improve_dispatch(best, results, slots, states, now, model, response,
+            min_hz, max_hz, command_not_before, budget, emitter, rank, replay)
+        best['planning']['timing_comparison'] = timing
+        best['planning']['dispatch'] = dispatch_diagnostics
     best['planning']['search_seconds']=round(monotonic()-started,3)
-    best['planning']['total_expanded']=expanded+best['planning']['timing_comparison']['expanded']
+    best['planning']['total_expanded']=expanded+best['planning']['timing_comparison']['expanded'] \
+        + best['planning'].get('dispatch', {}).get('native_expanded', 0)
     best['planning']['price_lookahead_hours']=(slots[-1]['end']-now)/3600
     best['planning']['defer_until_candidates']=windows
     best['planning']['candidate_schedules']=len(results)
@@ -210,11 +224,142 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
     return best
 
 
+def improve_dispatch(incumbent, results, slots, states, now, model, response, min_hz, max_hz,
+                     command_not_before, budget, emitter, rank, replay):
+    """Keep a native-replayed incumbent while the solver improves heat timing."""
+    started = monotonic()
+    diagnostics = {'initial_cost_sek': incumbent['model_cost'], 'solves': [], 'native_replays': 0, 'native_expanded': 0,
+                   'invalid_replays': 0, 'selected': False, 'bound_scope': 'Reduced dispatch model only'}
+    winner = incumbent
+    tracking_plan = None
+    schedule = None
+
+    def available():
+        if budget:
+            budget.check_cancelled()
+            return budget.remaining()
+        return max(0., 10. - (monotonic()-started))
+
+    def compatible(candidate):
+        baseline = incumbent['steps'][-1]
+        end = candidate['steps'][-1]
+        return (all(end[key] >= baseline[key]-.05 for key in ('room1','room2'))
+                and end['water'] >= baseline['water']-.5)
+
+    def consider(candidate, label):
+        nonlocal winner
+        diagnostics['native_replays'] += 1
+        diagnostics['native_expanded'] += candidate['planning']['expanded']
+        if compatible(candidate) and rank(candidate) < rank(winner):
+            candidate['planning']['strategy'] = label
+            winner = candidate
+
+    def try_replay(evaluate, *args, **kwargs):
+        try:
+            return evaluate(*args, **kwargs)
+        except ValueError:
+            diagnostics['invalid_replays'] += 1
+            return None
+
+    for iteration in range(2):
+        remaining = available()
+        if remaining < 1.6:
+            break
+        anchor = tracking_plan or winner
+        try:
+            schedule, info = dispatch(anchor, model or {}, min_hz, max_hz, min(2.5, remaining*.32),
+                                      requirements=incumbent)
+        except (ImportError, ValueError, RuntimeError) as err:
+            diagnostics['solves'].append({'status': str(err)})
+            break
+        diagnostics['solves'].append(info)
+        if schedule is None:
+            break
+        scale = 1.
+        for attempt in range(3):
+            if available() < .9:
+                break
+            projected = try_replay(_search,slots,states,now,model,response,min_hz,max_hz,
+                command_not_before,budget,emitter,width=4,strategy=replace(schedule,scale=scale))
+            if projected is None:
+                break
+            if scale == 1.:
+                tracking_plan = projected
+            consider(projected, 'Full-horizon dispatch')
+            actual_heat = projected['planning']['space_heat']['space_heat_kwh']
+            if attempt == 0:
+                target_heat = sum(q*(cmd['end']-cmd['start'])/3600.
+                                  for (_,q,_,_),cmd in zip(schedule.heat_kw,anchor['commands']))
+                scale = min(1.25,max(.65,target_heat/max(.01,actual_heat)))
+                if abs(scale-1.)<.04:
+                    scale = .94
+            else:
+                scale = (1.+scale)/2.
+        # A dispatch is re-anchored to the estimated heat actually delivered
+        # by its native controls. Once a second model is fitted, spend the
+        # remaining time on smaller, jointly shifted commands.
+        if not iteration and available() < 5.:
+            break
+
+    levels = offset_levels(states[C1])
+    seen = set()
+    for pass_number in range(2):
+        anchor = incumbent if pass_number == 0 else winner
+        if pass_number and anchor is incumbent:
+            break
+        for commands in dispatch_transfers(anchor, levels, schedule):
+            if available() < .65:
+                break
+            signature = tuple(c['offset'] for c in commands)
+            if signature not in seen:
+                seen.add(signature)
+                candidate = try_replay(replay, commands)
+                if candidate is not None:
+                    consider(candidate, 'Dispatch timing refinement')
+
+    if winner is not incumbent and available() < .35:
+        diagnostics['sensitivity'] = {'accepted': False, 'reason': 'Decision deadline'}
+        winner = incumbent
+    if winner is not incumbent:
+        # Compare the same native commands when outdoor temperatures are
+        # modestly lower and sustained output is overestimated.
+        colder = [{**slot,'outdoor':slot['outdoor']-.5} for slot in slots]
+        stressed_model = {**(model or {}), '_space_heat_derate': .95}
+        def stress(plan):
+            return _search(colder,states,now,stressed_model,response,min_hz,max_hz,
+                command_not_before,budget,emitter,width=1,strategy='previous',incumbent=plan)
+        before, after = try_replay(stress, incumbent), try_replay(stress, winner)
+        if before is None or after is None:
+            diagnostics['sensitivity'] = {'accepted': False, 'reason': 'No valid sensitivity replay'}
+            winner = incumbent
+    if winner is not incumbent:
+        low_before = before['heat_balance']['coldest_room_c']
+        low_after = after['heat_balance']['coldest_room_c']
+        diagnostics['sensitivity'] = {'reference_minimum_c': low_before,'candidate_minimum_c': low_after,
+                                      'outdoor_change_c': -.5,'space_heat_factor': .95}
+        old_deficit = max(0., before['model']['room_min_c'] - low_before)
+        new_deficit = max(0., after['model']['room_min_c'] - low_after)
+        if (new_deficit > old_deficit + .08
+                or after['morning_shortfall'] > before['morning_shortfall'] + .10):
+            diagnostics['sensitivity']['accepted'] = False
+            winner = incumbent
+        else:
+            diagnostics['sensitivity']['accepted'] = True
+    if winner is not incumbent:
+        diagnostics['selected'] = True
+        results.append(winner)
+    diagnostics['selected_cost_sek'] = winner['model_cost']
+    diagnostics['runtime_seconds'] = round(monotonic()-started, 3)
+    return winner, diagnostics
+
+
 def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
          command_not_before=None, budget=None, emitter=None, width=18, strategy=None, incumbent=None):
     m={**DEFAULTS,**(model or {})};response=response or {}
     tables = m.pop('_space_heat_tables', {})
     measured_flow = m.pop('_space_heat_flow', None)
+    space_heat_derate = m.pop('_space_heat_derate', 1.)
+    heat_schedule = {t: (q*strategy.scale, water, mode) for t,q,water,mode in strategy.heat_kw} if isinstance(strategy,HeatSchedule) else {}
     def numeric(key, low, high):
         try:value=float(m[key])
         except (KeyError,TypeError,ValueError):raise ValueError('Invalid model parameter: '+key)
@@ -264,7 +409,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     levels=offset_levels(states[C1])
     if not levels:raise ValueError('Native offset limits are unavailable')
     previous_end=now
-    if slots[-1]['end']>now+86400+1:raise ValueError('Planning horizon exceeds 24 hours')
+    if slots[-1]['end']>now+MARKET_HORIZON_SECONDS+1:raise ValueError('Planning horizon exceeds two market days')
     for s in slots:
         if not all(isinstance(s.get(k),(int,float)) and math.isfinite(s[k]) for k in ('start','end','price','outdoor')) or abs(s['start']-previous_end)>1e-3 or s['end']<=s['start']:
             raise ValueError('Invalid or discontinuous planning timeline')
@@ -358,7 +503,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     def metrics(n, hours, morning):
         return Recovery.measured(n.violation, hours, n.worst_deficit, n.end_deficit, n.last_deficit_hours, morning)
     def state_rank(n, recovery, limits):
-        return (*recovery.misses(limits), n.cost+terminal(n), n.comfort_risk, n.aux, n.penalty)
+        return (*recovery.misses(limits), n.dispatch_error, n.cost+terminal(n), n.comfort_risk, n.aux, n.penalty)
     while cursor<end-1e-6:
         if budget:
             if hasattr(budget,'remaining') and budget.remaining()<3.:limited=True
@@ -391,6 +536,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         first_cap = simulated_chunks[0][6]
         first_dhw = simulated_chunks[0][7]
         first_efficiency = simulated_chunks[0][8]
+        dispatch_target = heat_schedule.get(cursor)
         candidates=[]
         due=next_deadline(stop-1e-4,str(zone))
         hours_to_due=max(0.,(due-stop)/3600)
@@ -426,7 +572,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 offsets=[min(levels,key=lambda v:abs(v-wanted))]
                 if reserve['dhw']=='Normal':modes=['Normal']
                 else:modes=['Normal' if cheap and previous.water<=m.get('dhw_start_c',m['tank_target_c']) else 'Economy']
-            if strategy is not None and strategy not in ('capacity', 'steady') and not holding:
+            if strategy is not None and strategy not in ('capacity', 'steady') and not heat_schedule and not holding:
                 # Compare the current price to known later prices, never a
                 # hard-coded clock window. Restore heat ahead of a predicted
                 # comfort shortfall, including heat already in transit.
@@ -469,7 +615,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             if first_efficiency:
                 available, _, _ = first_efficiency.estimate(first_hz, previous.supply+1.5, available,
                                                              chunks[0].get('ventilation_duty', 1.))
-            if strategy == 'steady' and not holding:
+            if (strategy == 'steady' or dispatch_target) and not holding:
                 load = heat_loss(chunks[0], indoor_mean) - m['internal_gain_kw']
                 target_room = min(m['room_target_c'], m['room_min_c'] + uncertainty + .45)
                 # Aim to cover ongoing losses, with slow correction for
@@ -479,6 +625,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 need = max(0., load + (target_room-projected)*m['thermal_capacity_kwh_per_k']/4.)
                 if warm > m['room_max_c'] - uncertainty:
                     need = min(need, max(0., load))
+                if dispatch_target:
+                    wanted_heat, water_share, mode = dispatch_target
+                    need = wanted_heat/max(.15,1.-water_share)
+                    modes = ['Normal' if reserve['dhw']=='Normal' else mode]
                 nominal = min(first_cap, need/first_ratio)
                 if first_efficiency and need > 0.:
                     # Consider attainable speeds with their corresponding
@@ -500,6 +650,11 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 wanted = sample['offset'] + (desired - sample['required']
                          + 1.2*(chunks[0]['outdoor']-sample['outside']))/gain
                 offsets = [min(levels, key=lambda offset: abs(offset-wanted))]
+                if dispatch_target:
+                    if need < .05:
+                        offsets = [levels[0], previous.offset]
+                    elif not limited:
+                        offsets = sorted(levels, key=lambda offset: abs(offset-wanted))[:4]
             load_at_minimum = max(0., heat_loss(chunks[0],m['room_min_c'])
                                    - m['internal_gain_kw'])
             protect = (not holding and 'sustained_heat_kw' in chunks[0] and available <= load_at_minimum
@@ -563,6 +718,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     coldest_room = previous.coldest_room_c
                     cold_deficit = previous.cold_deficit_degree_hours
                     delivered_energy = previous.delivered_kwh
+                    dispatch_error = previous.dispatch_error
                     for chunk, dt, h, warmth, thermal_ratio, hz_limit, chunk_cap, dhw_model, efficiency in simulated_chunks:
                         energy=extra_energy=0.;water_minutes=0.;activity=[]
                         space_heat = space_electric = learned_minutes = heating_minutes = high_minutes = 0.
@@ -601,6 +757,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                 if efficiency:
                                     production, power, support = efficiency.estimate(hz, bt12, production, duty)
                                     learned_minutes += h*60*support
+                                production *= space_heat_derate
                                 space_heat += production*h
                                 space_electric += power*h
                                 heating_minutes += h*60
@@ -664,6 +821,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             'compressor_kw':(energy-extra_energy)/dt,'inline_kw':extra_energy/dt,
                             'hz':hz,'degree_minutes':dm,'required_supply':required,
                             'supply':supply})
+                    if dispatch_target and not holding:
+                        dispatch_error += abs(sum(q['space_heat_kwh'] for q in pieces)-dispatch_target[0]*(stop-cursor)/3600.)
                     if not holding and strategy!='previous' and mode=='Normal' and reserve['dhw']=='Economy' and not any(q['action']=='dhw' for q in pieces):
                         continue
                     if not holding:
@@ -680,7 +839,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                         cost,penalty,auxiliary_energy,miss,previous,command,pieces,completed_day=completed_day,violation=violation,room_delta=room_delta,comfort_risk=comfort_risk,offset_direction=(1. if offset>previous.offset else -1.) if offset!=previous.offset else previous.offset_direction,offset_changed=cursor if offset!=previous.offset else previous.offset_changed,
                         temporary_warmth=extra_warmth, worst_deficit=worst, end_deficit=end_deficit,
                         last_deficit_hours=last_deficit,coldest_room_c=coldest_room,
-                        cold_deficit_degree_hours=cold_deficit,delivered_kwh=delivered_energy))
+                        cold_deficit_degree_hours=cold_deficit,delivered_kwh=delivered_energy,
+                        dispatch_error=dispatch_error))
         if not candidates:
             raise ValueError('No bounded joint plan found')
         progress = {id(n): metrics(n, (stop-now)/3600, n.shortfall+deadline_risk(n)) for n in candidates}
@@ -745,7 +905,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         'heat_balance':heat_balance,
         'inline_kwh':best.aux,'compressor_only':best.aux<.01,'dhw_auxiliary_uncertain':aux_limit>0,'recovery_plan':recovery,'constraint_violation_score':best.violation,
         'dhw_deadline_shortfall_c':best.shortfall,'emitter':calibration,
-        'planning':{'defer_until':strategy.until if isinstance(strategy,DeferHeat) else None,'strategy':'beam' if strategy is None else ('defer-bridge' if strategy.bridge else 'defer')+' until '+str(int(strategy.until)) if isinstance(strategy,DeferHeat) else 'price-aware '+str(strategy),'expanded':expanded,'command_period_seconds':COMMAND_SECONDS,'command_not_before':earliest,
+        'planning':{'defer_until':strategy.until if isinstance(strategy,DeferHeat) else None,'strategy':'beam' if strategy is None else ('defer-bridge' if strategy.bridge else 'defer')+' until '+str(int(strategy.until)) if isinstance(strategy,DeferHeat) else 'dispatch projection' if heat_schedule else 'price-aware '+str(strategy),'expanded':expanded,'command_period_seconds':COMMAND_SECONDS,'command_not_before':earliest,
             'initial_state':{**sample,'rooms':rooms,'water':water,'dhw_mode':native_mode.state,'offset_grid':levels},
             'capacity_balance':balance,
             'actuator_roles':{'degree_minutes':{'offset':C1,'target':REQUIRED,'supply':SUPPLY},
