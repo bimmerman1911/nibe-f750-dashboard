@@ -2,7 +2,6 @@
 from collections import deque
 from dataclasses import asdict, dataclass
 from math import isfinite, sqrt
-from statistics import median
 
 HZ_STEP = 10
 BT12_STEP = 5
@@ -157,6 +156,7 @@ class Table:
     bands: tuple
     steady_cells: tuple = ()
     steady_bands: tuple = ()
+    local_bands: tuple = ()
 
     def lookup(self, hz, bt12):
         """Return support weight and its weighted heat and electrical corrections."""
@@ -197,44 +197,3 @@ def space_heating_estimate(hz, bt12, sustained_heat_kw, slot, table):
     if table is not None:
         return table.estimate(hz, bt12, sustained_heat_kw, duty, availability)
     return sustained_heat_kw, compressor_kw(hz, bt12) * duty, 0.
-
-
-def make_table(runs, now, flow, inlet):
-    """Interpolate independently supported speed/temperature points."""
-    local = [r for r in runs if 0 <= now-r.end <= 21*86400
-             and abs(flow-r.flow) <= 23. and abs(inlet-r.inlet) <= 3.]
-    if len(local) < 4:
-        return None
-
-    def point(hz, bt12, pool, limit):
-        matches = [(r, max(abs(hz-r.hz)/13, abs(bt12-r.bt12)/7,
-                           abs(flow-r.flow)/24, abs(inlet-r.inlet)/3.1)) for r in local
-                   if r.steady == pool and abs(hz-r.hz) < 13 and abs(bt12-r.bt12) < 7]
-        near = sorted(matches, key=lambda pair: pair[1])[:10]
-        if len(near) < 4:
-            return (0., 0., 0.)
-        holdout = max(near, key=lambda pair: pair[0].end)
-        # Use aggregate cycle heat and electricity on the same elapsed-time
-        # basis so defrost losses are not applied a second time.
-        train = [r for r, _ in near if r is not holdout[0]]
-        heat = median(r.heat_kwh / r.hours / r.hz for r in train)
-        duty = median(r.electric_kwh / r.hours / compressor_kw(r.hz, r.bt12) for r in train)
-        observed = holdout[0]
-        actual_heat = observed.heat_kwh / observed.hours / observed.hz
-        actual_duty = observed.electric_kwh / observed.hours / compressor_kw(observed.hz, observed.bt12)
-        if abs(actual_heat-heat) > heat*.20 or abs(actual_duty-duty) > .20:
-            return (0., 0., 0.)
-        weight = min(limit, (1-near[0][1])*1.5)
-        return weight, weight*heat, weight*duty
-
-    def fit(steady, limit):
-        if sum(r.steady == steady for r in local) < 4:
-            return (), ()
-        cells = tuple(tuple(point(hz, bt12, steady, limit) for bt12 in BT12_GRID) for hz in HZ_GRID)
-        bands = tuple(hz for hz, row in zip(HZ_GRID, cells) if any(cell[0] for cell in row))
-        return cells if bands else (), bands
-
-    cycles, cycle_bands = fit(False, .9)
-    steady, steady_bands = fit(True, .55)
-    bands = tuple(sorted(set(cycle_bands + steady_bands)))
-    return Table(cycles, bands, steady, steady_bands) if bands else None

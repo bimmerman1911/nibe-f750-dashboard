@@ -23,6 +23,12 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Four-variable COP map — v0.45.0
+
+The planner learns how space-heating performance varies with compressor speed, condenser temperature (BT12), airflow and extract-air temperature (BT20). A regularised fit uses all qualifying recent runs to estimate performance between measured conditions. Nearby runs add more influence when they agree. Estimates fade towards the existing physics model as observations become sparse or operating conditions move outside the recorded range.
+
+Steady periods estimate active output. Complete runs estimate cycle-average output and electricity including defrost. Each broad fit is checked against recent runs held out of training. The map refreshes as new observations qualify, and its estimates are cached for the heating and ventilation candidates. Diagnostics list broad and local speed coverage and report the held-out errors.
+
 ## Part-load space heating — v0.44.0
 
 The planner compares steady space heating, early part-load followed by recovery, and price-shifting schedules across the same forecast. It estimates the load the building needs and translates that heat into a C1 offset using measured supply temperature and the degree-minute balance. It checks the effect of lowering the target across the existing command commitment before choosing an offset that aims to keep the compressor running.

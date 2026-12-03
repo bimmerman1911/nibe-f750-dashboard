@@ -1,6 +1,8 @@
 """Compressor-cycle learning and COP-aware space-heating schedules."""
 from dataclasses import replace
+from itertools import product
 import json
+from math import exp
 import unittest
 
 from integration_test import load, engine
@@ -9,6 +11,11 @@ from _nibe_test.work import PlanningBudget
 
 building = load('building')
 space = load('space_heat')
+cop_map = load('cop_map')
+
+
+def fitted_table(rows, flow=170., inlet=20.):
+    return cop_map.fit_cop_map(rows, NOW).table(flow, inlet)
 
 
 def efficiency_runs():
@@ -45,8 +52,8 @@ class SpaceHeatTests(unittest.TestCase):
 
     def test_holdout_and_condition_neighbourhood_control_extrapolation(self):
         rows = efficiency_runs()
-        table = space.make_table(rows, NOW, 170., 20.)
-        self.assertIsNone(space.make_table(rows, NOW, 235., 20.))
+        table = fitted_table(rows)
+        self.assertIsNone(fitted_table(rows, 235.))
         heat50, watts50, support50 = table.estimate(50., 34., 1.7, 1.)
         heat80, watts80, _ = table.estimate(80., 34., 2.8, 1.)
         self.assertGreater(support50, .5)
@@ -56,7 +63,37 @@ class SpaceHeatTests(unittest.TestCase):
         group = [row for row in rows if row.hz == 50. and row.bt12 == 34.]
         last, *train = group
         outlier = replace(last, heat_kwh=last.heat_kwh*1.5)
-        self.assertIsNone(space.make_table([outlier, *train], NOW, 170., 20.))
+        self.assertIsNone(fitted_table([outlier, *train]))
+
+    def test_broad_trend_covers_speed_gap_and_new_nearby_runs_gain_influence(self):
+        rows = []
+        for i, (hz, bt12, flow, inlet) in enumerate(
+                product((20., 98.), (28., 38.), (150., 190.), (18., 22.)), 1):
+            per_hz = .043 * (hz/50.)**-.38 * exp(-.012*(bt12-32.) + .009*(flow-170.) + .05*(inlet-20.))
+            rows.append(space.Run(NOW-i*3600, 1., hz, flow, inlet, bt12, None,
+                                  hz*per_hz, .9*space.compressor_kw(hz, bt12), .1))
+        fit = cop_map.fit_cop_map(rows, NOW)
+        table = fit.table(170., 20.)
+        heat, _, support = table.estimate(50., 33., 1.3, 1.)
+        self.assertIn(50, table.bands)
+        self.assertNotIn(50, table.local_bands)
+        self.assertGreater(heat, 1.3)
+        self.assertGreater(support, 0.)
+        self.assertLess(support, .50)
+        self.assertGreater(fit.table(190., 20.).estimate(50., 33., 1.3, 1.)[0],
+                           fit.table(150., 20.).estimate(50., 33., 1.3, 1.)[0])
+        self.assertGreater(fit.table(170., 22.).estimate(50., 33., 1.3, 1.)[0],
+                           fit.table(170., 18.).estimate(50., 33., 1.3, 1.)[0])
+        self.assertLess(table.estimate(50., 38., 1.3, 1.)[0], table.estimate(50., 28., 1.3, 1.)[0])
+        self.assertIsNone(fit.table(240., 20.))
+
+        nearby = [space.Run(NOW-i*900, 1., 50., 170., 20., 33., None,
+                                2.5, .9*space.compressor_kw(50., 33.), .1) for i in range(1, 5)]
+        updated = fitted_table([*rows, *nearby])
+        new_heat, _, new_support = updated.estimate(50., 33., 1.3, 1.)
+        self.assertIn(50, updated.local_bands)
+        self.assertGreater(new_heat, heat)
+        self.assertGreater(new_support, support)
 
     def test_stable_part_load_is_saved_once_even_after_a_large_ramp(self):
         history = space.SpaceHeatHistory()
@@ -75,7 +112,7 @@ class SpaceHeatTests(unittest.TestCase):
     def test_stable_samples_are_adjusted_for_independently_estimated_defrost(self):
         rows = [space.Run(NOW-i*3600, .5, 40., 170., 20., 30., -8., 1.,
                           .5*space.compressor_kw(40., 30.), 0., True) for i in range(1, 5)]
-        table = space.make_table(rows, NOW, 170., 20.)
+        table = fitted_table(rows)
         self.assertIn(40, table.steady_bands)
         heat, power, support = space.space_heating_estimate(
             40., 30., 1., {'defrost_minutes_per_hour': 15.}, table)
@@ -88,7 +125,7 @@ class SpaceHeatTests(unittest.TestCase):
         states = readings(room=19.55, tank=51.)
         states[engine.DHW].state = 'Economy'
         model = {**MODEL, 'room_min_c': 18.5, 'dhw_morning_completed': True}
-        table = space.make_table(efficiency_runs(), NOW, 170., 20.)
+        table = fitted_table(efficiency_runs())
         learned = {**model, '_space_heat_flow': 170., '_space_heat_tables': {170.: table}}
         gate = slots[-1]['end']
         baseline = joint._search(slots, states, NOW, model, command_not_before=gate, strategy='capacity')
@@ -104,7 +141,7 @@ class SpaceHeatTests(unittest.TestCase):
     def test_planner_modulates_for_small_price_gap_and_can_coast_for_large_gap(self):
         states = readings(room=19.15, tank=52.)
         states[engine.DHW].state = 'Economy'
-        table = space.make_table(efficiency_runs(), NOW, 170., 20.)
+        table = fitted_table(efficiency_runs())
         model = {**MODEL, 'room_min_c': 18.5, 'dhw_morning_completed': True, 'heat_loss_kw_per_k': .11,
                  '_space_heat_flow': 170., '_space_heat_tables': {170.: table}}
 

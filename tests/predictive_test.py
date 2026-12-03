@@ -183,7 +183,10 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         predictor.adaptive_model = {'building_heat_loss': building.estimate(BASE)}
         result = await predictor.async_update(states, BASE)
         self.assertEqual(result['status'], 'Adaptive schedule')
-        self.assertIn(50, result['model']['space_heat_observations']['supported_hz_by_airflow']['170.0'])
+        observations = result['model']['space_heat_observations']
+        self.assertIn(50, observations['supported_hz_by_airflow']['170.0'])
+        self.assertIn(50, observations['local_hz_by_airflow']['170.0'])
+        self.assertGreater(observations['global_fit']['cycles']['weight'], 0.)
         self.assertTrue(any(row['strategy'] == 'price-aware steady' for row in result['planning']['candidate_costs']))
         self.assertNotIn('_space_heat_tables', result['model'])
 

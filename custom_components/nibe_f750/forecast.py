@@ -13,7 +13,7 @@ from .building import AIR_HEAT, BT1, planning_capacity
 from .air_limit import airflow
 from .local_weather import anchor_smhi, correct_outdoor
 from .ventilation import INLET, PRESETS, apply_coasting, plan_slots as ventilation_slots, read_number
-from .space_heat import make_table
+from .cop_map import fit_cop_map
 
 class Predictor:
     def __init__(self, hass, options=None):
@@ -171,17 +171,20 @@ class Predictor:
                     if flow is not None and 50 <= flow <= 500:
                         flows.add(round(flow, 1))
                         model['_space_heat_flow'] = round(flow, 1)
+                    performance = fit_cop_map(space_heat_runs, now)
                     tables = {}
                     for volume in sorted(flows):
                         budget.check_cancelled()
-                        table = make_table(space_heat_runs, now, volume, inlet)
+                        table = performance.table(volume, inlet)
                         if table:
                             tables[volume] = table
                     model['_space_heat_tables'] = tables
                     model['space_heat_observations'] = {
                         'runs': len(space_heat_runs),
                         'steady_periods': sum(run.steady for run in space_heat_runs),
+                        'global_fit': performance.diagnostics(),
                         'supported_hz_by_airflow': {str(v): t.bands for v, t in tables.items()},
+                        'local_hz_by_airflow': {str(v): t.local_bands for v, t in tables.items() if t.local_bands},
                         'steady_hz_by_airflow': {str(v): t.steady_bands for v, t in tables.items() if t.steady_bands}}
                 if context and measured is not None:
                     upper = model['frequency_reference_hz']
