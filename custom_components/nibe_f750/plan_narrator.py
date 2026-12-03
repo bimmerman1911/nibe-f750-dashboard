@@ -1,0 +1,85 @@
+"""Run Liquid AI in a bounded subprocess and keep its download out of HA stores."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+from urllib.request import urlopen
+
+MODEL_NAME = 'LFM2.5-350M-QAD-Q4_0.gguf'
+MODEL_URL = ('https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/1f086dc/' + MODEL_NAME)
+MODEL_SIZE = 219_312_832
+MODEL_SHA256 = '3d10b6ab8fc91a919534b9558e266255aca0bbc7f6d015963599aa9e74e05b1d'
+
+
+def verified_copy(source, destination=None):
+    digest = hashlib.sha256()
+    size = 0
+    while chunk := source.read(1024 * 1024):
+        size += len(chunk)
+        if size > MODEL_SIZE:
+            return False
+        digest.update(chunk)
+        if destination is not None:
+            destination.write(chunk)
+    return size == MODEL_SIZE and digest.hexdigest() == MODEL_SHA256
+
+
+def prepare_model(path):
+    if path.is_file() and path.stat().st_size == MODEL_SIZE:
+        with path.open('rb') as current:
+            if verified_copy(current):
+                return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix('.partial')
+    try:
+        with urlopen(MODEL_URL, timeout=30) as source, partial.open('wb') as destination:
+            if not verified_copy(source, destination):
+                raise ValueError('Liquid model size or checksum does not match the published weights')
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def grammar_for(sentences):
+    # Each sentence can be phrased several ways. The grammar protects the
+    # selected actions, timing, price and explanation supplied by the planner.
+    names = [f'sentence-{i}' for i in range(len(sentences))]
+    rules = ['root ::= ' + ' " " '.join(names)]
+    for name, choices in zip(names, sentences):
+        quoted = ' | '.join(json.dumps(choice, ensure_ascii=False) for choice in choices)
+        rules.append(f'{name} ::= {quoted}')
+    return '\n'.join(rules)
+
+
+def narrate(path, request):
+    from llama_cpp import Llama, LlamaGrammar
+
+    model = Llama(model_path=str(path), n_ctx=1024, n_batch=128, n_threads=1,
+                  n_threads_batch=1, use_mmap=True, verbose=False)
+    grammar = LlamaGrammar.from_string(grammar_for(request['sentences']), verbose=False)
+    reply = model.create_chat_completion(messages=[
+        {'role': 'system', 'content': 'Write a short, natural, first-person update for a home heating plan. '
+                                     'Stay faithful to the planner facts and use the permitted phrasing.'},
+        {'role': 'user', 'content': 'Rephrase this update in a personal voice.\n\n' + request['context']},
+    ], grammar=grammar, max_tokens=192, temperature=.35)
+    return reply['choices'][0]['message']['content']
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('action', choices=('prepare', 'narrate'))
+    parser.add_argument('model', type=Path)
+    args = parser.parse_args()
+    if hasattr(os, 'nice'):
+        os.nice(10)
+    if args.action == 'prepare':
+        prepare_model(args.model)
+    else:
+        print(json.dumps(narrate(args.model, json.load(sys.stdin))))
+
+
+if __name__ == '__main__':
+    main()

@@ -23,6 +23,14 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Plan journal — v0.46.0
+
+The Smart Control card keeps the latest 16 plan updates, including the next activity changes, their forecast price when available and the planner’s reason. The journal publishes a built-in summary as soon as a plan is ready. Liquid AI’s [LFM2.5‑350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) can phrase the same facts locally. The activity, times, prices and reasons in the summary come from the planner. The model cannot issue heat-pump commands.
+
+On supported 64-bit ARM and x86 Linux hosts, Home Assistant retrieves the runtime and a 219 MB model automatically in the background. The integration checks the model checksum and runs inference on one CPU thread in a short-lived, lower-priority process. If narration is unavailable, the journal continues with built-in summaries.
+
+To roll back, reinstall v0.45.0 from the Marketplace repo’s download menu and restart Home Assistant. The journal introduces no changes to the configuration or learned-state formats. The rollback can leave the downloaded model in `.storage/nibe_f750.narration` and the separate journal in `.storage/nibe_f750.plan_journal`.
+
 ## Four-variable COP map — v0.45.0
 
 The planner learns how space-heating performance varies with compressor speed, condenser temperature (BT12), airflow and extract-air temperature (BT20). A regularised fit uses all qualifying recent runs to estimate performance between measured conditions. Nearby runs add more influence when they agree. Estimates fade towards the existing physics model as observations become sparse or operating conditions move outside the recorded range.

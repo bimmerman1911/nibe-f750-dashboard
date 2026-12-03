@@ -14,6 +14,7 @@ jobs:
       - run: pip install jinja2 pyyaml highspy==1.16.0
       - run: python tests/control_test.py
       - run: python tests/integration_test.py
+      - run: python tests/plan_journal_test.py
       - run: python tests/predictive_test.py
       - run: python tests/local_weather_test.py
       - run: python tests/ventilation_test.py

@@ -32,7 +32,7 @@ class ControlSensor(ControllerEntity, SensorEntity):
 
 class ForecastSensor(ControllerEntity, SensorEntity):
     # Quarter-hour predictions already persist in the local accounting store.
-    _unrecorded_attributes = frozenset({'forecast'})
+    _unrecorded_attributes = frozenset({'forecast', 'plan_journal'})
 
     def __init__(self, controller):
         super().__init__(controller, 'forecast', 'NIBE heating forecast')
@@ -44,6 +44,7 @@ class ForecastSensor(ControllerEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         return {'controller_domain': DOMAIN, 'forecast': self.controller.forecast,
+                'plan_journal': self.controller.journal.entries if self.controller.journal else [],
                 'record_count':len(self.controller.prediction_log)}
 
 

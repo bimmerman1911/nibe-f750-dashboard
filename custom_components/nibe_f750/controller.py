@@ -16,6 +16,7 @@ from .predictive import DEFAULTS, active_compressor_heat
 from .supervisor import request as adaptive_request
 from .engine import restore_dhw, calculate, fresh, number, C1, C2, SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY
 from .inline import CAP_ENTITY, START_GRACE, WRITE_INTERVAL, power_option, supports_window
+from .plan_journal import PlanJournal
 from .ventilation import (FAN_SPEED, MINIMUM_MODE, MODE_DATAPOINT, NATIVE_PERIOD, VentilationHistory,
                           backfill as backfill_ventilation, hourly_choice, lease_end, native_expiry,
                           observed_mode, owned_preset, requested_mode)
@@ -54,6 +55,8 @@ class Controller:
         self.last_sample = 0
         self.write_failed = False
         self.predictor = predictor
+        self.journal = (PlanJournal(hass, self.accounting.zone, self.notify)
+                        if predictor and hasattr(hass, 'async_create_background_task') else None)
         self.forecast = {}
         self.prediction_log = []
         self.last_prediction = None
@@ -257,6 +260,8 @@ class Controller:
 
     async def async_stop(self):
         self.stopping = True
+        if self.journal:
+            await self.journal.async_stop()
         if self.ventilation_history_task and not self.ventilation_history_task.done():
             self.ventilation_history_task.cancel()
             try:
@@ -295,6 +300,10 @@ class Controller:
                 self.status = 'Controller error'
                 _LOGGER.exception('NIBE controller cycle failed; no immediate retry')
             finally:
+                if self.journal:
+                    active = (self.data['enabled'] and self.status == 'Running'
+                              and self.control.get('mode') == 'Adaptive')
+                    self.journal.capture(self.forecast, active, self.inline_heat_allowed)
                 self.notify()
 
     async def _cycle(self):
