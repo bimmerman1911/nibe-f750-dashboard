@@ -11,6 +11,12 @@ if(process.argv.includes('--check')) {
 } else fs.writeFileSync(target,bundle);
 
 const installed=new URL('../custom_components/nibe_f750/frontend/nibe-f750-card.js',import.meta.url);
+const logo=new URL('../dist/plan-journal-logo.jpg',import.meta.url);
+const installedLogo=new URL('../custom_components/nibe_f750/frontend/plan-journal-logo.jpg',import.meta.url);
 if(process.argv.includes('--check')) {
   if(fs.readFileSync(installed,'utf8')!==bundle)throw Error('Run npm run build to update the integration frontend.');
-} else fs.writeFileSync(installed,bundle);
+  if(!fs.readFileSync(installedLogo).equals(fs.readFileSync(logo)))throw Error('Run npm run build to update the Plan journal logo.');
+} else {
+  fs.writeFileSync(installed,bundle);
+  fs.copyFileSync(logo,installedLogo);
+}

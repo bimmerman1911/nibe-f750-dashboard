@@ -238,12 +238,16 @@ class SetupTests(unittest.IsolatedAsyncioTestCase):
         hass.http = SimpleNamespace(async_register_static_paths=register)
         hass.config_entries = SimpleNamespace(async_forward_entry_setups=forward, async_unload_platforms=unload)
         entry = SimpleNamespace(entry_id='one',options={},async_on_unload=lambda cb:None,add_update_listener=lambda cb:lambda:None)
+        frontend_paths = [
+            (f'/nibe-f750/{name}', str(COMPONENT/'frontend'/name), False)
+            for name in ('nibe-f750-card.js', 'plan-journal-logo.jpg')
+        ]
         self.assertTrue(await module.async_setup_entry(hass, entry))
-        self.assertEqual(len(paths),1)
+        self.assertEqual(paths, frontend_paths)
         self.assertEqual(resources.items, [{'id':'new','url':module.URL,'res_type':'module'}])
         self.assertTrue(await module.async_unload_entry(hass, entry))
         self.assertTrue(await module.async_setup_entry(hass, entry))
-        self.assertEqual(len(paths),1)  # Reload must not register the route twice.
+        self.assertEqual(paths, frontend_paths)  # Reload must not register the routes twice.
         self.assertEqual(len(resources.items),1)
         self.assertTrue(await module.async_unload_entry(hass, entry))
 

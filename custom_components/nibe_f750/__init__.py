@@ -8,14 +8,17 @@ from .controller import Controller, DOMAIN
 from .forecast import Predictor
 
 PLATFORMS = [Platform.SENSOR, Platform.SWITCH, Platform.BUTTON]
-URL = '/nibe-f750/nibe-f750-card.js?v=0.46.2'
+URL = '/nibe-f750/nibe-f750-card.js?v=0.46.3'
 
 
 async def async_setup_entry(hass, entry):
     data = hass.data.setdefault(DOMAIN, {})
     if not data.get('frontend_registered'):
-        await hass.http.async_register_static_paths([StaticPathConfig(
-            '/nibe-f750/nibe-f750-card.js', str(Path(__file__).parent / 'frontend' / 'nibe-f750-card.js'), False)])
+        frontend_dir = Path(__file__).parent / 'frontend'
+        await hass.http.async_register_static_paths([
+            StaticPathConfig(f'/nibe-f750/{name}', str(frontend_dir / name), False)
+            for name in ('nibe-f750-card.js', 'plan-journal-logo.jpg')
+        ])
         data['frontend_registered'] = True
     lovelace = hass.data.get('lovelace')
     resources = getattr(lovelace, 'resources', None)

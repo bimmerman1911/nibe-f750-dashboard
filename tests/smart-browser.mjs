@@ -15,6 +15,7 @@ try {
   assert.equal(await card.getByRole('img').count(),3);
   assert.match(await card.locator('.badge').textContent(),/Demo.*preview/);
   assert.equal(await card.getByRole('button',{name:'Refresh',exact:true}).count(),1);
+  assert.equal(await card.getByText(/^Known horizon to/).count(),0);
   assert.equal(await card.evaluate(c=>c._plan.auxiliary_kwh),0);
   // The keyboard, pointer and touch gesture controls are independent for each chart.
   const prices=card.locator('[data-chart="price"]'),weatherChart=card.locator('[data-chart="weather"]');
@@ -144,6 +145,16 @@ try {
   await card.getByRole('button',{name:'Pause control'}).click();
   assert.deepEqual(await page.evaluate(()=>window.controlCalls.at(-1)),['switch','turn_off',{entity_id:'switch.nibe_smart_control'}]);
   const inlineToggle=card.getByRole('switch',{name:'Inline heater'});
+  const footer=card.locator('.controls');
+  assert.equal(await footer.getByText(/Known horizon to|Waiting for forecast data/).count(),0);
+  const controls=await footer.locator('button').evaluateAll(buttons=>buttons.map(button=>{
+    const bounds=button.getBoundingClientRect();
+    return {id:button.id,x:bounds.x,y:bounds.y,right:bounds.right,height:bounds.height};
+  }));
+  assert.deepEqual(controls.map(control=>control.id),['control','inline-heater','refresh']);
+  assert.ok(controls.every(control=>Math.abs(control.y-controls[0].y)<1&&Math.abs(control.height-controls[0].height)<1));
+  assert.ok(Math.abs((controls[1].x-controls[0].right)-(controls[2].x-controls[1].right))<1);
+  assert.ok(controls[1].x>controls[0].right&&controls[2].x>controls[1].right);
   assert.match(await inlineToggle.textContent(),/Allowed/);
   assert.equal(await inlineToggle.getAttribute('aria-checked'),'true');
   await inlineToggle.click();
@@ -173,6 +184,13 @@ try {
     document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
   assert.match(await journal.locator('.label').first().textContent(),/13:00.*Built-in summary/);
+  const logo=journal.locator('.journal-logo');
+  await page.waitForFunction(()=>document.querySelector('nibe-f750-smart-card').shadowRoot.querySelector('.journal-logo img')?.naturalWidth===1280);
+  const logoBounds=await logo.boundingBox();
+  const journalHeading=await journal.locator('.journal-heading').boundingBox();
+  assert.ok(logoBounds.width>=48&&logoBounds.width<=66);
+  assert.ok(Math.abs(logoBounds.x+logoBounds.width-journalHeading.x-journalHeading.width)<1);
+  assert.ok(Math.abs(logoBounds.y-journalHeading.y)<1);
   assert.equal(await journal.getByText('Earlier plans',{exact:true}).count(),0);
   assert.equal(await journal.getByText('Earlier <b>plan</b>',{exact:true}).count(),0);
   await page.evaluate(()=>{
