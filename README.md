@@ -23,6 +23,12 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Estimated plan costs — v0.46.6
+
+The Smart Control card compares each new plan with a fixed 20°C thermostat using Normal hot water. Both forecasts start from the same readings and use the same weather, price intervals and heat-pump model through the end time shown. The reference thermostat makes its decisions from temperature. When ventilation optimisation is enabled, the reference uses Normal ventilation once any active temporary fan preset expires.
+
+The comparison prices the modeled electricity and accounts for differences in heat left in the house and hot-water tank. It shows both costs and flags differences in comfort when a savings figure would be misleading.
+
 ## Plan journal — v0.46.4
 
 The Smart Control card shows and saves the current update from your heat pump. The update focuses on the most relevant details of the current plan. It can describe when heating shifts around a price peak, what would happen if the controller waited, or how the next hot-water charge affects heating. The card shows a built-in summary as soon as a plan is ready. The local [Liquid AI LFM2.5‑350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) chooses which available details to emphasize and how to phrase them. The journal stores one message at a time.

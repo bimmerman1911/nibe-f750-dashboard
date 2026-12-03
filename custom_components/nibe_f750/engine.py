@@ -99,6 +99,16 @@ def capacity_balance(states, now, room_min, room_max, response, compressor_heat_
     return {'offset': level, 'target_c': target + gain * (level - offset)}
 
 
+def thermostat_offset(current, cold_room, target):
+    """Choose the primary offset from room temperature alone."""
+    error = target - cold_room
+    if error > .3:
+        return max(0., current) + min(4., max(1., round(3 * error)))
+    if error < -.3:
+        return current - 1
+    return current
+
+
 def calculate(states, now, hour, persistent_shortfall=False, control=None, options=None,
               response=None, compressor_heat_kw=4.2, recovery_offset=None, temporary_heat=NO_HEAT):
     """Return bounded setting requests; release negative coasting if inputs fail."""
@@ -123,8 +133,7 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
             control.get('protect_heating_capacity') or min(r1,r2)<control.get('room_min_c',19.)
             or max(r1,r2)>control.get('room_max_c',20.5))
     else:
-        error = target1 - min(r1, r2)
-        next1=max(0.,current1)+min(4.,max(1.,round(3*error))) if error>.3 else current1-1 if error<-.3 else current1
+        next1 = thermostat_offset(current1, min(r1, r2), target1)
     maximum=number((options or {}).get('room_max_c',max(20.5,target1)))
     if control is None and maximum is not None and max(r1,r2)>maximum:
         next1=min(next1,current1-1)

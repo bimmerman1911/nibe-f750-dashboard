@@ -400,12 +400,21 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
         return [{**block, 'fan_percent': PRESETS[block['mode']][0]} for block in blocks]
 
     normal = (0,) * len(starts)
+    normal_slots = scenario(normal)
+    reference_slots = normal_slots
+    if active and native_until > start:
+        # A standalone thermostat leaves the active fan preset to expire
+        # at the pump's native timer, even after the next hourly review.
+        temporary, _ = preset_slots(active, [s for s in original if s['start'] < native_until], fallback=True)
+        default, _ = preset_slots(0, [s for s in original if s['start'] >= native_until], fallback=True)
+        reference_slots = temporary + default
+    assessment['_normal_slots'] = reference_slots
     if not starts:
-        return scenario(normal), {**assessment, 'blocks': display(normal),
+        return normal_slots, {**assessment, 'blocks': display(normal),
                                   'committable': start < horizon,
                                   'reason': 'A complete hourly price and weather window is unavailable'}, {}
     if not context.get('compare_presets', True):
-        return scenario(normal), {**assessment, 'blocks': display(normal), 'committable': True,
+        return normal_slots, {**assessment, 'blocks': display(normal), 'committable': True,
                                   'reason': 'Waiting for an exhaust-air reading for preset comparison'}, minimum_slots
 
     plans = {}
@@ -516,4 +525,4 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
                       evaluated_sequences=len(plans), search_limited=limited,
                       reason='Lower modelled electricity cost at equivalent comfort' if selected[0] else
                       'Normal is the lowest confident option')
-    return scenario(selected), assessment, minimum_slots
+    return normal_slots if selected == normal else scenario(selected), assessment, minimum_slots

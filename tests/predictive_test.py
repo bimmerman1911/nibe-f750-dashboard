@@ -102,6 +102,10 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'][0]['sustained_heat_kw'], 2.)
         self.assertEqual(result['planning']['available_building_heat_kw'], 2.)
         self.assertIn('dispatch', result['planning'])
+        comparison=result['cost_comparison']
+        self.assertEqual((comparison['start'], comparison['end']), (BASE, result['horizon_end']))
+        self.assertEqual(comparison['optimized_electricity_sek'], result['model_cost'])
+        self.assertFalse(comparison['inline_allowed'])
         self.assertEqual(calls,[('weather','get_forecasts')])
         await predictor.async_update(states,BASE+60)
         self.assertEqual(len(calls),1)
@@ -111,6 +115,16 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         result=await predictor.async_update(states,BASE+901)
         self.assertEqual(result['steps'],[])
         self.assertEqual(result['message'],'Weather connection lost')
+
+    async def test_reference_timeout_leaves_the_selected_forecast_available(self):
+        hass, states, _ = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        with patch.object(f, 'thermostat_plan', side_effect=RuntimeError('Reference budget expired')):
+            result = await predictor.async_update(states, BASE)
+        self.assertEqual(result['status'], 'Adaptive schedule')
+        self.assertTrue(result['commands'])
+        self.assertIsNone(result.get('cost_comparison'))
 
     async def test_official_nordpool_converts_mwh_once_and_handles_unpublished_tomorrow(self):
         hass,states,calls=self.make()

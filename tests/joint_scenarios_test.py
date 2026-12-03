@@ -7,6 +7,8 @@ from integration_test import load, engine
 from adaptive_test import states_at
 
 joint=load('joint')
+plan_costs=load('plan_costs')
+work=load('work')
 NOW=datetime.fromisoformat('2026-11-09T12:00:00+01:00').timestamp()
 MODEL={'room_min_c':18.,'dhw_draw_kw':0.,'dhw_profile':[0.]*24,
        'auxiliary_limit_kw':0.,'initial_heat_kw':2.1,'heating_lag_hours':1.,
@@ -36,6 +38,49 @@ class LimitedBudget:
         if self.cancelled:raise RuntimeError('cancelled')
 
 class JointScenarios(unittest.TestCase):
+    def test_thermostat_reference_uses_normal_dhw_and_is_price_blind(self):
+        states = readings(room=19.3, tank=41.)
+        states[engine.DHW].state = 'Economy'
+        slots = timeline(count=120, price=lambda i: .2 if i < 80 else 5.)
+        slots[-1]['end'] -= 120
+        slots[-1]['dt'] -= 120 / 3600.
+
+        def replay(rows):
+            return joint.thermostat_plan(rows, states, NOW, MODEL, {}, 20., 84.,
+                                         NOW + 600, work.PlanningBudget(2.), None)
+
+        first = replay(slots)
+        second = replay([{**row, 'price': -1. if i < 80 else .1} for i, row in enumerate(slots)])
+        self.assertEqual(first['commands'], second['commands'])
+        self.assertNotEqual(first['model_cost'], second['model_cost'])
+        self.assertEqual(first['terminal_state'], second['terminal_state'])
+        self.assertEqual(first['horizon_end'], slots[-1]['end'])
+        self.assertEqual(first['commands'][0]['dhw_mode'], 'Economy')
+        self.assertTrue(first['commands'][0]['locked'])
+        self.assertTrue(all(c['dhw_mode'] == 'Normal' for c in first['commands'][1:]))
+        self.assertTrue(any(row['action'] == 'dhw' for row in first['steps']))
+        self.assertAlmostEqual(first['model_cost'], sum(row['compressor_kw'] *
+                               (row['end'] - row['start']) / 3600. * row['price'] for row in first['steps']))
+        with self.assertRaises(RuntimeError):
+            joint.thermostat_plan(slots, states, NOW, MODEL, {}, 20., 84.,
+                                  NOW, work.PlanningBudget(0.), None)
+
+    def test_cost_comparison_equalizes_reserves_and_checks_comfort_and_horizon(self):
+        reference = joint.thermostat_plan(timeline(count=6), readings(), NOW, MODEL, {},
+                                          20., 84., NOW, None, None)
+        thermostat = plan_costs.cost_basis(reference)
+        optimized = {**thermostat, 'electricity_cost': 2., 'room_reserve_kwh': 5., 'tank_reserve_kwh': 8.}
+        thermostat.update(electricity_cost=5., room_reserve_kwh=6., tank_reserve_kwh=7.,
+                          room_heat_price=.5, water_heat_price=.75)
+        comparison = plan_costs.compare_plan_costs(optimized, thermostat, False)
+        self.assertEqual(comparison['optimized_cost_sek'], 2.5)
+        self.assertEqual(comparison['thermostat_cost_sek'], 5.75)
+        self.assertEqual(comparison['savings_sek'], 3.25)
+        self.assertFalse(comparison['inline_allowed'])
+        self.assertIsNone(plan_costs.compare_plan_costs(optimized, {**thermostat, 'end': NOW}, False))
+        too_cold = {**optimized, 'room_deficit_c_hours': thermostat['room_deficit_c_hours'] + 1.}
+        self.assertIsNone(plan_costs.compare_plan_costs(too_cold, thermostat, True)['savings_sek'])
+
     def test_price_flexibility_uses_allowed_minimum_and_future_prices(self):
         slots=timeline()
         flexible=joint.plan(slots,readings(),NOW,MODEL)

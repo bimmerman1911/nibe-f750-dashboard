@@ -384,6 +384,7 @@ class Controller:
                 self.predictor.air_limit = self.offset_learner.air_limit
                 next_inline = self._next_inline_window(now)
                 self.predictor.inline_used_until = self.data['inline_used_until']
+                self.predictor.inline_heat_allowed = self.inline_heat_allowed
                 if next_inline and now >= next_inline['start'] and self.forecast.get('generated_at', 0) < next_inline['start']:
                     self.predictor.last_refresh = None
                 self.predictor.command_not_before = max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)

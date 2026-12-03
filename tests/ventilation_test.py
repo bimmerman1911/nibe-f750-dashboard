@@ -68,6 +68,7 @@ class VentilationTests(TestCase):
         self.assertEqual(assessment['mode'], 2)
         self.assertFalse(assessment['candidates'][4]['confident'])
         self.assertEqual(selected[0]['ventilation_mode'], 2)
+        self.assertTrue(all(row['ventilation_mode'] == 0 for row in assessment['_normal_slots']))
         self.assertAlmostEqual(selected[0]['ventilation_loss_delta'], .00034 * (191.8 - 171.9))
         self.assertEqual(selected[-1]['ventilation_mode'], 0)
         def same_cost(rows, _budget):
@@ -84,6 +85,7 @@ class VentilationTests(TestCase):
         self.assertTrue(assessment['blocks'][0]['committed'])
         self.assertEqual(assessment['start'], NOW + 1800)
         self.assertEqual(assessment['native_expires_at'], NOW + 7200)
+        self.assertTrue(all(row['ventilation_mode'] == 2 for row in assessment['_normal_slots']))
 
     def test_later_blocks_change_the_first_choice_and_keep_the_partial_tail_normal(self):
         slots = [{**row, 'outdoor': 0., 'sustained_heat_kw': 2., 'capacity_source': 'fixture'}

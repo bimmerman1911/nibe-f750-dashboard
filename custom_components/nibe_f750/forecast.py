@@ -1,12 +1,14 @@
 """Read forecasts/prices through HA integrations; no credentials or pump setters."""
 from datetime import datetime, timedelta
+import logging
 from zoneinfo import ZoneInfo
 
 from homeassistant.util import dt as dt_util
 from .engine import ROOM1, ROOM2, number, fresh, PRICE
 from .predictive import prices, timeline_from_points, weather_points, DEFAULTS, active_compressor_heat
-from .joint import plan as joint_plan, _search as replay_plan
+from .joint import plan as joint_plan, _search as replay_plan, thermostat_plan
 from .inline import compare_windows, supports_window, START_GRACE
+from .plan_costs import compare_plan_costs, cost_basis
 from .dhw import next_deadline
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
@@ -14,6 +16,9 @@ from .air_limit import airflow
 from .local_weather import anchor_smhi, correct_outdoor
 from .ventilation import INLET, PRESETS, apply_coasting, plan_slots as ventilation_slots, read_number
 from .cop_map import fit_cop_map
+
+_LOGGER = logging.getLogger(__name__)
+
 
 class Predictor:
     def __init__(self, hass, options=None):
@@ -27,6 +32,7 @@ class Predictor:
         self.air_limit=None
         self.command_not_before=0.
         self.inline_used_until=0.
+        self.inline_heat_allowed = False
         self.ventilation = None
         self.result={'status':'Waiting for forecast','message':'Loading prices and hourly weather.', 'steps':[]}
 
@@ -160,8 +166,10 @@ class Predictor:
             model['building_heat_loss'] = building
             # Pure model evaluation stays off HA's event loop.
             response=dict(self.offset_response)
+            inline_allowed = self.inline_heat_allowed
             def evaluate():
                 planned_slots, upper_hz = slots, max_hz
+                reference_slots = slots
                 ventilation = None
                 minimum_slots = {}
                 context = self.ventilation
@@ -210,6 +218,7 @@ class Predictor:
                         ventilation = {'mode': 0, 'reason': f'Preset comparison unavailable. {err}'}
                     if planned_slots is not slots:
                         upper_hz = upper
+                        reference_slots = ventilation.pop('_normal_slots', slots)
                 inline_reserve = 3. if can_plan_inline else 0.
                 coast_reserve = 1. if minimum_slots else 0.
                 result=joint_plan(planned_slots,states,now,model,response,min_hz,upper_hz,
@@ -249,6 +258,21 @@ class Predictor:
                                                 preferred=previous) if due else None)
                     result['inline_plan'] = imminent or compare_windows(
                         planned_slots, result, now, earliest, requested_kw, replay, budget)
+                try:
+                    # The optional replay starts after the primary forecast
+                    # and shares the enclosing forecast's cancellation.
+                    comparison_budget = PlanningBudget(seconds=2.)
+                    comparison_budget.deadline = min(comparison_budget.deadline, budget.deadline + 3.)
+                    comparison_budget.cancelled = budget.cancelled
+                    comparison_budget.check()
+                    reference = thermostat_plan(reference_slots, states, now, {
+                        **model, 'auxiliary_limit_kw': requested_kw if inline_allowed and can_plan_inline else 0.,
+                    }, response, min_hz, upper_hz, self.command_not_before, comparison_budget, response.get('emitter'))
+                    inline_plan = result.get('inline_plan') if inline_allowed else None
+                    optimized = inline_plan.get('cost_basis') if inline_plan else cost_basis(result)
+                    result['cost_comparison'] = compare_plan_costs(optimized, cost_basis(reference), inline_allowed)
+                except Exception:
+                    _LOGGER.debug('Thermostat cost comparison unavailable', exc_info=True)
                 return result
             try:
                 result=await self.hass.async_add_executor_job(evaluate)
