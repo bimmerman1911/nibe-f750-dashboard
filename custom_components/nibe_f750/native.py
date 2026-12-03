@@ -103,3 +103,24 @@ def attainable_supply(room, heat_capacity, conductance):
     if not all(_finite(v) for v in (room,heat_capacity,conductance)) or heat_capacity<0 or conductance<=0:
         raise ValueError('Invalid attainable-supply inputs')
     return room+heat_capacity/conductance
+
+
+def modulating_supply(supply, equilibrium_supply, degree_minutes, heat, theta,
+                      start_dm, running, minutes, max_supply_diff):
+    """Aim for a heat output that the degree-minute controller can sustain."""
+    _, deficit_weight, carry, bias = theta
+    # At steady output the actual and required water temperatures coincide.
+    # Solve the learned response at that point for its heating backlog.
+    reserve = max(10., -start_dm / 4.)
+    equilibrium_dm = (100. * (bias - heat * (1. - carry)) / deficit_weight
+                      if deficit_weight > .01 else start_dm)
+    equilibrium_dm = min(-reserve, max(-3000., equilibrium_dm))
+    # Anticipate water temperature drift during the write interval. Allow the
+    # backlog to move towards equilibrium over several intervals.
+    water = supply + (equilibrium_supply - supply) * (1. - math.exp(-minutes / 30.)) / 2.
+    error = (degree_minutes - equilibrium_dm) / max(30., 3. * minutes)
+    if not running:
+        error = max(2., error, (degree_minutes - start_dm) / 40.)
+    wanted = water + min(8., max(1. - max_supply_diff, error))
+    floor = max(supply - max_supply_diff + 1., water + (degree_minutes + reserve) / max(1., minutes))
+    return max(wanted, floor) if running else wanted, floor

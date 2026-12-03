@@ -5,6 +5,7 @@ import unittest
 
 from integration_test import load, engine
 from joint_scenarios_test import MODEL, NOW, joint, readings, timeline
+from _nibe_test.work import PlanningBudget
 
 building = load('building')
 space = load('space_heat')
@@ -57,6 +58,31 @@ class SpaceHeatTests(unittest.TestCase):
         outlier = replace(last, heat_kwh=last.heat_kwh*1.5)
         self.assertIsNone(space.make_table([outlier, *train], NOW, 170., 20.))
 
+    def test_stable_part_load_is_saved_once_even_after_a_large_ramp(self):
+        history = space.SpaceHeatHistory()
+        sample = building.Reading(NOW, (19.5, 19.5), 1., 1.8, 0., 40., 84., 170., 32.,
+                                  False, False, False, .6, 20., 33., -8.)
+        previous = None
+        for minute in range(90):
+            current = replace(sample, time=NOW+minute*60, frequency=max(40., 100.-5*minute))
+            history.observe(previous, current)
+            previous = current
+        steady = [run for run in history.runs if run.steady]
+        self.assertEqual(len(steady), 1)
+        self.assertAlmostEqual(steady[0].hz, 40.)
+        self.assertAlmostEqual(steady[0].hours, .5)
+
+    def test_stable_samples_are_adjusted_for_independently_estimated_defrost(self):
+        rows = [space.Run(NOW-i*3600, .5, 40., 170., 20., 30., -8., 1.,
+                          .5*space.compressor_kw(40., 30.), 0., True) for i in range(1, 5)]
+        table = space.make_table(rows, NOW, 170., 20.)
+        self.assertIn(40, table.steady_bands)
+        heat, power, support = space.space_heating_estimate(
+            40., 30., 1., {'defrost_minutes_per_hour': 15.}, table)
+        self.assertAlmostEqual(support, .55)
+        self.assertAlmostEqual(heat, .45 + .55 * 2. * .75)
+        self.assertAlmostEqual(power, .75 * space.compressor_kw(40., 30.))
+
     def test_supported_runs_change_predicted_space_heat_and_power(self):
         slots = [{**slot, 'sustained_heat_kw': 2.8} for slot in timeline(count=12, outdoor=0.)]
         states = readings(room=19.55, tank=51.)
@@ -95,6 +121,21 @@ class SpaceHeatTests(unittest.TestCase):
         self.assertGreater(shifted['planning']['space_heat']['space_high_minutes'], 0.)
         for result in (gentle, shifted):
             self.assertGreaterEqual(min(s['room1'] for s in result['steps']), 18.5)
+
+    def test_part_load_can_win_during_a_small_price_gap_without_cop_history(self):
+        states = readings(room=20.3, tank=52., q=2.3)
+        states[engine.DHW].state = 'Economy'
+        model = {**MODEL, 'room_min_c': 19.5, 'room_max_c': 21.5, 'dhw_morning_completed': True}
+        slots = [{**s, 'sustained_heat_kw': 3.2} for s in
+                 timeline(count=24, outdoor=1., price=lambda i: 2. if i<8 else 1.94)]
+        plan = joint.plan(slots, states, NOW, model, optimise_dispatch=True, budget=PlanningBudget(8.))
+        heat = plan['planning']['space_heat']
+        self.assertTrue(any(c['strategy'] == 'price-aware steady' for c in plan['planning']['candidate_costs']))
+        self.assertEqual(plan['commands'][0]['action'], 'heat')
+        self.assertEqual(heat['starts'], 0)
+        self.assertGreater(heat['part_load_minutes'], 120.)
+        self.assertEqual(heat['space_high_minutes'], 0.)
+        self.assertGreaterEqual(plan['heat_balance']['coldest_room_c'], 19.5)
 
 
 if __name__ == '__main__':

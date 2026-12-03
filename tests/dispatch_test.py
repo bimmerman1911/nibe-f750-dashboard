@@ -28,8 +28,13 @@ class DispatchTests(unittest.TestCase):
                  timeline(count=24, price=lambda i: .5 if i<12 else 4.)]
         gate = NOW + 600
         reference = joint._search(slots,states,NOW,model,command_not_before=gate,width=1,strategy='capacity')
-        target, diagnostic = solver.dispatch(reference, model, 20., 84., 2.)
+        with patch.object(solver, 'space_heating_estimate', wraps=solver.space_heating_estimate) as performance:
+            target, diagnostic = solver.dispatch(reference, model, 20., 84., 2.)
         self.assertIsNotNone(target, diagnostic)
+        minimum_speed = performance.call_args_list[0].args
+        maximum_speed = next(call.args for call in performance.call_args_list if call.args[0] == 84.)
+        self.assertEqual(minimum_speed[0], 20.)
+        self.assertLess(minimum_speed[1], maximum_speed[1])
         self.assertEqual([x[0] for x in target.heat_kw], [c['start'] for c in reference['commands']])
         first = reference['commands'][0]
         self.assertTrue(first['locked'])

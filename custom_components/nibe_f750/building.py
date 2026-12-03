@@ -30,7 +30,7 @@ SUSTAINED_COMPRESSOR_HEAT_KW = 2.0
 SUSTAINED_REFERENCE_HZ = 70.
 AIR_HEAT = .00034  # kW per (m³/h × K)
 REFERENCE_FLOW = 150.  # The persistent HLC is expressed at this airflow.
-HISTORY_VERSION = 3
+HISTORY_VERSION = 4
 
 
 @dataclass(frozen=True)
@@ -363,7 +363,7 @@ class BuildingModel:
 
     def observe(self, current, disturbed=False):
         if current is None or current.heat is None:
-            self.space_heat.window = None
+            self.space_heat.reset_windows()
             if disturbed:
                 self.night = None
             if self.missing_since is None and self.previous is not None:
@@ -386,7 +386,7 @@ class BuildingModel:
         if previous is None or not 30 <= current.time - previous.time <= 600:
             self._finish_night()
             self.cycle = None
-            self.space_heat.window = None
+            self.space_heat.reset_windows()
             self.continuous_hours = 0.
             self.filtered_heat = current.heat
             return

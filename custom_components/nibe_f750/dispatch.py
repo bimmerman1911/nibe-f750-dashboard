@@ -2,7 +2,8 @@
 from dataclasses import dataclass
 from math import exp, inf, isfinite
 
-from .space_heat import compressor_kw
+from .native import attainable_supply
+from .space_heat import space_heating_estimate
 
 
 @dataclass(frozen=True)
@@ -106,6 +107,8 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
     hours_lag = model.get('heating_lag_hours', 1.)
     loss = model['heat_loss_kw_per_k']
     mass = model['thermal_capacity_kwh_per_k']
+    conductance = reference['emitter']['conductance_kw_per_k']
+    reference_hz = model.get('frequency_reference_hz', max_hz)
     floor = reference['heat_balance']['comfort_floor_c']
     estimate = model.get('building_heat_loss', {})
     old_stored = estimate.get('stored_heat_kw')
@@ -141,23 +144,29 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
             for row,dt in rows)
         bt12 = sum((row['supply']+1.5)*dt for row,dt in rows)/duration
         base_loss = loss + sum(row.get('ventilation_loss_delta',0.)*dt for row,dt in rows)/duration
-        # Average heat and power across the published price intervals crossed
-        # by this command. Compressor availability is shared with DHW.
+        # Mean water temperature moves towards the emitter equilibrium at the
+        # chosen speed. Carry over the replay's water temperature for the lag.
+        water_lag = (1.-exp(-2.*hours))/(2.*hours)
         levels = []
-        for fraction in (0., .01, .35, .50, .65, .80, 1.):
+        for fraction in (.01, .35, .50, .65, .80, 1.):
             power = heat = 0.
             for row,dt in rows:
                 limit = row.get('ventilation_max_hz',max_hz)
-                speed = max(min_hz, limit*fraction) if fraction else 0.
+                speed = max(min_hz, limit*fraction)
+                nominal = model['compressor_heat_kw'] * speed / reference_hz
+                equilibrium = attainable_supply(row['room'], nominal, conductance) + 1.5
+                condenser = min(75., max(20., water_lag*(row['supply']+1.5) + (1.-water_lag)*equilibrium))
                 output = row.get('sustained_heat_kw', model['compressor_heat_kw']*limit/max_hz)*speed/limit
-                duty = row.get('ventilation_duty',1.)
-                watts = compressor_kw(speed, bt12)*duty
                 table = model.get('_space_heat_tables',{}).get(row.get('ventilation_airflow_m3h',model.get('_space_heat_flow')))
-                if speed and table:
-                    output, watts, _ = table.estimate(speed,bt12,output,duty)
+                output, watts, _ = space_heating_estimate(speed, condenser, output, row, table)
                 heat += output*dt
                 power += watts*row['price']*dt/3600.
             levels.append((heat/duration*share,power*share))
+        if q_base > .001:
+            # Retain this achievable operating point through linearisation.
+            base_cost = sum(row['space_electric_kwh'] * row['price'] * dt/(row['end']-row['start'])
+                            for row, dt in rows)
+            levels.append((q_base, base_cost))
         cap = max(level[0] for level in levels)
         room_end = _temperature(steps, initial['rooms'], end)
         end_mean = sum(room_end)/2.
@@ -195,9 +204,9 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
         if unlocked:
             on = problem.variable(0., float(share>.01), binary=True)
             ramp = problem.variable(0.,1.)
-            weights = [problem.variable(0.,1.,cost=price) for _,price in levels[1:]]
+            weights = [problem.variable(0.,1.,cost=price) for _,price in levels]
             problem.equal([(w,1.) for w in weights]+[(on,-1.)],0.)
-            problem.equal([(q,1.)]+[(w,-heat) for w,(heat,_) in zip(weights,levels[1:])],0.)
+            problem.equal([(q,1.)]+[(w,-heat) for w,(heat,_) in zip(weights,levels)],0.)
             # A compressor restart loses output while degree minutes cross
             # the threshold and frequency ramps. The first unlocked interval
             # also accounts for the currently measured positive backlog.
@@ -212,7 +221,8 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
             blocked_minutes = max(0.,start_backlog-start_dm)/best_supply_error
             ramp_minutes = 2. + carry*8.
             start_loss = min(.85,(blocked_minutes+ramp_minutes)/max(1.,hours*60.*share))
-            problem.row([(q,1.),(on,-cap),(ramp,start_loss*cap)],-inf,0.)
+            startup_loss = min(start_loss*cap, cap-q_base)
+            problem.row([(q,1.),(on,-cap),(ramp,startup_loss if startup_loss > 1e-8 else 0.)],-inf,0.)
             old_running = on
             writable = True
         else:

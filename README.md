@@ -23,6 +23,12 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Part-load space heating — v0.44.0
+
+The planner compares steady space heating, early part-load followed by recovery, and price-shifting schedules across the same forecast. It estimates the load the building needs and translates that heat into a C1 offset using measured supply temperature and the degree-minute balance. It checks the effect of lowering the target across the existing command commitment before choosing an offset that aims to keep the compressor running.
+
+The heat dispatch model now estimates condenser temperature separately at each compressor load. Both the dispatch and native replay use the same heat and power estimates. Complete cycles account for defrost, while stable 30-minute periods help learn active output between speed changes. The integration imports qualifying older observations from Home Assistant Recorder when available. Diagnostics report part-load minutes, starts and the speed ranges supported by the observations.
+
 ## Secondary room temperature balancing — v0.43.1
 
 C2 now follows the measured C1 room temperature. The controller raises the mixing-valve offset when downstairs is cooler and supply is available. It trims the offset when downstairs is warmer so the underfloor circuit leaves heat available for the radiators.

@@ -179,7 +179,10 @@ class Predictor:
                             tables[volume] = table
                     model['_space_heat_tables'] = tables
                     model['space_heat_observations'] = {
-                        'runs': len(space_heat_runs), 'supported_hz_by_airflow': {str(v): t.bands for v, t in tables.items()}}
+                        'runs': len(space_heat_runs),
+                        'steady_periods': sum(run.steady for run in space_heat_runs),
+                        'supported_hz_by_airflow': {str(v): t.bands for v, t in tables.items()},
+                        'steady_hz_by_airflow': {str(v): t.steady_bands for v, t in tables.items() if t.steady_bands}}
                 if context and measured is not None:
                     upper = model['frequency_reference_hz']
                     def preset_limit(idx, volume):
