@@ -16,14 +16,19 @@ try {
   assert.match(await card.locator('.badge').textContent(),/Demo.*preview/);
   assert.equal(await card.getByRole('button',{name:'Refresh',exact:true}).count(),1);
   assert.equal(await card.evaluate(c=>c._plan.auxiliary_kwh),0);
-  // Zoom, pan, inspect and choose visible data independently on each chart.
+  // The keyboard, pointer and touch gesture controls are independent for each chart.
   const prices=card.locator('[data-chart="price"]'),weatherChart=card.locator('[data-chart="weather"]');
-  await prices.getByRole('button',{name:'Zoom in',exact:true}).click();
+  for(const graph of [prices,weatherChart,card.locator('[data-chart="indoor"]')]){
+    assert.deepEqual(await graph.getByRole('button').allTextContents(),['Reset']);
+    const reset=await graph.getByRole('button',{name:'Reset',exact:true}).boundingBox();
+    const heading=await graph.getByRole('heading').boundingBox();
+    const plot=await graph.locator('svg').boundingBox();
+    assert.ok(reset.x>heading.x&&reset.y+reset.height<=plot.y);
+  }
+  await prices.locator('svg').focus();
+  await page.keyboard.press('+');
   assert.equal(await prices.locator('.chart-span').textContent(),'12 h');
   assert.equal(await weatherChart.locator('.chart-span').textContent(),'24 h');
-  const zoomStart=await card.evaluate(c=>c._chartData.price.start);
-  await prices.getByRole('button',{name:'Earlier interval'}).click();
-  assert.ok(await card.evaluate(c=>c._chartData.price.start)<zoomStart);
   await prices.getByRole('button',{name:'Reset',exact:true}).click();
   await prices.locator('svg').click({position:{x:500,y:70}});
   assert.match(await prices.locator('.chart-inspector').textContent(),/Price .*SEK\/kWh/);
@@ -39,21 +44,15 @@ try {
   await prices.getByLabel('Predicted kW',{exact:true}).check();
   await prices.getByLabel('Point labels',{exact:true}).uncheck();
   await prices.locator('summary').click();
-  await weatherChart.getByRole('button',{name:'Zoom in',exact:true}).click();
+  await weatherChart.locator('svg').focus();
+  await page.keyboard.press('+');
+  assert.equal(await weatherChart.locator('.chart-span').textContent(),'12 h');
   await weatherChart.locator('svg').focus();
   await page.keyboard.press('ArrowRight');
   assert.match(await weatherChart.locator('.chart-inspector').textContent(),/°C/);
   await page.keyboard.press('+');
   assert.equal(await weatherChart.locator('.chart-span').textContent(),'6 h');
-  await weatherChart.locator('summary').click();
-  await weatherChart.getByLabel('Point labels',{exact:true}).check();
-  assert.ok(await weatherChart.locator('[data-point-label]').count()>0);
-  assert.ok(await weatherChart.locator('[data-point-label]').evaluateAll(nodes=>nodes.every(n=>Number.isFinite(Number(n.getAttribute('y'))))));
-  await weatherChart.getByLabel('Temperature',{exact:true}).uncheck();
-  assert.equal(await weatherChart.locator('[data-series="temperature"]').isVisible(),false);
-  await weatherChart.getByLabel('Temperature',{exact:true}).check();
-  await weatherChart.getByLabel('Point labels',{exact:true}).uncheck();
-  await weatherChart.locator('summary').click();
+  assert.equal(await weatherChart.locator('summary').count(),0);
   await weatherChart.getByRole('button',{name:'Reset',exact:true}).click();
   await page.screenshot({path:'docs/smart-desktop.png',fullPage:true});
   await page.setViewportSize({width:390,height:844});
@@ -116,7 +115,10 @@ try {
   assert.equal(await card.evaluate(c=>c._plan),null);
   // The independent price/history chart remains available during weather failure.
   assert.equal(await card.getByRole('img').count(),2);
-  assert.deepEqual(await card.locator('.zone strong').allTextContents(),['20.1 °C','20.1 °C']);
+  assert.deepEqual(await card.locator('.facts > .fact > .label:first-child').allTextContents(),['Price now','Upstairs','Downstairs']);
+  assert.deepEqual(await card.locator('.facts .zone strong').allTextContents(),['20.1 °C','20.1 °C']);
+  assert.equal(await card.locator('.zone').count(),2);
+  for(const label of ['Forecast change','Inline heat now'])assert.equal(await card.getByText(label,{exact:true}).count(),0);
   await page.evaluate(()=>{
     const c=document.querySelector('nibe-f750-smart-card');
     window.controlCalls=[];
@@ -160,7 +162,7 @@ try {
     window.smartHass.states['sensor.nibe_heating_forecast']={state:'Recommendation available',attributes:{controller_domain:'nibe_f750',forecast:{status:'Recommendation available',message:'Build heating reserve',generated_at:Date.now()/1000,horizon_end:Date.now()/1000+86400,steps:[{room:20,water:48}],compressor_only:true,model_cost:12}}};
     document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
-  assert.equal(await card.getByText('Build heating reserve',{exact:true}).count(),1);
+  assert.equal(await card.getByText('Build heating reserve',{exact:true}).count(),0);
   assert.equal(await card.getByRole('region',{name:'Plan journal'}).count(),0);
   const journal=card.getByRole('region',{name:'Plan journal'});
   await page.evaluate(()=>{
@@ -187,10 +189,10 @@ try {
     s.attributes.targets=[20.4,20.4];s.attributes.learning={state:'Learning',windows:12,observed_hours:6,response_error_c:.04};
     document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
-  assert.equal(await card.getByText('Adaptive control',{exact:true}).count(),1);
-  assert.match(await card.locator('[data-comfort]').textContent(),/Preferred 20.4 °C/);
-  assert.equal(await card.getByText('Heating ahead of future demand and prices',{exact:true}).count(),1);
-  assert.equal(await card.getByText(/Learning your home/).count(),1);
+  assert.equal(await card.getByText('Adaptive control',{exact:true}).count(),0);
+  assert.equal(await card.getByRole('heading',{name:'Heating outlook',exact:true}).count(),0);
+  assert.equal(await card.locator('.decision,.prediction').count(),0);
+  assert.equal(await card.getByText('Heating ahead of future demand and prices',{exact:true}).count(),0);
   assert.equal(await card.getByText(/Recommendations are recorded for validation/).count(),0);
   await page.clock.setFixedTime(new Date('2026-11-04T12:00:00Z'));
   await page.evaluate(()=>{
@@ -210,9 +212,6 @@ try {
     const c=document.querySelector('nibe-f750-smart-card');c._error='';c.hass=window.smartHass;
   });
   assert.equal(await card.locator('.weekly-costs').count(),0);
-  assert.match(await card.locator('[data-inline-heat]').textContent(),/Scheduled.*next/);
-  assert.equal((await card.locator('[data-inline-windows]').textContent()).match(/up to 6[.,]5 kW/g)?.length,2);
-  assert.match(await card.locator('.prediction').textContent(),/Estimated inline heat 2[.,]2 kWh/);
   await page.evaluate(()=>{
     const c=document.querySelector('nibe-f750-smart-card');
     const forecast=window.smartHass.states['sensor.nibe_heating_forecast'].attributes.forecast;
@@ -220,15 +219,12 @@ try {
       s.outdoor+=i;
       s.outdoor_raw=s.outdoor+1.5;
     });
+    Object.assign(c.chartState('weather'),{temperature:false,labels:true});
     c.render();c.inspectChart('weather',forecast.steps[0].start*1000);
   });
-  assert.ok(await weatherChart.locator('[data-series="weatherRaw"]').isVisible());
-  assert.match(await weatherChart.locator('.chart-inspector').textContent(),/Local .*°C.*Source .*°C/);
-  await weatherChart.locator('summary').click();
-  await weatherChart.getByLabel('Source forecast',{exact:true}).uncheck();
-  assert.equal(await weatherChart.locator('[data-series="weatherRaw"]').isVisible(),false);
-  await weatherChart.getByLabel('Source forecast',{exact:true}).check();
-  await weatherChart.locator('summary').click();
+  assert.equal(await weatherChart.locator('[data-series="weatherRaw"],[data-point-label],summary').count(),0);
+  assert.ok(await weatherChart.locator('[data-series="temperature"]').isVisible());
+  assert.match(await weatherChart.locator('.chart-inspector').textContent(),/ · 5 °C$/);
   const basePower = await card.locator('[data-series="predicted"]').getAttribute('d');
   await page.evaluate(()=>{
     const now=Date.now()/1000;
@@ -239,8 +235,6 @@ try {
     document.querySelector('nibe-f750-smart-card').render();
   });
   assert.equal(await inlineToggle.getAttribute('aria-checked'),'false');
-  assert.equal(await card.locator('[data-inline-heat]').count(),0);
-  assert.equal((await card.locator('[data-inline-windows]').textContent()).match(/up to 6[.,]5 kW/g)?.length,2);
   assert.equal(await card.locator('rect[data-inline-estimate]').getAttribute('data-inline-seconds'),'90');
   assert.equal(await card.locator('rect[data-inline-estimate]').getAttribute('fill'),'#d59a58');
   assert.equal(await card.locator('[data-series="predicted"]').getAttribute('d'),basePower);
@@ -265,13 +259,15 @@ try {
     p.steps.forEach((s,i)=>Object.assign(s,{room1:20.1+i*.3,room2:19.3+i*.3}));c.render();
   });
   const indoor=card.locator('[data-chart="indoor"]');
+  assert.equal(await card.locator('.indoor-temperatures').getByText(/Solid:|Dashed:/).count(),0);
   assert.equal(await indoor.locator('[data-temperature="observed"]').count(),2);
   assert.equal(await indoor.locator('[data-temperature="predicted"]').count(),2);
   assert.ok(await indoor.locator('path').evaluateAll(paths=>paths.every(p=>p.getAttribute('d').length>0)));
   assert.ok(await indoor.locator('[data-temperature="observed"]').first().evaluate(p=>(p.getAttribute('d').match(/M/g)||[]).length>=2));
   assert.deepEqual(await card.evaluate(c=>c._chartData.indoor.start-Date.now()),-43200000);
   assert.deepEqual(await card.evaluate(c=>c._chartData.indoor.end-Date.now()),43200000);
-  await indoor.locator('[data-nav="in"]').click();
+  await indoor.locator('svg').focus();
+  await page.keyboard.press('+');
   assert.equal(await indoor.locator('.chart-span').textContent(),'12 h');
   await indoor.locator('.chart-options summary').click();
   await indoor.locator('[data-option="c2"]').uncheck();
@@ -283,19 +279,11 @@ try {
   await page.evaluate(()=>{window.smartHass.states['sensor.nibe_heating_forecast'].attributes.forecast.generated_at=window.restoreIndoorTime;document.querySelector('nibe-f750-smart-card').render();});
   assert.equal(await card.locator('[data-series="actual"]').count(),1);
   assert.equal(await card.locator('[data-series="predicted"]').count(),1);
-  await page.evaluate(()=>{
-    window.smartHass.states['sensor.nibe_heating_forecast'].attributes.forecast.model.air_limit={effective_max_hz:75,calibrated:true};
-    document.querySelector('nibe-f750-smart-card').render();
-  });
-  assert.match(await card.locator('[data-air-limit]').textContent(),/75 Hz.*calibrated evaporator/);
   assert.equal(await card.getByText('Inline estimate',{exact:true}).count(),1);
   assert.equal(await card.locator('rect[data-inline-kw]').count(),3);
   assert.deepEqual(await card.locator('rect[data-inline-kw]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('fill'))),['#d59a58','#d59a58','#d59a58']);
   assert.match(await card.locator('rect[data-inline-kw="2"] title').textContent(),/Inline estimate 2 kW/);
   assert.ok(await card.locator('rect:not([data-inline-kw])').evaluateAll(nodes=>nodes.every(n=>n.getAttribute('fill')!=='#d59a58')));
-  assert.match(await card.locator('[data-comfort]').textContent(),/Comfort 18–20.5 °C · preferred 20 °C/);
-  assert.match(await card.locator('[data-offset]').textContent(),/Offset 1 → 4 · Next permitted update/);
-  assert.equal(await card.locator('[data-dhw]').textContent(),'DHW Normal · charging permitted');
   assert.equal(await card.locator('[data-plan-inactive]').count(),0);
   const actualPath=await card.locator('[data-series="actual"]').getAttribute('d');
   assert.equal((actualPath.match(/M/g)||[]).length,2); // Missing quarter-hour breaks the line.
@@ -305,8 +293,7 @@ try {
     window.smartHass.states['switch.nibe_smart_control'].attributes.control={...window.jointControl,mode:'Thermostat fallback',reason:'Hourly weather is unavailable; preserving configured comfort.'};
     document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
-  assert.equal(await card.getByText('Hourly weather is unavailable; preserving configured comfort.',{exact:true}).count(),1);
-  assert.equal(await card.getByText('Using temperature control while the forecast planner is unavailable.',{exact:true}).count(),0);
+  assert.equal(await card.locator('.decision,.prediction').count(),0);
   assert.equal(await card.locator('[data-plan-inactive]').count(),1);
   assert.equal(await card.locator('[data-series="predicted"]').getAttribute('stroke-dasharray'),'4 4');
   assert.ok(await card.locator('rect[data-schedule="inactive"]').evaluateAll(nodes=>nodes.length>0&&nodes.every(n=>n.getAttribute('fill')==='#e1e9ed')));

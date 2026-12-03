@@ -267,11 +267,11 @@ export class NibeF750Card extends HTMLElement {
   sensor(id,key,x,y,tx,ty,anchor='start') {
     return `<g class="sensor" data-sensor="${id}"><title>${id} · ${readings[key][0]}</title><path class="sensor-leader" d="M${x} ${y}L${tx} ${ty-8}"/><circle class="sensor-dot" cx="${x}" cy="${y}" r="3"/><text x="${tx}" y="${ty}" text-anchor="${anchor}"><tspan class="sensor-code">${id}</tspan><tspan x="${tx}" dy="18">${this.value(key)} ${this.available(this.state(key))?this.unit(key):''}</tspan></text></g>`;
   }
-  showerLabel(x,y,anchor='start') {
+  showerLabel(x,y) {
     const result=calculateShowerTime(this._hass?.states||{},this.config.entities,this.config.shower);
     const value=result?`${result.estimated?'≈ ':''}${Math.floor(result.minutes)} min`:'— min';
     const title=result?.estimated?`Estimated shower time: ${result.volume} L tank, average BT6/BT7, ${result.target}°C shower, ${result.cold}°C cold inlet, ${result.flow} L/min. Ideal mixing; stratification and draw-off cooling are not resolved.`:'Available shower time; reported minutes when exposed, otherwise estimate needs BT6 and BT7.';
-    return `<g data-shower="${result?.estimated?'estimated':result?'reported':'unavailable'}"><title>${esc(title)}</title><text class="shower" x="${x}" y="${y}" text-anchor="${anchor}">${value}</text></g>`;
+    return `<g data-shower="${result?.estimated?'estimated':result?'reported':'unavailable'}"><title>${esc(title)}</title><text class="shower" x="${x}" y="${y}" text-anchor="end" dominant-baseline="central">${value}</text></g>`;
   }
 
   diagram(portrait,a) {
@@ -321,13 +321,13 @@ export class NibeF750Card extends HTMLElement {
       ${pipe('water-common-return','M95 1060H15V432H170','cold',a.water)}
       ${arrow(370,505,90,'hot')}${arrow(270,535,180,'hot')}${arrow(95,680,90,'hot')}${arrow(310,790,90,'hot')}${arrow(95,1010,90,'cold')}${arrow(225,1060,180,'cold')}${arrow(15,650,-90,'cold')}
       ${heater(320,535)}${valve(220,535)}${radiator(95,790)}${pump(15,700,-90,48,732)}
-      <rect class="node" x="270" y="850" width="90" height="145" rx="22"/><path class="pipe hot" d="M310 850V875Q340 895 310 915Q280 935 310 955"/><path class="pipe cold" d="M310 955V995"/><path class="pipe flow ${a.dhw?'':'paused'}" d="M310 850V875Q340 895 310 915Q280 935 310 955V995"/>
+      <rect class="node" data-component="dhw-tank" x="270" y="850" width="90" height="145" rx="22"/><path class="pipe hot" d="M310 850V875Q340 895 310 915Q280 935 310 955"/><path class="pipe cold" d="M310 955V995"/><path class="pipe flow ${a.dhw?'':'paused'}" d="M310 850V875Q340 895 310 915Q280 935 310 955V995"/>
       ${sensor('BT12','condenser_water_out',310,432,315,470,'end')}
       ${sensor('BT3','return',105,432,115,470)}<text x="210" y="510" text-anchor="middle" class="energy">Q = ${this.heatValue('qCondenser')}</text>
       ${sensor('BT63','heater_out',250,535,268,595,'end')}
       ${sensor('BT61','heating_supply',95,765,150,750)}
       ${sensor('BT62','heating_return',95,990,150,1005)}
-      ${this.showerLabel(315,1020,'middle')}${sensor('BT7','hot_water',350,870,380,825,'end')}
+      ${this.showerLabel(258,922.5)}${sensor('BT7','hot_water',350,870,380,825,'end')}
       ${sensor('BT6','hot_water_charge',350,970,380,1020,'end')}
     `:`
       <rect x="6" y="35" width="545" height="505" rx="18" fill="#f6faf9"/><rect x="560" y="35" width="590" height="505" rx="18" fill="#faf8f5"/>
@@ -354,11 +354,11 @@ export class NibeF750Card extends HTMLElement {
       ${pipe('water-common-return','M790 470H518V300','cold',a.water)}
       ${arrow(590,115,0,'hot')}${arrow(850,115,0,'hot')}${arrow(970,220,90,'hot')}${arrow(790,275,90,'hot')}${arrow(970,420,90,'cold')}${arrow(590,470,180,'cold')}
       ${heater(660,115)}${valve(790,115)}${radiator(970,240)}${pump(640,470,180,640,510)}
-      <rect class="node" x="735" y="310" width="110" height="130" rx="24"/><path class="pipe hot" d="M790 310V335Q830 350 790 370Q750 390 790 410"/><path class="pipe cold" d="M790 410V440"/><path class="pipe flow ${a.dhw?'':'paused'}" d="M790 310V335Q830 350 790 370Q750 390 790 410V440"/>
+      <rect class="node" data-component="dhw-tank" x="735" y="310" width="110" height="130" rx="24"/><path class="pipe hot" d="M790 310V335Q830 350 790 370Q750 390 790 410"/><path class="pipe cold" d="M790 410V440"/><path class="pipe flow ${a.dhw?'':'paused'}" d="M790 310V335Q830 350 790 370Q750 390 790 410V440"/>
       ${sensor('BT12','condenser_water_out',560,115,560,65)}${sensor('BT63','heater_out',730,115,740,65,'end')}
       ${sensor('BT3','return',550,470,560,510)}<text x="590" y="345" class="energy">Q = ${this.heatValue('qCondenser')}</text>
       ${sensor('BT61','heating_supply',970,205,1030,190)}${sensor('BT62','heating_return',970,390,1030,405)}
-      ${this.showerLabel(790,463,'middle')}${sensor('BT7','hot_water',835,335,875,325)}${sensor('BT6','hot_water_charge',835,415,875,445)}
+      ${this.showerLabel(723,375)}${sensor('BT7','hot_water',835,335,875,325)}${sensor('BT6','hot_water_charge',835,415,875,445)}
     `}</g></svg>`;
   }
   render() {

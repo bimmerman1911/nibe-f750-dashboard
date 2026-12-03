@@ -19,6 +19,17 @@ try {
   });
   assert.deepEqual(await card.locator('[data-reading="fan_speed"]').allTextContents(),['92 %','92 %']);
   assert.equal(await card.locator('[data-shower] path').count(),0);
+  for(const layout of ['landscape','portrait']){
+    const align=await card.locator(`.${layout}`).evaluate(svg=>{
+      const previous=svg.style.display;svg.style.display='block';
+      const label=svg.querySelector('[data-shower] text').getBBox();
+      const tank=svg.querySelector('[data-component="dhw-tank"]').getBBox();
+      svg.style.display=previous;
+      return {gap:tank.x-label.x-label.width,verticalOffset:(label.y+label.height/2)-(tank.y+tank.height/2)};
+    });
+    assert.ok(align.gap>=8&&align.gap<=16,`${layout} DHW minutes sit just to the left of the tank`);
+    assert.ok(Math.abs(align.verticalOffset)<=2,`${layout} DHW minutes align with the tank center`);
+  }
   assert.match(await card.locator('.landscape [data-reading="degree_minutes"]').textContent(),/-284/);
   assert.match(await card.locator('.landscape [data-reading="system_status"]').textContent(),/Heating/);
   assert.match(await card.locator('.landscape [data-component="heater"]').textContent(),/0 kW \(3 kW\)/);
