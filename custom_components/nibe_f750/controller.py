@@ -112,6 +112,8 @@ class Controller:
             self.data['ventilation_lease'] = {}
         self.degree_recovery.restore(self.data['degree_minute_recovery'])
         self.unsubscribe = async_track_time_interval(self.hass, self.async_tick, timedelta(minutes=1))
+        if self.journal:
+            self.journal.start()
         await self.async_tick()
         if (not self.building.history_checked and 'recorder' in getattr(getattr(self.hass, 'config', None), 'components', set())
                 and hasattr(self.hass, 'async_create_background_task')):

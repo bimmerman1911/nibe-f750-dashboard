@@ -171,8 +171,8 @@ try {
     document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
   assert.match(await journal.locator('.label').first().textContent(),/13:00.*Built-in summary/);
-  await journal.getByText('Earlier plans',{exact:true}).click();
-  assert.equal(await journal.getByText('Earlier <b>plan</b>',{exact:true}).isVisible(),true);
+  assert.equal(await journal.getByText('Earlier plans',{exact:true}).count(),0);
+  assert.equal(await journal.getByText('Earlier <b>plan</b>',{exact:true}).count(),0);
   await page.evaluate(()=>{
     const current=window.smartHass.states['sensor.nibe_heating_forecast'].attributes.plan_journal[0];
     Object.assign(current,{text:'My plan is to heat until 14:15.',narrated:true});
@@ -180,7 +180,6 @@ try {
   });
   assert.match(await journal.locator('.label').first().textContent(),/Local narration/);
   assert.equal(await journal.locator('[data-journal-summary]').textContent(),'My plan is to heat until 14:15.');
-  assert.equal(await journal.getByText('Earlier <b>plan</b>',{exact:true}).isVisible(),true);
   assert.equal(await card.getByText(/Demand limited by C1|C2 demand/i).count(),0);
   await page.evaluate(()=>{
     const s=window.smartHass.states['switch.nibe_smart_control'];

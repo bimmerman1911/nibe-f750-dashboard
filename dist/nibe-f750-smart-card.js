@@ -196,7 +196,7 @@ const style=`
 #inline-heater[aria-checked="true"] .inline-heater-track{background:#286e59}
 #inline-heater[aria-checked="true"] .inline-heater-track::after{transform:translateX(14px)}
 #inline-heater[aria-checked="true"] .inline-heater-status{color:#286e59}
-.plan-journal{margin-bottom:18px}.plan-journal p{overflow-wrap:anywhere}.plan-journal details{margin-top:8px}.plan-journal ol{list-style:none;padding:0;margin:6px 0 0}.plan-journal li+li{border-top:1px solid #e1e9ed;padding-top:8px}
+.plan-journal{margin-bottom:18px}.plan-journal p{overflow-wrap:anywhere}
 .interactive-chart svg{touch-action:pan-y;cursor:crosshair;outline-offset:3px}.chart-toolbar{display:flex;gap:5px;align-items:center;margin-bottom:8px;flex-wrap:wrap}.chart-toolbar button{min-width:38px;padding:5px 9px;font-size:12px}.chart-span{font-size:11px;color:#617584;margin-left:auto}.chart-inspector{min-height:40px;font-size:11px;color:#496171;line-height:1.6;padding:8px 0;overflow-wrap:anywhere}.chart-options{margin:0;font-size:11px}.chart-choices{display:flex;flex-wrap:wrap;gap:0 14px}.chart-choices label{display:flex;align-items:center;gap:6px;margin:0;min-height:42px;font-size:11px}.chart-choices input{width:17px;height:17px;accent-color:#286e59}svg [data-point-label]{font-size:9px;paint-order:stroke;stroke:#fff;stroke-width:3px;fill:#233747} :host{display:block;font-family:Inter,system-ui,sans-serif;color:#233747;container-type:inline-size;color-scheme:light}*{box-sizing:border-box}ha-card{display:block;background:#fff;border:1px solid #dbe6e9;border-radius:22px;overflow:hidden}header{padding:22px 24px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #e7edef;gap:14px}h1{font-size:22px;letter-spacing:-.03em;margin:4px 0;font-weight:600}h2{font-size:14px;margin:0 0 12px}p{font-size:12px;color:#617584;line-height:1.6;margin:8px 0}.eyebrow{color:#497c6b;font-size:10px;letter-spacing:.15em;font-weight:700}.badge{font-size:11px;white-space:nowrap;color:#876320;background:#fff8e9;border:1px solid #eadab8;border-radius:20px;padding:7px 10px}.body{padding:22px 24px}.decision{padding:18px 20px;border-radius:15px;background:#f0f8f4;border:1px solid #d8eae1;margin-bottom:18px}.prediction{padding:16px 18px;border:1px solid #d8eae1;border-radius:15px;margin-bottom:18px}.prediction strong{font-size:16px}.decision strong{font-size:18px;font-weight:600}.facts{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:20px}.fact{padding:14px;background:#f7f9fa;border-radius:12px}.label{font-size:11px;color:#647b89}.value{font-size:22px;letter-spacing:-.04em;margin-top:7px}.value small{font-size:11px;letter-spacing:0}.plots{display:grid;grid-template-columns:1fr;gap:18px}.plot{border:1px solid #e1e9ed;border-radius:15px;padding:16px;min-width:0}svg{width:100%;height:auto;display:block}svg text{font-family:inherit;font-size:10px;fill:#647b89}.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:#647b89}.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:5px}.zones{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px}.zone{border:1px solid #e1e9ed;border-radius:13px;padding:14px}.zone strong{font-size:17px}.zone .label{margin-top:7px}.schedule{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}.schedule td,.schedule th{text-align:left;padding:10px 6px;border-bottom:1px solid #edf1f3}.schedule th{font-size:10px;color:#647b89;font-weight:500}details{margin-top:18px;font-size:12px;color:#617584}summary{cursor:pointer;padding:6px 0}button,select{font:inherit;color:#286e59;background:#f0f8f4;border:1px solid #c6ded3;border-radius:10px;padding:9px 12px;cursor:pointer;max-width:100%;min-height:42px}select{background:#fff;width:100%;color:#233747}label{display:block;font-size:12px;margin:12px 0 6px}.error{background:#fff8eb;border:1px solid #efdfbf;padding:14px;border-radius:12px;margin-bottom:16px}.controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-top:18px}.source{font-size:11px;color:#617584}.empty{padding:18px;border:1px dashed #ccdce2;border-radius:12px}@container(max-width:600px){header,.body{padding:16px}.facts{gap:8px}.fact{padding:12px}.value{font-size:19px}.zones{grid-template-columns:1fr}h1{font-size:20px}.badge{font-size:10px;padding:6px}.decision{padding:16px}.schedule td{font-size:11px}}`;
 if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
   class F750SmartCard extends HTMLElement {
@@ -205,7 +205,8 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
     set hass(h){
       this._hass=h;this.refreshIndoorHistory();this.refresh();
       const b=backendControl(h.states),{forecast,plan_journal}=this.forecastAttributes();
-      const journalRevision=Array.isArray(plan_journal)?plan_journal.map(entry=>`${entry.time}:${entry.narrated}`).join(','):'';
+      const currentJournal=plan_journal?.[0];
+      const journalRevision=currentJournal?`${currentJournal.time}:${currentJournal.narrated}`:'';
       const signature=[b.id,b.state?.state,b.status,b.inline?.[0],b.inline?.[1]?.state,JSON.stringify(b.state?.attributes?.control||{}),b.state?.attributes?.learning?.windows,b.state?.attributes?.targets?.join(','),...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,this.electricityData()?.updated_at].join('/');
       if(signature!==this._controlSignature){this._controlSignature=signature;this.render();}
     }
@@ -483,16 +484,13 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
 
     planJournal(entries){
       if(this.config.demo||!Array.isArray(entries)||!entries.length)return '';
-      const [current,...previous]=entries;
+      const [current]=entries;
       const tz=this._hass?.config?.time_zone||this._market?.tz||'Europe/Stockholm';
-      const open=this.shadowRoot.querySelector('.plan-journal details')?.open;
-      const timestamp=entry=>escapeHTML(when(entry.time*1000,tz));
+      const timestamp=escapeHTML(when(current.time*1000,tz));
       return `<section class="plot plan-journal" aria-label="Plan journal">
         <h2>Plan journal</h2>
-        <div class="label">${timestamp(current)} · ${current.narrated?'Local narration':'Built-in summary'}</div>
+        <div class="label">${timestamp} · ${current.narrated?'Local narration':'Built-in summary'}</div>
         <p data-journal-summary>${escapeHTML(current.text)}</p>
-        ${previous.length?`<details ${open?'open':''}><summary>Earlier plans</summary><ol>${previous.map(entry=>
-          `<li><div class="label">${timestamp(entry)}</div><p>${escapeHTML(entry.text)}</p></li>`).join('')}</ol></details>`:''}
       </section>`;
     }
 

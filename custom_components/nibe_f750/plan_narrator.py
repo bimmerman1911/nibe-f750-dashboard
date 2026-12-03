@@ -61,10 +61,11 @@ def narrate(path, request):
                   n_threads_batch=1, use_mmap=True, verbose=False)
     grammar = LlamaGrammar.from_string(grammar_for(request['sentences']), verbose=False)
     reply = model.create_chat_completion(messages=[
-        {'role': 'system', 'content': 'Write a short, natural, first-person update for a home heating plan. '
-                                     'Stay faithful to the planner facts and use the permitted phrasing.'},
-        {'role': 'user', 'content': 'Rephrase this update in a personal voice.\n\n' + request['context']},
-    ], grammar=grammar, max_tokens=192, temperature=.35)
+        {'role': 'system', 'content': 'You are the heat pump talking to the person you keep warm. '
+                                     'Give them a friendly, casual first-person update in everyday English. '
+                                     'Keep the facts from the plan and use the permitted wording.'},
+        {'role': 'user', 'content': 'Say this the way you might tell a friend.\n\n' + request['context']},
+    ], grammar=grammar, max_tokens=192, temperature=.65)
     return reply['choices'][0]['message']['content']
 
 
