@@ -94,17 +94,24 @@ try {
   const cases=await page.evaluate(async()=>{
     const {calculateHeat,discoverEntities}=await import('/dist/nibe-f750-card.js');
     const state=(value,unit)=>({state:String(value),attributes:{unit_of_measurement:unit}});
-    const entities={compressor_frequency:'f',condenser_water_out:'bt12',reference_air_flow:'ref',air_flow:'air',exhaust_air:'extract',leaving_air:'discharge',water_flow:'bad_flow',return:'bad_return',compressor_power:'unused_power',heater_power:'heater'};
-    const base={f:state(50,'Hz'),bt12:state(45,'°C'),ref:state(180,'M3/h'),air:state(150,'m³/h'),extract:state(21,'°C'),discharge:state(-3,'°C')};
+    const entities={compressor_frequency:'f',compressor_status:'status',pump_speed:'gp1',condenser_water_out:'bt12',reference_air_flow:'ref',air_flow:'air',exhaust_air:'extract',leaving_air:'discharge',water_flow:'bad_flow',return:'bad_return',compressor_power:'unused_power',heater_power:'heater'};
+    const base={f:state(50,'Hz'),gp1:state(60,'%'),bt12:state(45,'°C'),ref:state(180,'M3/h'),air:state(150,'m³/h'),extract:state(21,'°C'),discharge:state(-3,'°C')};
     const run=changes=>calculateHeat({...base,...changes},entities);
-    const registry=[{platform:'myuplink',device_id:'pump',entity_id:'sensor.vp_reference_air_speed_sensor',unique_id:'device-new-id'},{platform:'myuplink',device_id:'pump',entity_id:'sensor.vp_condenser_out_bt12',unique_id:'device-new-bt12-id'},{platform:'myuplink',device_id:'pump',entity_id:'sensor.vp_current_compressor_frequency',unique_id:'device-new-frequency-id'}];
-    return {normal:run({}),warmer:run({bt12:state(55,'°C')}),cooler:run({bt12:state(35,'°C')}),fahrenheit:run({bt12:state(113,'°F')}),litres:run({ref:state(50,'l/s')}),off:run({f:state(0,'Hz')}),badFrequency:run({f:state(-1,'Hz')}),wrongFrequencyUnit:run({f:state(50,'rpm')}),blank:run({f:state('','Hz')}),missingBT12:run({bt12:state('unavailable','°C')}),badModel:run({bt12:state(-100,'°C')}),wrongFlowUnit:run({ref:state(60,'%'),air:state('unavailable','m³/h')}),measuredFallback:run({ref:state('unavailable','m³/h')}),reversedAir:run({discharge:state(30,'°C')}),missing:calculateHeat({},entities),corrupt:run({bad_flow:state(999999,'l/min'),bad_return:state(-999,'°C'),unused_power:state(9999,'kW'),heater:state(6,'kW')}),found:discoverEntities(registry,'pump').entities};
+    const registry=[{platform:'myuplink',device_id:'pump',entity_id:'sensor.vp_reference_air_speed_sensor',unique_id:'device-new-id'},{platform:'myuplink',device_id:'pump',entity_id:'sensor.vp_condenser_out_bt12',unique_id:'device-new-bt12-id'},{platform:'myuplink',device_id:'pump',entity_id:'sensor.vp_current_compressor_frequency',unique_id:'device-new-frequency-id'},{platform:'myuplink',device_id:'pump',entity_id:'sensor.vp_speed_heating_medium_pump_1',unique_id:'device-pump-speed'}];
+    return {
+      normal:run({}),warmer:run({bt12:state(55,'°C')}),cooler:run({bt12:state(35,'°C')}),fahrenheit:run({bt12:state(113,'°F')}),litres:run({ref:state(50,'l/s')}),
+      off:run({f:state(0,'Hz')}),stopped:run({status:state('Stopped','')}),frequencyOff:run({f:state('off','')}),
+      gp1Off:run({gp1:state(0,'%')}),gp1Unknown:run({gp1:state('unknown','%')}),gp1Invalid:run({gp1:state(60,'rpm')}),
+      badFrequency:run({f:state(-1,'Hz')}),wrongFrequencyUnit:run({f:state(50,'rpm')}),blank:run({f:state('','Hz')}),missingBT12:run({bt12:state('unavailable','°C')}),badModel:run({bt12:state(-100,'°C')}),
+      wrongFlowUnit:run({ref:state(60,'%'),air:state('unavailable','m³/h')}),measuredFallback:run({ref:state('unavailable','m³/h')}),reversedAir:run({discharge:state(30,'°C')}),missing:calculateHeat({},entities),
+      corrupt:run({bad_flow:state(999999,'l/min'),bad_return:state(-999,'°C'),unused_power:state(9999,'kW'),heater:state(6,'kW')}),found:discoverEntities(registry,'pump').entities
+    };
   });
   const retained=await page.evaluate(async()=>{
     const {calculateHeat}=await import('/dist/nibe-f750-card.js');
     const state=(state,unit)=>({state:String(state),attributes:{unit_of_measurement:unit}});
-    const entities={reference_air_flow:'ref',exhaust_air:'in',leaving_air:'out'};
-    const states={ref:state(180,'m³/h'),in:state(21,'°C'),out:state(-3,'°C')},history={};
+    const entities={compressor_frequency:'f',reference_air_flow:'ref',exhaust_air:'in',leaving_air:'out'};
+    const states={f:state(50,'Hz'),ref:state(180,'m³/h'),in:state(21,'°C'),out:state(-3,'°C')},history={};
     const first=calculateHeat(states,entities,history).qEvaporator;
     states.ref=state('Unknown','m³/h');
     const unknown=calculateHeat(states,entities,history).qEvaporator;
@@ -127,8 +134,19 @@ try {
   assert.equal(cases.normal.evaporatorMethod,'reference-sensible');
   assert.deepEqual(cases.fahrenheit,cases.normal);
   assert.ok(Math.abs(cases.litres.qEvaporator-cases.normal.qEvaporator)<1e-10);
-  assert.equal(cases.off.compressor,0);
-  assert.equal(cases.off.cop,null);
+  for(const key of ['off','stopped','frequencyOff']) {
+    assert.equal(cases[key].compressor,0,key);
+    assert.equal(cases[key].qEvaporator,0,key);
+    assert.equal(cases[key].qCondenser,0,key);
+    assert.equal(cases[key].cop,null,key);
+  }
+  assert.equal(cases.gp1Off.qEvaporator,cases.normal.qEvaporator);
+  assert.equal(cases.gp1Off.compressor,cases.normal.compressor);
+  assert.equal(cases.gp1Off.qCondenser,0);
+  assert.equal(cases.gp1Off.cop,null);
+  assert.equal(cases.gp1Unknown.qCondenser,null);
+  assert.equal(cases.gp1Invalid.qCondenser,null);
+  assert.equal(cases.blank.qEvaporator,null);
   assert.ok(Math.abs(cases.normal.cop-cases.normal.qCondenser/cases.normal.compressor)<1e-10);
   assert.equal(cases.missing.cop,null);
   assert.match(await card.locator('.portrait [data-cop]').textContent(),/COP ≈ 3.4/);
@@ -146,6 +164,7 @@ try {
   assert.equal(cases.found.reference_air_flow,'sensor.vp_reference_air_speed_sensor');
   assert.equal(cases.found.condenser_water_out,'sensor.vp_condenser_out_bt12');
   assert.equal(cases.found.compressor_frequency,'sensor.vp_current_compressor_frequency');
+  assert.equal(cases.found.pump_speed,'sensor.vp_speed_heating_medium_pump_1');
   // Keep the requested light palette even when the surrounding HA theme is dark.
   await page.evaluate(()=>document.body.style.setProperty('--primary-text-color','#fff'));
   assert.equal(await card.locator('ha-card').evaluate(e=>getComputedStyle(e).backgroundColor),'rgb(255, 255, 255)');
@@ -169,8 +188,15 @@ try {
   });
   assert.equal(await card.locator('[data-flow^="refrigerant"] .flow:not(.paused)').count(),0);
   assert.match(await card.locator('.portrait [data-cop] text').textContent(),/—/);
+  assert.equal(await card.locator('.portrait').getByText('Q = 0 kW',{exact:true}).count(),2);
   await card.evaluate(c=>{delete c.config.entities.compressor_status;window.demoHass.states={...window.demoHass.states,'sensor.demo_compressor_frequency':{state:'52',attributes:{unit_of_measurement:'Hz'}}};c.hass=window.demoHass;});
   assert.equal(await active('refrigerant-suction'),1);
+  await card.evaluate(c=>{window.demoHass.states={...window.demoHass.states,'sensor.demo_pump_speed':{state:'0',attributes:{unit_of_measurement:'%'}}};c.hass=window.demoHass;});
+  for(const layout of ['portrait','landscape']){
+    assert.equal(await card.locator(`.${layout}`).getByText('Q = 0 kW',{exact:true}).count(),1);
+    assert.match(await card.locator(`.${layout} [data-cop] text`).textContent(),/—/);
+  }
+  await card.evaluate(c=>{window.demoHass.states={...window.demoHass.states,'sensor.demo_pump_speed':{state:'68',attributes:{unit_of_measurement:'%'}}};c.hass=window.demoHass;});
   const showers=await page.evaluate(async()=>{
     const {calculateShowerTime}=await import('/dist/nibe-f750-card.js');
     const state=(value,unit)=>({state:String(value),attributes:{unit_of_measurement:unit}});
@@ -258,8 +284,8 @@ try {
   await page.evaluate(()=>{
     const c=document.querySelector('nibe-f750-card');
     const state=(value,unit)=>({state:String(value),attributes:{unit_of_measurement:unit}});
-    c.setConfig({entities:{compressor_frequency:'f',condenser_water_out:'bt12',reference_air_flow:'ref',exhaust_air:'extract',leaving_air:'discharge'}});
-    c.hass={states:{f:state(50,'Hz'),bt12:state(45,'°C'),ref:state(180,'M3/h'),extract:state(21,'°C'),discharge:state(-3,'°C')},callWS:async()=>{throw new Error('No history calls are needed');}};
+    c.setConfig({entities:{compressor_frequency:'f',pump_speed:'gp1',condenser_water_out:'bt12',reference_air_flow:'ref',exhaust_air:'extract',leaving_air:'discharge'}});
+    c.hass={states:{f:state(50,'Hz'),gp1:state(60,'%'),bt12:state(45,'°C'),ref:state(180,'M3/h'),extract:state(21,'°C'),discharge:state(-3,'°C')},callWS:async()=>{throw new Error('No history calls are needed');}};
   });
   assert.match(await card.locator('.portrait').textContent(),/P = 0.8 kW/);
   assert.match(await card.locator('.portrait').textContent(),/Q = 2.25 kW/);

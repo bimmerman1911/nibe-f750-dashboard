@@ -51,6 +51,10 @@ const aliases = {
   heater_out: [/(?:^| )bt63$/, /(?:^| )(?:heating medium supply|supply temperature) after (?:immersion|inline) heater(?: bt63)?$/],
 };
 const normalize = text => String(text || '').toLowerCase().replace(/[\u00ad]/g,'').replace(/[^a-z0-9]+/g,' ').trim();
+const compressorStatusOff = value => {
+  const status=normalize(value);
+  return /^(0|20|100|false)$/.test(status) || /(?:^| )(?:off|stopped|stopping|blocked|disabled|standby)(?: |$)/.test(status);
+};
 export function discoverEntities(registry, deviceId, states = {}) {
   const rows = registry.filter(e => e.platform === 'myuplink' && e.device_id === deviceId && !e.disabled_by);
   const find = (ids, domains) => {
@@ -86,11 +90,15 @@ export function calculateHeat(states, entities, referenceHistory={}) {
     if(kind==='frequency') return unit==='hz'?n:null;
     if(kind==='temperature') return unit==='°c'?n:unit==='°f'?(n-32)*5/9:null;
     if(kind==='flow') return ['l/min','l/m'].includes(unit)?n/60000:unit==='l/s'?n/1000:unit==='m3/h'?n/3600:unit==='m3/s'?n:null;
+    if(kind==='percentage') return unit==='%' && n>=0 && n<=100?n:null;
     return null;
   };
   const f=read('compressor_frequency','frequency'),bt12=read('condenser_water_out','temperature');
+  const stopped=f===0 || compressorStatusOff(states[entities.compressor_status]?.state)
+    || /^(off|stopped)$/.test(normalize(states[entities.compressor_frequency]?.state));
+  const gp1=read('pump_speed','percentage');
   const coefficient=bt12===null?null:0.0161+0.000208*(bt12-45);
-  const power=f!==null && f>=0 && coefficient!==null && coefficient>=0 ? f*coefficient : null;
+  const power=stopped?0:f>0 && coefficient!==null && coefficient>=0 ? f*coefficient : null;
   const compressor=Number.isFinite(power)?power:null;
   const extract=read('exhaust_air','temperature'),discharge=read('leaving_air','temperature');
   let reference=read('reference_air_flow','flow');
@@ -104,11 +112,11 @@ export function calculateHeat(states, entities, referenceHistory={}) {
   const useReference=reference!==null && reference>=0;
   const air=useReference?reference:measured;
   const sensible=air!==null && air>=0 && extract!==null && discharge!==null && extract>=discharge ? 1.2*1.006*air*(extract-discharge) : null;
-  const qEvaporator=Number.isFinite(sensible)?sensible:null;
+  const qEvaporator=stopped?0:f>0 && Number.isFinite(sensible)?sensible:null;
   const sum=qEvaporator!==null && compressor!==null?qEvaporator+compressor:null;
-  const qCondenser=Number.isFinite(sum)?sum:null;
-  const cop=qCondenser!==null && compressor>0?qCondenser/compressor:null;
-  return {cop,compressor,compressorMethod:compressor!==null?'frequency-bt12':null,qCondenser,qEvaporator,evaporatorMethod:qEvaporator!==null?(useReference?'reference-sensible':'sensible'):null};
+  const qCondenser=gp1===0||stopped?0:gp1>0 && Number.isFinite(sum)?sum:null;
+  const cop=qCondenser!==null && gp1>0 && compressor>0?qCondenser/compressor:null;
+  return {cop,compressor,compressorMethod:!stopped && compressor!==null?'frequency-bt12':null,qCondenser,qEvaporator,evaporatorMethod:!stopped && qEvaporator!==null?(useReference?'reference-sensible':'sensible'):null};
 }
 export function calculateShowerTime(states,entities,options={}) {
   const number=key=>{
@@ -364,9 +372,7 @@ export class NibeF750Card extends HTMLElement {
   render() {
     if (!this.config) return;
     const frequency=this.state('compressor_frequency');
-    const status=normalize(this.state('compressor_status')?.state);
-    const explicitOff=/^(0|20|100|false)$/.test(status) || /(?:^| )(?:off|stopped|stopping|blocked|disabled|standby)(?: |$)/.test(status);
-    const running=this.available(frequency) && Number(frequency.state)>0 && !explicitOff;
+    const running=this.available(frequency) && Number(frequency.state)>0 && !compressorStatusOff(this.state('compressor_status')?.state);
     const mode=normalize(this.state('operation')?.state);
     const water=running || (this.available(this.state('heater_power')) && Number(this.state('heater_power').state)>0);
     const dhw=/hot water|dhw/.test(mode),heating=!dhw && /heating/.test(mode);
