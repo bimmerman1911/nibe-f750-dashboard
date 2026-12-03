@@ -23,9 +23,9 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
-## Plan journal — v0.46.1
+## Plan journal — v0.46.4
 
-The Smart Control card shows and saves the current update from your heat pump. Each plan gets a different opening, with everyday language for what’s coming up, when the heat pump plans to switch and how prices are expected to change. The card shows a built-in summary as soon as a plan is ready. Liquid AI’s [LFM2.5‑350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) can phrase the same verified facts locally. On upgrade, the journal retains the most recent saved message and clears the earlier messages from its store.
+The Smart Control card shows and saves the current update from your heat pump. The update focuses on the most relevant details of the current plan. It can describe when heating shifts around a price peak, what would happen if the controller waited, or how the next hot-water charge affects heating. The card shows a built-in summary as soon as a plan is ready. The local [Liquid AI LFM2.5‑350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) chooses which available details to emphasize and how to phrase them. The journal stores one message at a time.
 
 On supported 64-bit ARM and x86 Linux hosts, Home Assistant retrieves the runtime and a 219 MB model automatically in the background. The integration checks the model checksum and runs inference on one CPU thread in a short-lived, lower-priority process. If narration is unavailable, the journal continues with built-in summaries.
 

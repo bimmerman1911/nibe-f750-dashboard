@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from integration_test import Store, runtime
-from _nibe_test.plan_journal import activity_runs, plan_sentences, valid_narration
+from _nibe_test.plan_story import activity_runs, built_in_story, narration_focus, plan_story
 
 
 ZONE = ZoneInfo('Europe/Stockholm')
@@ -29,36 +29,89 @@ def forecast(start=START):
     ], 'inline_plan': {'windows': [{'start': start + 2700}]}}
 
 
+def schedule(*blocks, start=START, **details):
+    steps = []
+    cursor = start
+    for action, minutes, price, readings in blocks:
+        end = cursor + minutes * 60
+        steps.append({'start': cursor, 'end': end, 'action': action, 'price': price, **readings})
+        cursor = end
+    return {'generated_at': start, 'horizon_end': cursor, 'currency': 'SEK', 'steps': steps, **details}
+
+
+def narrative(sample, previous=None, last_focus=None, inline_allowed=False):
+    return plan_story(sample, activity_runs(sample), ZONE, True, inline_allowed, previous, last_focus)
+
+
 class JournalFacts(unittest.TestCase):
-    def test_native_intervals_price_explanation_and_inline_candidate(self):
+    def test_native_intervals_and_blocked_inline_candidate(self):
         sample = forecast()
         runs = activity_runs(sample)
-        self.assertEqual(runs[1], (START + 300, START + 1800, 'off', 3.21))
-        sentences = plan_sentences(sample, runs, ZONE, True, False, 0)
-        text = ' '.join(s[0] for s in sentences)
-        for expected in ('12:05', '12:30', '12:45', 'get some hot water ready for you',
-                         'switched off in Smart Control', 'the warmth the house already has'):
-            self.assertIn(expected, text)
-        self.assertNotIn('by then', text)  # The first switch is within the same price slot.
-        self.assertTrue(valid_narration(text, sentences))
-        self.assertTrue(valid_narration(' '.join(s[-1] for s in sentences), sentences))
-        self.assertFalse(valid_narration(text.replace('12:05', '12:15'), sentences))
-        self.assertFalse(valid_narration(text.replace('switched off', 'switched on'), sentences))
-        self.assertFalse(valid_narration(text + ' The compressor will run at full speed.', sentences))
+        self.assertEqual(runs[1], (START + 300, START + 1800, 'off'))
+        story = narrative(sample)
+        text, focus = built_in_story(story)
+        self.assertEqual(focus, 'backup')
+        self.assertIn('12:45', text)
+        self.assertIn('backup heater turned off', text)
+        self.assertIn('12:30', text)  # The hot-water detail supports the backup decision.
+        self.assertEqual(narration_focus(text, story), focus)
+        self.assertIsNone(narration_focus(text.replace('turned off', 'turned on'), story))
+        self.assertIsNone(narration_focus(text + ' I’ll run at full speed.', story))
 
-    def test_cold_and_price_comments_are_supported_by_the_forecast(self):
-        night = datetime(2026, 12, 3, 22, tzinfo=ZONE).timestamp()
-        sample = forecast(night)
-        sample['steps'][0].pop('activity')
-        sample['steps'][0]['outdoor'] = -3
-        def narrative():
-            return ' '.join(s[0] for s in plan_sentences(sample, activity_runs(sample), ZONE, True, True, 0))
-        self.assertIn('chilly tonight', narrative())
-        self.assertIn('Power looks cheaper by then.', narrative())
-        sample['steps'][0]['outdoor'] = 7
-        sample['steps'][1]['price'] = 4
-        self.assertNotIn('chilly tonight', narrative())
-        self.assertIn('Power looks pricier by then.', narrative())
+    def test_price_peak_narration_uses_weighted_prices_and_optional_weather(self):
+        sample = schedule(('off', 15, 6, {'outdoor': -5}), ('off', 45, 4, {'outdoor': -3}),
+                          ('heat', 60, 1.2, {'outdoor': -1}))
+        story = narrative(sample)
+        text, focus = built_in_story(story)
+        self.assertEqual(focus, 'prices')
+        for expected in ('13:00', '4.50 SEK/kWh', '1.20', 'pricier stretch'):
+            self.assertIn(expected, text)
+        self.assertNotIn('hot water', text)
+        self.assertNotIn('Hey', text)
+        self.assertIn(('prices',), story['routes'])
+        self.assertNotIn(('weather',), story['routes'])
+        self.assertEqual(narration_focus(story['topics']['prices'][1], story), 'prices')
+        self.assertIsNone(narration_focus(text.replace('4.50', '4.40'), story))
+        sample['steps'][2]['price'] = 8
+        self.assertIn('when power costs more', built_in_story(narrative(sample))[0])
+
+    def test_continuing_to_heat_can_explain_the_tested_comfort_tradeoff(self):
+        sample = schedule(('heat', 90, 4, {'room1': 19.2, 'room2': 19.1}),
+                          model={'room_min_c': 19}, planning={'heat_balance': {
+                              'selected': {'coldest_room_c': 19.1, 'first_command': {'action': 'heat'}},
+                              'coast': {'coldest_room_c': 18.4},
+                          }})
+        text, focus = built_in_story(narrative(sample))
+        self.assertEqual(focus, 'tradeoff')
+        self.assertIn('18.4 °C', text)
+        self.assertIn('19.1 °C', text)
+        sample['planning']['heat_balance']['reference_before_coast_ventilation'] = True
+        self.assertNotIn('tradeoff', narrative(sample)['topics'])
+
+    def test_moving_a_future_heat_window_changes_the_lead(self):
+        previous = schedule(('off', 75, 1, {}), ('heat', 45, 1, {}), ('off', 180, 1, {}), start=START-900)
+        sample = schedule(('off', 120, 1, {}), ('heat', 45, 1, {}), ('off', 90, 1, {}))
+        text, focus = built_in_story(narrative(sample, (previous['generated_at'], activity_runs(previous))))
+        self.assertEqual(focus, 'change')
+        self.assertIn('13:00', text)
+        self.assertIn('14:00', text)
+
+    def test_a_significant_charge_leads_with_hot_water_and_resuming_heat(self):
+        sample = schedule(('dhw', 25, .6, {}), ('heat', 50, .6, {}))
+        text, focus = built_in_story(narrative(sample))
+        self.assertEqual(focus, 'water')
+        self.assertIn('25-minute turn until 12:25', text)
+        self.assertIn('turn back to the house', text)
+        self.assertNotIn('weather', text)
+
+    def test_comparable_plans_can_change_focus_without_repeating_the_room_warning(self):
+        sample = schedule(('off', 45, 4, {}), ('dhw', 25, .6, {}), ('heat', 30, .6, {}))
+        self.assertEqual(built_in_story(narrative(sample))[1], 'prices')
+        self.assertEqual(built_in_story(narrative(sample, last_focus='prices'))[1], 'water')
+        cold = schedule(('heat', 120, 4, {'room1': 18.2, 'room2': 19}), model={'room_min_c': 19})
+        story = narrative(cold)
+        self.assertEqual(story['routes'], [('comfort',)])
+        self.assertEqual(built_in_story(story)[0].count('18.2 °C'), 1)
 
     def test_repeated_local_hour_is_disambiguated(self):
         first = datetime(2026, 10, 25, 2, 0, tzinfo=ZONE, fold=0).timestamp()
@@ -66,7 +119,7 @@ class JournalFacts(unittest.TestCase):
             {'start': first, 'end': first + 3600, 'action': 'heat'},
             {'start': first + 3600, 'end': first + 7200, 'action': 'off'},
         ]}
-        text = ' '.join(s[0] for s in plan_sentences(sample, activity_runs(sample), ZONE, True, True, 0))
+        text = built_in_story(narrative(sample))[0]
         self.assertIn('until 02:00 CET', text)
 
 
@@ -108,31 +161,29 @@ class JournalLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Store.other['nibe_f750.plan_journal'], {'entries': [current]})
         self.journal._prepare.assert_not_awaited()
 
-    async def test_same_plan_uses_different_openers_when_the_current_message_is_replaced(self):
-        async def run(action, model, timeout, request):
-            return json.dumps(' '.join(choices[-1] for choices in request['sentences'])).encode()
+    async def test_worker_may_choose_a_different_lead_and_skip_details(self):
+        async def run(action, model, timeout, story):
+            self.assertIn(('water',), story['routes'])
+            return json.dumps(story['topics']['water'][1]).encode()
 
         self.journal._run = run
-        openings = []
-        for step in range(6):
-            sample = forecast()
-            sample['generated_at'] += step
-            self.journal.capture(sample, True, False)
-            await self.journal._task
-            self.assertEqual(len(self.journal.entries), 1)
-            self.assertTrue(self.journal.entries[0]['narrated'])
-            openings.append(self.journal.entries[0]['text'].split('12:05')[0])
-            self.assertEqual(Store.other['nibe_f750.plan_journal']['entries'], self.journal.entries)
-        self.assertEqual(len(set(openings)), len(openings))
+        sample = schedule(('off', 45, 4, {}), ('dhw', 25, .6, {}), ('heat', 30, .6, {}))
+        self.journal.capture(sample, True, False)
+        await self.journal._task
+        self.assertEqual(len(self.journal.entries), 1)
+        self.assertTrue(self.journal.entries[0]['narrated'])
+        self.assertEqual(self.journal.entries[0]['focus'], 'water')
+        self.assertNotIn('SEK/kWh', self.journal.entries[0]['text'])
+        self.assertEqual(Store.other['nibe_f750.plan_journal']['entries'], self.journal.entries)
 
     async def test_a_late_narration_does_not_replace_a_newer_plan(self):
         started = asyncio.Event()
         finish = asyncio.Event()
 
-        async def run(action, model, timeout, request):
+        async def run(action, model, timeout, story):
             started.set()
             await finish.wait()
-            return json.dumps(' '.join(choices[-1] for choices in request['sentences'])).encode()
+            return json.dumps(built_in_story(story)[0]).encode()
 
         self.journal._run = run
         self.journal.capture(forecast(), True, False)
@@ -142,7 +193,7 @@ class JournalLifecycle(unittest.IsolatedAsyncioTestCase):
         finish.set()
         await self.journal._task
         self.assertEqual([(entry['time'], entry['narrated']) for entry in self.journal.entries], [(START + 900, False)])
-        self.assertIn('preview of what I’d do', self.journal.entries[0]['text'])
+        self.assertIn('Here’s what I’d do if Smart Control were active.', self.journal.entries[0]['text'])
         self.assertEqual(Store.other['nibe_f750.plan_journal']['entries'], self.journal.entries)
 
     async def test_unloading_cancels_and_reaps_the_worker(self):

@@ -43,28 +43,30 @@ def prepare_model(path):
         partial.unlink(missing_ok=True)
 
 
-def grammar_for(sentences):
-    # Each sentence can be phrased several ways. The grammar protects the
-    # selected actions, timing, price and explanation supplied by the planner.
-    names = [f'sentence-{i}' for i in range(len(sentences))]
-    rules = ['root ::= ' + ' " " '.join(names)]
-    for name, choices in zip(names, sentences):
+def grammar_for(story):
+    # Liquid can choose the lead, add a second point and choose the wording.
+    # The forecast facts in each self-contained block are fixed.
+    routes = [' " " '.join(f'topic-{key}' for key in route) for route in story['routes']]
+    rules = ['root ::= ' + ' | '.join(routes)]
+    for key, choices in story['topics'].items():
         quoted = ' | '.join(json.dumps(choice, ensure_ascii=False) for choice in choices)
-        rules.append(f'{name} ::= {quoted}')
+        rules.append(f'topic-{key} ::= {quoted}')
     return '\n'.join(rules)
 
 
-def narrate(path, request):
+def narrate(path, story):
     from llama_cpp import Llama, LlamaGrammar
 
     model = Llama(model_path=str(path), n_ctx=1024, n_batch=128, n_threads=1,
                   n_threads_batch=1, use_mmap=True, verbose=False)
-    grammar = LlamaGrammar.from_string(grammar_for(request['sentences']), verbose=False)
+    grammar = LlamaGrammar.from_string(grammar_for(story), verbose=False)
+    evidence = '\n'.join(f'- {choices[0]}' for choices in story['topics'].values())
     reply = model.create_chat_completion(messages=[
         {'role': 'system', 'content': 'You are the heat pump talking to the person you keep warm. '
-                                     'Give them a friendly, casual first-person update in everyday English. '
-                                     'Keep the facts from the plan and use the permitted wording.'},
-        {'role': 'user', 'content': 'Say this the way you might tell a friend.\n\n' + request['context']},
+                                     'Start with what matters most about this specific plan. '
+                                     'Speak casually in first person. Add another point if it helps explain the plan. '
+                                     'Use the permitted wording and skip generic greetings or sign-offs.'},
+        {'role': 'user', 'content': 'Choose what you’d tell me about the new plan.\n\n' + evidence},
     ], grammar=grammar, max_tokens=192, temperature=.65)
     return reply['choices'][0]['message']['content']
 
