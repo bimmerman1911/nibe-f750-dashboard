@@ -8,7 +8,8 @@ from .engine import ROOM1, ROOM2, number, fresh, PRICE
 from .predictive import prices, timeline_from_points, weather_points, DEFAULTS, active_compressor_heat
 from .joint import plan as joint_plan, _search as replay_plan, thermostat_plan
 from .inline import compare_windows, supports_window, START_GRACE
-from .plan_costs import compare_plan_costs, cost_basis
+from .plan_costs import DailyReference, day_bounds, restore_readings, usage
+from .offset import inputs
 from .dhw import next_deadline
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
@@ -16,6 +17,7 @@ from .air_limit import airflow
 from .local_weather import anchor_smhi, correct_outdoor
 from .ventilation import INLET, PRESETS, apply_coasting, plan_slots as ventilation_slots, read_number
 from .cop_map import fit_cop_map
+from .temporary_heat import NO_HEAT
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,10 +36,13 @@ class Predictor:
         self.inline_used_until=0.
         self.inline_heat_allowed = False
         self.ventilation = None
+        self.day_reference = None
         self.result={'status':'Waiting for forecast','message':'Loading prices and hourly weather.', 'steps':[]}
 
     async def async_update(self, states, now):
-        if self.last_refresh is not None and now-self.last_refresh < self.retry_after:
+        zone = ZoneInfo(getattr(getattr(self.hass, 'config', None), 'time_zone', 'Europe/Stockholm'))
+        day_start, day_end = day_bounds(now, zone)
+        if self.last_refresh is not None and day_start <= self.last_refresh and now-self.last_refresh < self.retry_after:
             return self.result
         self.last_refresh=now
         self.retry_after=900
@@ -110,10 +115,9 @@ class Predictor:
             minimum=states.get('sensor.vp_min_compressor_frequency')
             min_hz=number(minimum.state) if minimum and fresh(minimum,now) else 20.
             model={**DEFAULTS, **{k:v for k,v in self.options.items() if k in DEFAULTS}, **self.adaptive_model}
-            model['timezone']=getattr(getattr(self.hass,'config',None),'time_zone','Europe/Stockholm')
-            local_timezone=ZoneInfo(model['timezone'])
+            model['timezone']=zone.key
             for slot in slots:
-                slot['local_hour']=datetime.fromtimestamp(slot['start'],local_timezone).hour
+                slot['local_hour']=datetime.fromtimestamp(slot['start'],zone).hour
                 slot['dhw_deadline']=slot['start']<next_deadline(slot['start'],model['timezone'])<=slot['end']
             model['auxiliary_limit_kw'] = model['auxiliary_step_kw'] = 0.
             requested_kw = self.options.get('inline_max_kw', 6.5)
@@ -149,15 +153,18 @@ class Predictor:
                 loss_delta = AIR_HEAT * (planning_flow - reference_flow)
                 building['planning_airflow_m3h'] = planning_flow
                 building['effective_heat_loss_kw_per_k'] = max(.001, building['heat_loss_kw_per_k'] + loss_delta)
-            for slot in slots:
-                temperature_change = measured - slot['outdoor'] if measured is not None else 0.
-                supply = max(24., min(55., (current_supply or 35.) + .8 * temperature_change))
-                estimate = planning_capacity(samples, slot['outdoor'], supply, flow, max_hz, active_kw)
-                slot['sustained_heat_kw'] = estimate['heat_kw']
-                slot['defrost_minutes_per_hour'] = estimate['defrost_minutes_per_hour']
-                slot['capacity_source'] = estimate['source']
-                if reference_flow is not None:
-                    slot['ventilation_loss_delta'] = loss_delta
+            def prepare_capacity(rows, volume, frequency):
+                for slot in rows:
+                    temperature_change = measured - slot['outdoor'] if measured is not None else 0.
+                    supply = max(24., min(55., (current_supply or 35.) + .8 * temperature_change))
+                    estimate = planning_capacity(samples, slot['outdoor'], supply, volume, frequency, active_kw)
+                    slot['sustained_heat_kw'] = estimate['heat_kw']
+                    slot['defrost_minutes_per_hour'] = estimate['defrost_minutes_per_hour']
+                    slot['capacity_source'] = estimate['source']
+                    if reference_flow is not None:
+                        effective = volume if volume is not None and 50 <= volume <= 500 else reference_flow
+                        slot['ventilation_loss_delta'] = AIR_HEAT * (effective - reference_flow)
+            prepare_capacity(slots, flow, max_hz)
             if slots:
                 building['sustained_heat_kw'] = slots[0]['sustained_heat_kw']
                 building['defrost_minutes_per_hour'] = slots[0]['defrost_minutes_per_hour']
@@ -167,9 +174,57 @@ class Predictor:
             # Pure model evaluation stays off HA's event loop.
             response=dict(self.offset_response)
             inline_allowed = self.inline_heat_allowed
+            daily = self.day_reference
+            if not daily or daily['day'] != day_start:
+                first = DailyReference()
+                first.observe(states, now, zone)
+                daily = first.snapshot()
+
+            def default_cost(context):
+                if not daily:
+                    return None
+                comparison_budget = PlanningBudget(seconds=2.)
+                comparison_budget.deadline = min(comparison_budget.deadline, budget.deadline)
+                comparison_budget.cancelled = budget.cancelled
+                comparison_budget.check()
+                start = daily['time']
+                observed = [(start, daily['outside']), *(
+                    (t, value) for t, value in daily['outdoor'] if start < t < now)]
+                if measured is not None and start < now:
+                    observed.append((now, measured))
+                past = (timeline_from_points(market, observed, start, end_at=now, max_weather_gap=1800.)
+                        if start < now else [])
+                reached = past[-1]['end'] if past else start
+                # Only continue into forecast weather when the measured weather
+                # reaches the join. Keep any usable prefix if a gap stops it.
+                upcoming = ([{**slot, 'end': min(slot['end'], day_end)}
+                             for slot in slots if slot['start'] < day_end] if reached == now else [])
+                rows = past + upcoming
+                if not rows:
+                    return None
+                ref_states = restore_readings(daily['readings'])
+                initial = inputs(ref_states, start, active_kw)
+                if initial is None:
+                    return None
+                normal_flow = PRESETS[0][1] if context else flow
+                normal_hz = max_hz
+                if context and self.air_limit:
+                    estimate = self.air_limit.estimate(states, now, model['frequency_reference_hz'], min_hz,
+                                                       flow_override=normal_flow)
+                    normal_hz = max(min_hz, estimate['effective_max_hz'] or max_hz)
+                prepare_capacity(rows, normal_flow, normal_hz)
+                reference_model = {**model, '_space_heat_flow': round(normal_flow, 1) if normal_flow else None,
+                                   'building_heat_loss': {k: v for k, v in building.items() if k != 'stored_heat_kw'},
+                                   'initial_heat_kw': initial['heat'], 'active_compressor_heat_kw': active_kw,
+                                   'temporary_heat': NO_HEAT,
+                                   'dhw_morning_pending': False, 'dhw_morning_completed': False,
+                                   'auxiliary_limit_kw': requested_kw if inline_allowed and can_plan_inline else 0.}
+                reference = thermostat_plan(rows, ref_states, start, reference_model, response, min_hz,
+                                            normal_hz, start, comparison_budget, response.get('emitter'))
+                return {'day': day_start, **usage(reference['steps'], day_start, day_end)}
+
             def evaluate():
                 planned_slots, upper_hz = slots, max_hz
-                reference_slots = slots
                 ventilation = None
                 minimum_slots = {}
                 context = self.ventilation
@@ -194,6 +249,11 @@ class Predictor:
                         'supported_hz_by_airflow': {str(v): t.bands for v, t in tables.items()},
                         'local_hz_by_airflow': {str(v): t.local_bands for v, t in tables.items() if t.local_bands},
                         'steady_hz_by_airflow': {str(v): t.steady_bands for v, t in tables.items() if t.steady_bands}}
+                try:
+                    daily_estimate = default_cost(context)
+                except Exception:
+                    daily_estimate = None
+                    _LOGGER.debug('Daily Default cost unavailable', exc_info=True)
                 if context and measured is not None:
                     upper = model['frequency_reference_hz']
                     def preset_limit(idx, volume):
@@ -218,7 +278,6 @@ class Predictor:
                         ventilation = {'mode': 0, 'reason': f'Preset comparison unavailable. {err}'}
                     if planned_slots is not slots:
                         upper_hz = upper
-                        reference_slots = ventilation.pop('_normal_slots', slots)
                 inline_reserve = 3. if can_plan_inline else 0.
                 coast_reserve = 1. if minimum_slots else 0.
                 result=joint_plan(planned_slots,states,now,model,response,min_hz,upper_hz,
@@ -258,21 +317,7 @@ class Predictor:
                                                 preferred=previous) if due else None)
                     result['inline_plan'] = imminent or compare_windows(
                         planned_slots, result, now, earliest, requested_kw, replay, budget)
-                try:
-                    # The optional replay starts after the primary forecast
-                    # and shares the enclosing forecast's cancellation.
-                    comparison_budget = PlanningBudget(seconds=2.)
-                    comparison_budget.deadline = min(comparison_budget.deadline, budget.deadline + 3.)
-                    comparison_budget.cancelled = budget.cancelled
-                    comparison_budget.check()
-                    reference = thermostat_plan(reference_slots, states, now, {
-                        **model, 'auxiliary_limit_kw': requested_kw if inline_allowed and can_plan_inline else 0.,
-                    }, response, min_hz, upper_hz, self.command_not_before, comparison_budget, response.get('emitter'))
-                    inline_plan = result.get('inline_plan') if inline_allowed else None
-                    optimized = inline_plan.get('cost_basis') if inline_plan else cost_basis(result)
-                    result['cost_comparison'] = compare_plan_costs(optimized, cost_basis(reference), inline_allowed)
-                except Exception:
-                    _LOGGER.debug('Thermostat cost comparison unavailable', exc_info=True)
+                result['daily_default_cost'] = daily_estimate
                 return result
             try:
                 result=await self.hass.async_add_executor_job(evaluate)

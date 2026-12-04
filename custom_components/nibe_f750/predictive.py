@@ -83,12 +83,14 @@ def timeline(price_rows, weather, now, unit='°C'):
     return timeline_from_points(price_rows, forecast, now)
 
 
-def timeline_from_points(price_rows, forecast, now):
+def timeline_from_points(price_rows, forecast, now, *, end_at=None, max_weather_gap=10800):
     if not forecast:
         return []
     slots=[]
     cursor=now
     limit=min(now+MARKET_HORIZON_SECONDS, price_rows[-1]['end'] if price_rows else now, forecast[-1][0] if forecast else now)
+    if end_at is not None:
+        limit = min(limit, end_at)
     while cursor < limit:
         row=next((p for p in price_rows if p['start'] <= cursor < p['end']),None)
         if row is None:
@@ -96,7 +98,7 @@ def timeline_from_points(price_rows, forecast, now):
         end=min(limit,row['end'],(math.floor(cursor/900)+1)*900)
         mid=(cursor+end)/2
         pair=next(((a,b) for a,b in zip(forecast,forecast[1:]) if a[0] <= mid < b[0]),None)
-        if pair is None or pair[1][0]-pair[0][0] > 10800:
+        if pair is None or pair[1][0]-pair[0][0] > max_weather_gap:
             break
         a,b=pair
         # Weather is sampled here even when actuator planning subdivides the slot.

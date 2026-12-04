@@ -401,14 +401,6 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
 
     normal = (0,) * len(starts)
     normal_slots = scenario(normal)
-    reference_slots = normal_slots
-    if active and native_until > start:
-        # A standalone thermostat leaves the active fan preset to expire
-        # at the pump's native timer, even after the next hourly review.
-        temporary, _ = preset_slots(active, [s for s in original if s['start'] < native_until], fallback=True)
-        default, _ = preset_slots(0, [s for s in original if s['start'] >= native_until], fallback=True)
-        reference_slots = temporary + default
-    assessment['_normal_slots'] = reference_slots
     if not starts:
         return normal_slots, {**assessment, 'blocks': display(normal),
                                   'committable': start < horizon,

@@ -13,6 +13,10 @@ from .native import emitter_estimate, primary_degree_minutes_step
 from .air_limit import AirLimit
 
 DM='sensor.vp_degree_minutes_2'
+NUMERIC_ACTUATOR_READINGS = (C1, REQUIRED, SUPPLY, DM, 'sensor.vp_current_compressor_frequency',
+                            'sensor.vp_max_compressor_frequency', 'sensor.vp_power_internal_add_heat',
+                            'sensor.vp_current_outd_temp_bt1')
+ACTUATOR_READINGS = (*NUMERIC_ACTUATOR_READINGS, PRIORITY)
 
 class OffsetLearner:
     def __init__(self):
@@ -151,9 +155,7 @@ class OffsetLearner:
 
 
 def inputs(states,now,capacity):
-    ids=(C1,REQUIRED,SUPPLY,DM,'sensor.vp_current_compressor_frequency',
-         'sensor.vp_max_compressor_frequency','sensor.vp_power_internal_add_heat','sensor.vp_current_outd_temp_bt1')
-    values=[number(states[e].state) if fresh(states.get(e),now) else None for e in ids]
+    values=[number(states[e].state) if fresh(states.get(e),now) else None for e in NUMERIC_ACTUATOR_READINGS]
     mode=states.get(PRIORITY)
     if None in values or not fresh(mode,now):
         return None

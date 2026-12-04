@@ -4,7 +4,7 @@ import math
 from .dhw import next_deadline
 from .economics import EPSILON, Recovery, plan_limits, selection_key
 from .engine import fresh, number
-from .plan_costs import cost_basis
+from .plan_costs import power_rows
 
 CAP_ENTITY = 'select.vp_set_max_electrical_add'
 STATUS_ENTITY = 'sensor.vp_int_elec_add_heat'
@@ -108,7 +108,7 @@ def describe_plan(windows, prediction, kw, horizon_end):
                          'estimated_kwh': energy, 'estimated_cost': cost})
             activity.extend(draw)
     return {'windows': runs, 'horizon_end': horizon_end, 'activity': activity,
-            'cost_basis': cost_basis(prediction)} if runs else None
+            'power_steps': power_rows(prediction['steps'])} if runs else None
 
 
 def compare_windows(slots, baseline, now, earliest, kw, replay, budget, preferred=None):

@@ -116,7 +116,7 @@ try {
   assert.equal(await card.evaluate(c=>c._plan),null);
   // The independent price/history chart remains available during weather failure.
   assert.equal(await card.getByRole('img').count(),2);
-  assert.deepEqual(await card.locator('.facts > .fact > .label:first-child').allTextContents(),['Estimated cost','Upstairs','Downstairs']);
+  assert.deepEqual(await card.locator('.facts > .fact > .label:first-child').allTextContents(),['Estimated cost today','Upstairs','Downstairs']);
   assert.deepEqual(await card.locator('.facts .zone strong').allTextContents(),['20.1 °C','20.1 °C']);
   assert.equal(await card.locator('.zone').count(),2);
   for(const label of ['Forecast change','Inline heat now'])assert.equal(await card.getByText(label,{exact:true}).count(),0);
@@ -228,23 +228,24 @@ try {
     Object.assign(window.smartHass.states['sensor.nibe_heating_forecast'].attributes.forecast,{generated_at:now,horizon_end:now+86400,planner:'joint',model:{room_min_c:18,room_target_c:20,room_max_c:20.5},steps:[{start:now,end:now+900,compressor_kw:1,inline_kw:0,price:1,outdoor:5,action:'heat',dhw_mode:'Normal',offset:4,room:20,water:49},{start:now+70*900-43200,end:now+71*900-43200,compressor_kw:1,inline_kw:2,price:1,outdoor:5,action:'dhw',dhw_mode:'Normal',room:20,water:49}]});
     window.smartHass.states['sensor.nibe_heating_forecast'].attributes.forecast.inline_plan=window.inlineEstimate;
     window.smartHass.states['switch.renamed_nibe_inline_requests'].state='on';
-    window.smartHass.states['sensor.nibe_heating_forecast'].attributes.forecast.cost_comparison={
-      start:now,end:now+86400,optimized_cost_sek:13.9,thermostat_cost_sek:18.1,
-      savings_sek:4.2,comparable_comfort:true,inline_allowed:true
+    window.smartHass.states['sensor.nibe_electricity_history'].attributes.electricity.daily={
+      start:now-13*3600,end:now+11*3600,smart_sek:13.9,default_sek:18.1,
+      smart_partial:false,default_partial:false
     };
     const c=document.querySelector('nibe-f750-smart-card');c._error='';c.hass=window.smartHass;
   });
   const costCard=card.locator('.cost-fact');
-  assert.deepEqual(await costCard.locator('dt').allTextContents(),['Smart Control','20°C thermostat']);
+  assert.deepEqual(await costCard.locator('dt').allTextContents(),['Smart Control','Default']);
   assert.deepEqual(await costCard.locator('dd').allTextContents(),['13.90 kr','18.10 kr']);
-  assert.equal(await costCard.locator('.cost-saving').textContent(),'4.20 kr less');
-  assert.match(await costCard.locator('.cost-horizon').textContent(),/^Until .+13:00$/);
+  assert.equal(await costCard.locator('small').count(),0);
   await page.evaluate(()=>{
-    const comparison=window.smartHass.states['sensor.nibe_heating_forecast'].attributes.forecast.cost_comparison;
-    comparison.comparable_comfort=false;comparison.savings_sek=null;
-    document.querySelector('nibe-f750-smart-card').render();
+    const daily=window.smartHass.states['sensor.nibe_electricity_history'].attributes.electricity.daily;
+    daily.smart_sek=14.1;daily.smart_partial=true;
+    document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
-  assert.equal(await costCard.getByText('Comfort differs',{exact:true}).count(),1);
+  assert.equal(await costCard.getByText('Partial',{exact:true}).count(),1);
+  assert.match(await costCard.locator('dd').first().textContent(),/^14\.10 kr/);
+  assert.doesNotMatch(await costCard.textContent(),/Until |less|more|saving/i);
   assert.equal(await card.locator('.weekly-costs').count(),0);
   await page.evaluate(()=>{
     const c=document.querySelector('nibe-f750-smart-card');

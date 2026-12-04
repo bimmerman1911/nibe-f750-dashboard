@@ -75,4 +75,9 @@ class CostSensor(ControllerEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self):
-        return {'controller_domain':DOMAIN,'electricity':self.controller.costs}
+        controller = self.controller
+        active = (controller.data['enabled'] and controller.status == 'Running'
+                  and controller.control.get('mode') == 'Adaptive')
+        daily = controller.accounting.daily_cost(controller.clock(), controller.forecast,
+                                                 active, controller.inline_heat_allowed)
+        return {'controller_domain': DOMAIN, 'electricity': {**controller.costs, 'daily': daily}}

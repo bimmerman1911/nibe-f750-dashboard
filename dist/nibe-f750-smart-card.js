@@ -191,9 +191,7 @@ const style=`
 .cost-fact dl{display:grid;gap:6px;margin:8px 0}
 .cost-fact dt{font-size:11px;color:#526674}
 .cost-fact dd{margin:1px 0 0;font-size:15px;font-weight:650;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.cost-fact p{margin:4px 0 0;font-size:11px}
-.cost-fact .cost-saving{color:#286e59;font-weight:600}
-.cost-fact .cost-horizon{color:#526674}
+.cost-fact dd small{display:block;color:#526674;font-size:10px;font-weight:400}
 .controls{display:flex;flex-wrap:wrap;justify-content:center;align-items:stretch;gap:8px;margin-top:18px}
 .controls>button{flex:1 1 70px;max-width:132px;min-height:44px;padding:7px;line-height:1.2;font-size:12px}
 #inline-heater{display:inline-flex;flex-basis:102px;max-width:150px;align-items:center;justify-content:center;gap:6px;text-align:left;color:#233747;background:#fff;border-color:#cbd9df}
@@ -222,7 +220,8 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const b=backendControl(h.states),{forecast,plan_journal}=this.forecastAttributes();
       const currentJournal=plan_journal?.[0];
       const journalRevision=currentJournal?`${currentJournal.time}:${currentJournal.narrated}`:'';
-      const signature=[b.id,b.state?.state,b.status,b.inline?.[0],b.inline?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,this.electricityData()?.updated_at].join('/');
+      const electricity=this.electricityData(),daily=electricity?.daily;
+      const signature=[b.id,b.state?.state,b.status,b.inline?.[0],b.inline?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,electricity?.updated_at,daily?.start,daily?.smart_sek,daily?.default_sek,daily?.smart_partial,daily?.default_partial].join('/');
       if(signature!==this._controlSignature){this._controlSignature=signature;this.render();}
     }
     connectedCallback(){this._timer=setInterval(()=>{this.refresh();this.refreshIndoorHistory();this.render();},60000);this._resize=new ResizeObserver(entries=>{const width=Math.round(entries[0].contentRect.width);if(width!==this._width){this._width=width;this.render();}});this._resize.observe(this);}
@@ -551,25 +550,16 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       }).join('');
     }
 
-    costCard(forecast, inlineSwitch){
-      const costs=forecast?.cost_comparison;
-      const title='<div class="label">Estimated cost</div>';
-      if(!this.planIsActive(forecast))return `<div class="fact cost-fact">${title}<p>Waiting for a plan</p></div>`;
-      if(!costs||![costs.end,costs.optimized_cost_sek,costs.thermostat_cost_sek].every(Number.isFinite)
-        ||(inlineSwitch&&costs.inline_allowed!==(inlineSwitch.state==='on'))){
-        return `<div class="fact cost-fact">${title}<p>Comparison unavailable</p></div>`;
-      }
+    costCard(){
+      const daily=this.electricityData()?.daily,now=Date.now()/1000;
+      const costs=daily?.start<=now&&now<daily?.end?daily:{};
       const formatter=new Intl.NumberFormat(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
-      const money=value=>`${formatter.format(value)} kr`;
-      const saving=costs.savings_sek;
-      const difference=!costs.comparable_comfort||!Number.isFinite(saving)?'Comfort differs'
-        :Math.abs(saving)<.005?'Same estimated cost':`${money(Math.abs(saving))} ${saving>0?'less':'more'}`;
-      const savingClass=costs.comparable_comfort&&saving>=.005?'cost-saving':'';
-      const end=when(costs.end*1000,this._market?.tz||this._hass?.config?.time_zone);
-      return `<div class="fact cost-fact" title="Forecast costs adjusted for heat left in the house and hot-water tank">
-        ${title}<dl><div><dt>Smart Control</dt><dd>${money(costs.optimized_cost_sek)}</dd></div>
-        <div><dt>20°C thermostat</dt><dd>${money(costs.thermostat_cost_sek)}</dd></div></dl>
-        <p class="${savingClass}">${difference}</p><p class="cost-horizon">Until ${escapeHTML(end)}</p>
+      const amount=(value,partial)=>Number.isFinite(value)
+        ?`${formatter.format(value)} kr${partial?'<small>Partial</small>':''}`:'—';
+      return `<div class="fact cost-fact">
+        <div class="label">Estimated cost today</div>
+        <dl><div title="Recorded usage so far and the rest of today’s plan"><dt>Smart Control</dt><dd>${amount(costs.smart_sek,costs.smart_partial)}</dd></div>
+        <div title="20°C thermostat with Normal hot water"><dt>Default</dt><dd>${amount(costs.default_sek,costs.default_partial)}</dd></div></dl>
       </div>`;
     }
 
@@ -586,13 +576,13 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
         <span class="inline-heater-text"><span>Inline heater</span>
         <strong class="inline-heater-status">${inlineHeaterStatus}</strong></span>
       </button>`:'';
-      const {forecast,plan_journal}=this.forecastAttributes();
+      const {plan_journal}=this.forecastAttributes();
       const market=this._market,steps=this._plan?.steps||[],model=this.config.model;
       const backendState=backend.status;
       const status=!controller?'Not running':!['on','off'].includes(controller.state)?'Controller unavailable':!active?'Paused':backendState&&!['unknown','unavailable'].includes(backendState)?backendState:'Backend update required';
       const groups=[];for(const s of steps){const p=groups.at(-1);if(p&&p.action===s.action&&p.hz===s.hz&&p.inline_kw===s.inline_kw)p.end=s.end;else groups.push({...s});}
       this.shadowRoot.innerHTML=`<style>${style}</style><ha-card><header><div><div class="eyebrow">NIBE / SMART CONTROL</div><h1>Heat ahead</h1></div><span class="badge">${this.config.demo?'Demo · planning preview':escapeHTML(status)}</span></header><div class="body">${this._error?`<div class="error">${escapeHTML(this._error)}</div>`:''}<div class="facts">
-        ${this.costCard(forecast,inlineHeater?.[1])}
+        ${this.costCard()}
         ${this.roomCards(steps)}</div>
         ${this.planJournal(plan_journal)}
         <div class="plots"><section class="plot">${this.pricePowerChart()}</section>${this.indoorChart()}<section class="plot">${this.weatherChart()}</section></div>

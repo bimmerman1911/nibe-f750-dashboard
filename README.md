@@ -23,11 +23,11 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
-## Estimated plan costs — v0.46.6
+## Estimated cost today — v0.47.0
 
-The Smart Control card compares each new plan with a fixed 20°C thermostat using Normal hot water. Both forecasts start from the same readings and use the same weather, price intervals and heat-pump model through the end time shown. The reference thermostat makes its decisions from temperature. When ventilation optimisation is enabled, the reference uses Normal ventilation once any active temporary fan preset expires.
+The Smart Control card shows estimated compressor and inline-heater electricity costs for the current local day. **Smart Control** adds the recorded cost since midnight to the cost of the current plan through the next midnight.
 
-The comparison prices the modeled electricity and accounts for differences in heat left in the house and hot-water tank. It shows both costs and flags differences in comfort when a savings figure would be misleading.
+**Default** simulates a fixed 20°C thermostat with Normal hot water, starting from the midnight readings and using the same electricity prices. It uses recorded outdoor temperatures for elapsed hours and the local weather forecast for the rest of the day. The integration uses Home Assistant Recorder to recover missing starting readings when available. Amounts with missing coverage are marked **Partial**.
 
 ## Plan journal — v0.46.4
 

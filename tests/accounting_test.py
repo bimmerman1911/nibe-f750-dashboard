@@ -103,6 +103,59 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual([(event['action'], event['end'] - event['start']) for event in row['activity']],
                          [('heat', 120), ('dhw', 780)])
 
+    def test_daily_cost_uses_observations_and_only_the_remaining_plan(self):
+        a = accounting.Accounting()
+        start, end = accounting.day_bounds(BASE, a.zone)
+        a.days['2026-11-04'] = {'actual': 8., 'seconds': BASE - start}
+        a.previous = {'time': BASE}
+        step = {'start': BASE - 900, 'end': end + 1800, 'compressor_kw': 1., 'inline_kw': 0., 'price': 2.}
+        forecast = {'generated_at': BASE - 60, 'steps': [step],
+                    'daily_default_cost': {'day': start, 'seconds': end - start, 'sek': 27.5},
+                    'inline_plan': {'power_steps': [{**step, 'compressor_kw': .5, 'inline_kw': 1.}]}}
+        cost = a.daily_cost(BASE + 10, forecast, active=True, inline_allowed=False)
+        self.assertEqual(cost['smart_sek'], 32.)
+        self.assertEqual(cost['default_sek'], 27.5)
+        self.assertFalse(cost['smart_partial'])
+        self.assertFalse(cost['default_partial'])
+        self.assertEqual(a.daily_cost(BASE, forecast, True, True)['smart_sek'], 44.)
+        self.assertEqual(a.daily_cost(BASE, forecast, False, False)['smart_sek'], 8.)
+        self.assertTrue(a.daily_cost(BASE, forecast, False, False)['smart_partial'])
+        a.days['2026-11-04']['seconds'] -= 300
+        self.assertTrue(a.daily_cost(BASE, forecast, True, False)['smart_partial'])
+        partial = {**forecast, 'steps': [{**step, 'end': BASE + 1800}],
+                   'daily_default_cost': {'day': start, 'seconds': 17 * 3600, 'sek': 18.}}
+        cost = a.daily_cost(BASE, partial, True, False)
+        self.assertEqual(cost['smart_sek'], 9.)
+        self.assertTrue(cost['smart_partial'])
+        self.assertEqual(cost['default_sek'], 18.)
+        self.assertTrue(cost['default_partial'])
+        self.assertIsNone(a.daily_cost(end, forecast, True, False)['default_sek'])
+
+    def test_daily_cost_tracks_local_midnight_across_dst(self):
+        for day, expected_hours in [('2026-03-29', 23), ('2026-10-25', 25)]:
+            zone = accounting.ZoneInfo('Europe/Stockholm')
+            start, end = accounting.day_bounds(datetime.fromisoformat(day + 'T12:00:00').replace(tzinfo=zone).timestamp(), zone)
+            self.assertEqual((end - start) / 3600, expected_hours)
+
+    def test_daily_reference_recovers_midnight_from_recorder_and_keeps_it_after_restart(self):
+        from joint_scenarios_test import readings as native_readings
+        a = accounting.Accounting()
+        start, _ = accounting.day_bounds(BASE, a.zone)
+        recorded = {}
+        for entity, state in native_readings(start, room=19.5).items():
+            state.last_updated = state.last_reported
+            recorded[entity] = [state]
+        old = history.replay(recorded, start, start + 60, str(a.zone), {}, daily_only=True)
+        self.assertEqual(old.days, {})
+        a.daily_reference.observe(native_readings(BASE, room=20.), BASE, a.zone)
+        a.daily_reference.merge(old.daily_reference)
+        restored = accounting.Accounting()
+        restored.restore(copy.deepcopy(a.dump()))
+        snapshot = restored.daily_reference.snapshot()
+        self.assertEqual(snapshot['time'], start)
+        self.assertEqual(float(snapshot['readings'][accounting.ROOM1]['state']), 19.5)
+        self.assertEqual([t for t, _ in snapshot['outdoor']], [start + 60, BASE])
+
     def test_merge_and_historical_replay(self):
         old={}
         for minute in range(16):

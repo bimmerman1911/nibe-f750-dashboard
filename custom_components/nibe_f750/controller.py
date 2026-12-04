@@ -18,6 +18,7 @@ from .supervisor import request as adaptive_request
 from .engine import restore_dhw, calculate, fresh, number, C1, C2, SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY
 from .inline import CAP_ENTITY, START_GRACE, WRITE_INTERVAL, power_option, supports_window
 from .plan_journal import PlanJournal
+from .plan_costs import day_bounds
 from .ventilation import (FAN_SPEED, MINIMUM_MODE, MODE_DATAPOINT, NATIVE_PERIOD, VentilationHistory,
                           backfill as backfill_ventilation, hourly_choice, lease_end, native_expiry,
                           observed_mode, owned_preset, requested_mode)
@@ -128,10 +129,17 @@ class Controller:
                 self.async_backfill_ventilation(), 'NIBE ventilation performance history')
         if ((not self.offset_learner.air_limit.observations or not self.offset_learner.air_limit.last_airflow) and 'recorder' in getattr(getattr(self.hass,'config',None),'components',set()) and hasattr(self.hass,'async_create_background_task')):
             self.air_history_task=self.hass.async_create_background_task(self.async_backfill_air_limit(),'NIBE evaporator calibration history')
-        if (not self.accounting.history_checked and 'recorder' in getattr(getattr(self.hass,'config',None),'components',set())
-            and hasattr(self.hass,'async_create_background_task')):
-            cutoff=min([self.accounting.previous['time'] if self.accounting.previous else self.clock()]+[r.get('observed_start',t) for t,r in self.accounting.bins.items() if r.get('seconds')])
-            self.history_task=self.hass.async_create_background_task(self.async_backfill_accounting(cutoff),'NIBE electricity history')
+        if ('recorder' in getattr(getattr(self.hass,'config',None),'components',set())
+                and hasattr(self.hass,'async_create_background_task')):
+            now = self.clock()
+            day, _ = day_bounds(now, self.accounting.zone)
+            reference = self.accounting.daily_reference
+            if not self.accounting.history_checked:
+                cutoff=min([self.accounting.previous['time'] if self.accounting.previous else now]+[r.get('observed_start',t) for t,r in self.accounting.bins.items() if r.get('seconds')])
+                self.history_task=self.hass.async_create_background_task(self.async_backfill_accounting(cutoff),'NIBE electricity history')
+            elif self.predictor and (not reference.anchor or reference.anchor['time'] > day):
+                self.history_task=self.hass.async_create_background_task(
+                    self.async_backfill_accounting(now, daily_only=True), 'NIBE reference history for today')
 
     async def async_backfill_air_limit(self):
         try:
@@ -196,16 +204,21 @@ class Controller:
         entry = er.async_get(self.hass).async_get(FAN_SPEED)
         return entry.device_id if entry and entry.platform == 'myuplink' else None
 
-    async def async_backfill_accounting(self, cutoff):
+    async def async_backfill_accounting(self, cutoff, daily_only=False):
         try:
             from .history import backfill
             restored=await backfill(self.hass,cutoff,str(self.accounting.zone),
                 {**self.learner.prior, **self.learner.parameters(), **self.building.heat_balance.parameters()},
-                now=self.clock())
+                now=self.clock(), daily_only=daily_only)
             async with self.lock:
                 if self.stopping:
                     return
-                self.accounting.merge_history(restored,cutoff)
+                if daily_only:
+                    self.accounting.daily_reference.merge(restored.daily_reference)
+                else:
+                    self.accounting.merge_history(restored,cutoff)
+                if self.predictor:
+                    self.predictor.last_refresh = None
                 self.costs=self.accounting.view(self.clock())
                 await self.accounting_store.async_save(self.accounting.dump())
                 self.notify()
@@ -325,6 +338,7 @@ class Controller:
         if self.hass.services.has_service('script', 'nibe_smart_control_cycle'):
             self.status = 'Legacy backend detected'
             return
+        self.accounting.daily_reference.observe(states, now, self.accounting.zone)
         options = getattr(self.predictor, 'options', {}) if self.predictor else {}
         ventilation_enabled = bool(self.predictor and options.get('ventilation_enabled', False))
         lease = self.data['ventilation_lease']
@@ -396,6 +410,7 @@ class Controller:
                 next_inline = self._next_inline_window(now)
                 self.predictor.inline_used_until = self.data['inline_used_until']
                 self.predictor.inline_heat_allowed = self.inline_heat_allowed
+                self.predictor.day_reference = self.accounting.daily_reference.snapshot()
                 if next_inline and now >= next_inline['start'] and self.forecast.get('generated_at', 0) < next_inline['start']:
                     self.predictor.last_refresh = None
                 self.predictor.command_not_before = max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)

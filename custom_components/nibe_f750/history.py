@@ -4,9 +4,10 @@ from functools import partial
 from types import SimpleNamespace
 from .accounting import Accounting
 from .engine import TELEMETRY
+from .plan_costs import REFERENCE_ENTITIES, day_bounds
 
 
-def replay(recorded, start, end, zone, model):
+def replay(recorded, start, end, zone, model, daily_only=False):
     result=Accounting(zone)
     events=[]
     for entity,states in recorded.items():
@@ -21,7 +22,7 @@ def replay(recorded, start, end, zone, model):
             current[entity]=state
             last_activity=time
             forecast=state.attributes.get('forecast')
-            if isinstance(forecast,dict) and forecast.get('steps'):
+            if not daily_only and isinstance(forecast,dict) and forecast.get('steps'):
                 result.forecast(forecast,time)
             index+=1
         # Recorder records changes, not every unchanged poll. A recorded telemetry
@@ -30,7 +31,9 @@ def replay(recorded, start, end, zone, model):
         if last_activity is not None and cursor-last_activity<=600:
             snapshot={e:SimpleNamespace(entity_id=e,state=s.state,attributes=s.attributes,
                          last_reported=datetime.fromtimestamp(cursor,timezone.utc)) for e,s in current.items()}
-            result.observe(snapshot,cursor,model,{})
+            result.daily_reference.observe(snapshot, cursor, result.zone)
+            if not daily_only:
+                result.observe(snapshot,cursor,model,{})
         else:
             result.previous=result.reference=None
         if cursor==end:
@@ -40,22 +43,24 @@ def replay(recorded, start, end, zone, model):
     return result
 
 
-async def backfill(hass, cutoff, zone, model, now=None):
+async def backfill(hass, cutoff, zone, model, now=None, daily_only=False):
     from homeassistant.components.recorder import get_instance
     from homeassistant.components.recorder.history import get_significant_states
     from homeassistant.helpers import entity_registry as er
     local=datetime.fromtimestamp(now or cutoff,Accounting(zone).zone)
     monday=(local-timedelta(days=local.weekday())).replace(hour=0,minute=0,second=0,microsecond=0)
-    start=min(monday.timestamp(),(now or cutoff)-43200)
+    start=(day_bounds(cutoff, local.tzinfo)[0] if daily_only
+           else min(monday.timestamp(), (now or cutoff)-43200))
     if cutoff<=start:
         return Accounting(zone)
     registry=er.async_get(hass)
     own=[e.entity_id for e in registry.entities.values() if e.platform=='nibe_f750' and e.unique_id in
          ('nibe_f750_forecast','nibe_f750_telemetry')]
-    entities=list(set(TELEMETRY)|set(own)|{'sensor.vp_exhaust_air_bt20','sensor.nibe_heating_forecast','sensor.nibe_control_telemetry'})
+    entities=list(set(TELEMETRY)|set(REFERENCE_ENTITIES)|set(own)|
+                  {'sensor.vp_exhaust_air_bt20','sensor.nibe_heating_forecast','sensor.nibe_control_telemetry'})
     recorder=get_instance(hass)
     recorded=await recorder.async_add_executor_job(partial(get_significant_states,hass,
         datetime.fromtimestamp(start,timezone.utc),datetime.fromtimestamp(cutoff,timezone.utc),
         entity_ids=entities,include_start_time_state=True,significant_changes_only=False,
         minimal_response=False,no_attributes=False))
-    return await hass.async_add_executor_job(replay,recorded,start,cutoff,zone,model)
+    return await hass.async_add_executor_job(replay,recorded,start,cutoff,zone,model,daily_only)

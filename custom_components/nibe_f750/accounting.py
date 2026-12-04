@@ -5,6 +5,7 @@ import math
 from .engine import fresh, number, ROOM1, ROOM2, PRICE
 from .predictive import DEFAULTS, thermal_step, prices
 from .adaptive import filtered_heat
+from .plan_costs import DailyReference, day_bounds, usage
 
 
 def power(hz, bt12):
@@ -25,6 +26,7 @@ class Accounting:
         self.days={}
         self.previous=None
         self.reference=None
+        self.daily_reference=DailyReference()
         self.revision=0
         self.history_checked=False
 
@@ -33,11 +35,13 @@ class Accounting:
             self.bins={int(k):v for k,v in data.get('bins',{}).items()}
             self.days=data.get('days',{})
             self.history_checked=data.get('history_checked',False)
+            self.daily_reference.restore(data.get('daily_reference'))
         # Do not bridge unobserved downtime or claim a continuous reference run.
         self.previous=self.reference=None
 
     def dump(self):
-        return {'version':1,'bins':{str(k):v for k,v in self.bins.items()},'days':self.days,'history_checked':self.history_checked}
+        return {'version':1,'bins':{str(k):v for k,v in self.bins.items()},'days':self.days,
+                'history_checked':self.history_checked,'daily_reference':self.daily_reference.dump()}
 
     def forecast(self, result, now):
         estimates = {}
@@ -213,8 +217,30 @@ class Accounting:
         for date,day in old.days.items():
             current=self.days.get(date,{'actual':0.,'baseline':0.,'seconds':0.,'baseline_seconds':0.})
             self.days[date]={key:current[key]+day[key] for key in current}
+        self.daily_reference.merge(old.daily_reference)
         self.history_checked=True
         self.revision+=1
+
+    def daily_cost(self, now, forecast, active, inline_allowed):
+        start, end = day_bounds(now, self.zone)
+        date = datetime.fromtimestamp(start, self.zone).date().isoformat()
+        observed = self.days.get(date, {})
+        cutoff = min(now, max(start, self.previous['time'])) if self.previous else now
+        elapsed = cutoff - start
+        past = min(elapsed, observed.get('seconds', 0.))
+        projected = {'sek': None, 'seconds': 0.}
+        if active and -5 <= now - forecast.get('generated_at', 0) <= 1200:
+            inline = forecast.get('inline_plan') if inline_allowed else None
+            projected = usage(inline.get('power_steps', []) if inline else forecast.get('steps', []), cutoff, end)
+        actual = observed.get('actual') if past > 0 else None
+        future = projected['sek']
+        reference = forecast.get('daily_default_cost') or {}
+        if reference.get('day') != start:
+            reference = {}
+        smart = None if actual is None and future is None else (actual or 0.) + (future or 0.)
+        return {'start': start, 'end': end, 'smart_sek': smart, 'default_sek': reference.get('sek'),
+                'smart_partial': past < elapsed - 1. or projected['seconds'] < end - cutoff - 1.,
+                'default_partial': reference.get('seconds', 0.) < end - start - 1.}
 
     def view(self, now):
         today=datetime.fromtimestamp(now,self.zone).date()

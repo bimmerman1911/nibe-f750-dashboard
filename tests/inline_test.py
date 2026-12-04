@@ -43,8 +43,9 @@ class WindowTests(unittest.TestCase):
             self.assertLessEqual(window['estimated_kwh'], 6.5 * duration_hours + 1e-8)
         result = replay(list(inline.trial_slots(slots, [(w['start'], w['end']) for w in plan['windows']])), 6.5)
         self.assertLess(result['constraint_violation_score'], base['constraint_violation_score'])
-        self.assertEqual(plan['cost_basis']['end'], result['horizon_end'])
-        self.assertAlmostEqual(plan['cost_basis']['electricity_cost'], result['model_cost'])
+        self.assertEqual(plan['power_steps'][-1]['end'], result['horizon_end'])
+        costs = load('plan_costs').usage(plan['power_steps'], now, result['horizon_end'])
+        self.assertAlmostEqual(costs['sek'], result['model_cost'])
 
     def test_does_not_offer_for_a_small_comfort_simulation_error(self):
         base = {'model': {'room_min_c': 19., 'tank_min_c': 42.}, 'morning_shortfall': 0.,

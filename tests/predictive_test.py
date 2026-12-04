@@ -7,6 +7,7 @@ import sys
 from types import ModuleType
 from unittest.mock import patch
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 from integration_test import load, Fixture, engine, runtime
 
 p=load('predictive')
@@ -108,10 +109,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'][0]['sustained_heat_kw'], 2.)
         self.assertEqual(result['planning']['available_building_heat_kw'], 2.)
         self.assertIn('dispatch', result['planning'])
-        comparison=result['cost_comparison']
-        self.assertEqual((comparison['start'], comparison['end']), (BASE, result['horizon_end']))
-        self.assertEqual(comparison['optimized_electricity_sek'], result['model_cost'])
-        self.assertFalse(comparison['inline_allowed'])
+        estimate=result['daily_default_cost']
+        self.assertEqual(estimate['seconds'], 15 * 3600)
         self.assertEqual(calls,[('weather','get_forecasts')])
         await predictor.async_update(states,BASE+60)
         self.assertEqual(len(calls),1)
@@ -130,7 +129,35 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
             result = await predictor.async_update(states, BASE)
         self.assertEqual(result['status'], 'Adaptive schedule')
         self.assertTrue(result['commands'])
-        self.assertIsNone(result.get('cost_comparison'))
+        self.assertIsNone(result.get('daily_default_cost'))
+
+    async def test_daily_default_uses_midnight_readings_and_stops_at_next_midnight(self):
+        hass, states, _ = self.make()
+        zone = ZoneInfo('Europe/Stockholm')
+        costs = load('plan_costs')
+        start, end = costs.day_bounds(BASE, zone)
+        states[engine.PRICE].attributes['raw_today'] = [
+            {'start': iso(start + i * 3600), 'end': iso(start + (i + 1) * 3600), 'value': 1.}
+            for i in range(32)
+        ]
+        midnight_states = {e: SimpleNamespace(**vars(s)) for e, s in states.items()}
+        for state in midnight_states.values():
+            state.last_reported = datetime.fromtimestamp(start, timezone.utc)
+        midnight_states[engine.ROOM1].state = '19.0'
+        reference = costs.DailyReference()
+        reference.observe(midnight_states, start, zone)
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        predictor.day_reference = {**reference.snapshot(), 'outdoor': tuple(
+            (t, -1.) for t in range(int(start + 900), int(BASE), 900))}
+        with patch.object(f, 'thermostat_plan', wraps=f.thermostat_plan) as thermostat:
+            result = await predictor.async_update(states, BASE)
+        self.assertEqual(result['status'], 'Adaptive schedule')
+        self.assertGreater(result['horizon_end'], end)
+        self.assertEqual(result['daily_default_cost']['seconds'], end - start)
+        slots, initial, time, *_ = thermostat.call_args.args
+        self.assertEqual((slots[0]['start'], slots[-1]['end'], time), (start, end, start))
+        self.assertEqual(initial[engine.ROOM1].state, '19.0')
+        self.assertNotEqual(initial[engine.ROOM1].state, states[engine.ROOM1].state)
 
     async def test_myuplink_rereport_during_weather_fetch_keeps_the_forecast(self):
         hass, states, calls = self.make()
