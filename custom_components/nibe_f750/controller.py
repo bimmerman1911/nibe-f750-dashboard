@@ -41,6 +41,7 @@ class Controller:
         self.last_accounting_save = 0
         self.air_history_task = None
         self.history_task = None
+        self.last_daily_backfill = self.clock()
         self.building_history_task = None
         self.ventilation_history_task = None
         self.ventilation = VentilationHistory()
@@ -132,12 +133,11 @@ class Controller:
         if ('recorder' in getattr(getattr(self.hass,'config',None),'components',set())
                 and hasattr(self.hass,'async_create_background_task')):
             now = self.clock()
-            day, _ = day_bounds(now, self.accounting.zone)
-            reference = self.accounting.daily_reference
+            self.last_daily_backfill = now
             if not self.accounting.history_checked:
                 cutoff=min([self.accounting.previous['time'] if self.accounting.previous else now]+[r.get('observed_start',t) for t,r in self.accounting.bins.items() if r.get('seconds')])
                 self.history_task=self.hass.async_create_background_task(self.async_backfill_accounting(cutoff),'NIBE electricity history')
-            elif self.predictor and (not reference.anchor or reference.anchor['time'] > day):
+            elif self.predictor:
                 self.history_task=self.hass.async_create_background_task(
                     self.async_backfill_accounting(now, daily_only=True), 'NIBE reference history for today')
 
@@ -207,16 +207,21 @@ class Controller:
     async def async_backfill_accounting(self, cutoff, daily_only=False):
         try:
             from .history import backfill
-            restored=await backfill(self.hass,cutoff,str(self.accounting.zone),
-                {**self.learner.prior, **self.learner.parameters(), **self.building.heat_balance.parameters()},
-                now=self.clock(), daily_only=daily_only)
+            model = {**self.learner.prior, **self.learner.parameters(), **self.building.heat_balance.parameters()}
+            zone = str(self.accounting.zone)
+            restored = await backfill(self.hass, cutoff, zone, model, now=self.clock(), daily_only=daily_only)
+            today = restored
+            if not daily_only and self.predictor:
+                today = await backfill(self.hass, self.clock(), zone, model, daily_only=True)
             async with self.lock:
                 if self.stopping:
                     return
                 if daily_only:
-                    self.accounting.daily_reference.merge(restored.daily_reference)
+                    self.accounting.merge_day(today)
                 else:
                     self.accounting.merge_history(restored,cutoff)
+                    if today is not restored:
+                        self.accounting.merge_day(today)
                 if self.predictor:
                     self.predictor.last_refresh = None
                 self.costs=self.accounting.view(self.clock())
@@ -224,6 +229,21 @@ class Controller:
                 self.notify()
         except Exception:
             _LOGGER.exception('Recorder backfill unavailable; recording new electricity history normally')
+
+    def _recover_daily_usage(self, now):
+        if (not self.predictor or now - self.last_daily_backfill < 1800
+                or (self.history_task and not self.history_task.done())
+                or 'recorder' not in getattr(getattr(self.hass, 'config', None), 'components', set())
+                or not hasattr(self.hass, 'async_create_background_task')):
+            return
+        start, _ = day_bounds(now, self.accounting.zone)
+        _, covered = self.accounting.recorded_today(start, now)
+        anchor = self.accounting.daily_reference.anchor
+        if covered >= now - start - 1. and anchor and anchor['time'] <= start:
+            return
+        self.last_daily_backfill = now
+        self.history_task = self.hass.async_create_background_task(
+            self.async_backfill_accounting(now, daily_only=True), 'NIBE reference history for today')
 
     def notify(self):
         for callback in tuple(self.listeners):
@@ -439,6 +459,7 @@ class Controller:
         try:
             self.accounting.observe(states,now,
                 {**self.learner.prior, **self.learner.parameters(), **self.building.heat_balance.parameters()}, self.forecast)
+            self._recover_daily_usage(now)
             if now-self.last_accounting_save>=300:
                 self.costs=self.accounting.view(now)
                 await self.accounting_store.async_save(self.accounting.dump())

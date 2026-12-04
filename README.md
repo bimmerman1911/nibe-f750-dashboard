@@ -27,7 +27,7 @@ The integration registers its bundled cards automatically. For YAML-mode dashboa
 
 The Smart Control card shows estimated compressor and inline-heater electricity costs for the current local day. **Smart Control** adds the recorded cost since midnight to the cost of the current plan through the next midnight.
 
-**Default** simulates a fixed 20°C thermostat with Normal hot water, starting from the midnight readings and using the same electricity prices. It uses recorded outdoor temperatures for elapsed hours and the local weather forecast for the rest of the day. The integration uses Home Assistant Recorder to recover missing starting readings when available. Amounts with missing coverage are marked **Partial**.
+**Default** simulates a fixed 20°C thermostat with Normal hot water, starting from the midnight readings and using the same electricity prices. It uses recorded outdoor temperatures for elapsed hours and the local weather forecast for the rest of the day. Home Assistant Recorder can recover missing starting readings and fill gaps in the recorded electricity history. Amounts with missing coverage are marked **Partial**.
 
 ## Plan journal — v0.46.4
 

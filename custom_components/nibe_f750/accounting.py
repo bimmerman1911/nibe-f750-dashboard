@@ -5,7 +5,7 @@ import math
 from .engine import fresh, number, ROOM1, ROOM2, PRICE
 from .predictive import DEFAULTS, thermal_step, prices
 from .adaptive import filtered_heat
-from .plan_costs import DailyReference, day_bounds, usage
+from .plan_costs import DailyReference, day_bounds, merge_usage, usage
 
 
 def power(hz, bt12):
@@ -19,6 +19,18 @@ def quarter_parts(start, end):
         quarter += 900
 
 
+def published_prices(state):
+    attrs = state.attributes if state else {}
+    today = attrs.get('raw_today')
+    if not today:
+        return []
+    tomorrow = attrs.get('raw_tomorrow') if attrs.get('tomorrow_valid') is not False else []
+    try:
+        return prices([*today, *(tomorrow or [])], attrs.get('unit_of_measurement'))
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
 class Accounting:
     def __init__(self, timezone_name='Europe/Stockholm'):
         self.zone=ZoneInfo(timezone_name)
@@ -27,6 +39,8 @@ class Accounting:
         self.previous=None
         self.reference=None
         self.daily_reference=DailyReference()
+        self.observation_day = None
+        self.observations = []
         self.revision=0
         self.history_checked=False
 
@@ -36,12 +50,16 @@ class Accounting:
             self.days=data.get('days',{})
             self.history_checked=data.get('history_checked',False)
             self.daily_reference.restore(data.get('daily_reference'))
+            daily_usage = data.get('daily_usage') or {}
+            self.observation_day = daily_usage.get('day')
+            self.observations = daily_usage.get('observations', [])
         # Do not bridge unobserved downtime or claim a continuous reference run.
         self.previous=self.reference=None
 
     def dump(self):
         return {'version':1,'bins':{str(k):v for k,v in self.bins.items()},'days':self.days,
-                'history_checked':self.history_checked,'daily_reference':self.daily_reference.dump()}
+                'history_checked':self.history_checked,'daily_reference':self.daily_reference.dump(),
+                'daily_usage': {'day': self.observation_day, 'observations': self.observations}}
 
     def forecast(self, result, now):
         estimates = {}
@@ -82,7 +100,7 @@ class Accounting:
                            inline_estimate=estimates.get(quarter))
         self.revision+=1
 
-    def observe(self, states, now, learned, forecast):
+    def observe(self, states, now, learned, forecast, tariffs=None):
         def value(e):
             s=states.get(e)
             return number(s.state) if fresh(s,now) else None
@@ -102,11 +120,7 @@ class Accounting:
         if price is None and 0<=now-forecast.get('generated_at',0)<=1200:
             slot=next((s for s in forecast.get('steps',[]) if s['start']<=now<s['end']),None)
             price=number(slot.get('price')) if slot else None
-        try:
-            attrs=states[PRICE].attributes if PRICE in states else {}
-            published=prices(list(attrs.get('raw_today') or [])+list(attrs.get('raw_tomorrow') or []) if attrs.get('tomorrow_valid') is not False else list(attrs.get('raw_today') or []),attrs.get('unit_of_measurement')) if attrs.get('raw_today') else []
-        except (ValueError,KeyError,TypeError):
-            published=[]
+        published = tariffs if tariffs is not None else published_prices(states.get(PRICE))
         limit=states.get('select.vp_set_max_electrical_add')
         try:
             auxiliary=max(0.,min(6.5,float(limit.state.lower().replace('kw','').strip()))) if fresh(limit,now) else None
@@ -147,6 +161,9 @@ class Accounting:
             # Compare costs on identical covered intervals only.
             if prev['kw'] is not None and tariff is not None:
                 date=datetime.fromtimestamp(cursor,self.zone).date().isoformat()
+                if self.observation_day != date:
+                    self.observation_day, self.observations = date, []
+                self.observations.append((cursor, end, prev['kw'], tariff))
                 day=self.days.setdefault(date,{'actual':0.,'baseline':0.,'seconds':0.,'baseline_seconds':0.})
                 day['actual']+=prev['kw']*dt*tariff
                 day['seconds']+=seconds
@@ -217,29 +234,50 @@ class Accounting:
         for date,day in old.days.items():
             current=self.days.get(date,{'actual':0.,'baseline':0.,'seconds':0.,'baseline_seconds':0.})
             self.days[date]={key:current[key]+day[key] for key in current}
-        self.daily_reference.merge(old.daily_reference)
+        self.merge_day(old)
         self.history_checked=True
         self.revision+=1
 
-    def daily_cost(self, now, forecast, active, inline_allowed):
-        start, end = day_bounds(now, self.zone)
+    def merge_day(self, old):
+        self.daily_reference.merge(old.daily_reference)
+        if old.observation_day is None:
+            return
+        if self.observation_day is None or old.observation_day > self.observation_day:
+            self.observation_day, self.observations = old.observation_day, list(old.observations)
+        elif self.observation_day == old.observation_day:
+            self.observations = merge_usage(self.observations, old.observations)
+
+    def recorded_today(self, start, cutoff):
         date = datetime.fromtimestamp(start, self.zone).date().isoformat()
         observed = self.days.get(date, {})
+        past = min(cutoff - start, observed.get('seconds', 0.))
+        actual = observed.get('actual') if past > 0 else None
+        if self.observation_day == date:
+            recovered_cost = recovered_seconds = 0.
+            for a, b, kw, price in self.observations:
+                seconds = min(cutoff, b) - max(start, a)
+                if seconds > 0:
+                    recovered_cost += seconds / 3600. * kw * price
+                    recovered_seconds += seconds
+            if recovered_seconds > 0 and recovered_seconds >= past:
+                actual, past = recovered_cost, recovered_seconds
+        return actual, past
+
+    def daily_cost(self, now, forecast, active, inline_allowed):
+        start, end = day_bounds(now, self.zone)
         cutoff = min(now, max(start, self.previous['time'])) if self.previous else now
-        elapsed = cutoff - start
-        past = min(elapsed, observed.get('seconds', 0.))
+        actual, past = self.recorded_today(start, cutoff)
         projected = {'sek': None, 'seconds': 0.}
         if active and -5 <= now - forecast.get('generated_at', 0) <= 1200:
             inline = forecast.get('inline_plan') if inline_allowed else None
             projected = usage(inline.get('power_steps', []) if inline else forecast.get('steps', []), cutoff, end)
-        actual = observed.get('actual') if past > 0 else None
         future = projected['sek']
         reference = forecast.get('daily_default_cost') or {}
         if reference.get('day') != start:
             reference = {}
         smart = None if actual is None and future is None else (actual or 0.) + (future or 0.)
         return {'start': start, 'end': end, 'smart_sek': smart, 'default_sek': reference.get('sek'),
-                'smart_partial': past < elapsed - 1. or projected['seconds'] < end - cutoff - 1.,
+                'smart_partial': past < cutoff - start - 1. or projected['seconds'] < end - cutoff - 1.,
                 'default_partial': reference.get('seconds', 0.) < end - start - 1.}
 
     def view(self, now):

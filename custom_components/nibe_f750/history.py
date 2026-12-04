@@ -2,12 +2,12 @@
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
-from .accounting import Accounting
-from .engine import TELEMETRY
+from .accounting import Accounting, published_prices
+from .engine import C1, PRICE, TELEMETRY
 from .plan_costs import REFERENCE_ENTITIES, day_bounds
 
 
-def replay(recorded, start, end, zone, model, daily_only=False):
+def replay(recorded, start, end, zone, model, daily_only=False, offset_attributes=None, tariffs=None):
     result=Accounting(zone)
     events=[]
     for entity,states in recorded.items():
@@ -31,9 +31,10 @@ def replay(recorded, start, end, zone, model, daily_only=False):
         if last_activity is not None and cursor-last_activity<=600:
             snapshot={e:SimpleNamespace(entity_id=e,state=s.state,attributes=s.attributes,
                          last_reported=datetime.fromtimestamp(cursor,timezone.utc)) for e,s in current.items()}
+            if C1 in snapshot and offset_attributes:
+                snapshot[C1].attributes = {**offset_attributes, **snapshot[C1].attributes}
             result.daily_reference.observe(snapshot, cursor, result.zone)
-            if not daily_only:
-                result.observe(snapshot,cursor,model,{})
+            result.observe(snapshot, cursor, model, {}, tariffs)
         else:
             result.previous=result.reference=None
         if cursor==end:
@@ -54,6 +55,12 @@ async def backfill(hass, cutoff, zone, model, now=None, daily_only=False):
     if cutoff<=start:
         return Accounting(zone)
     registry=er.async_get(hass)
+    control = hass.states.get(C1)
+    # Recorder can omit the number's actuator bounds. Use the same entity's
+    # current metadata to replay a recorded midnight offset in that case.
+    offset_attributes = {k: control.attributes[k] for k in ('min', 'max', 'step')
+                         if control and k in control.attributes}
+    tariffs = (published_prices(hass.states.get(PRICE)) or None) if daily_only else None
     own=[e.entity_id for e in registry.entities.values() if e.platform=='nibe_f750' and e.unique_id in
          ('nibe_f750_forecast','nibe_f750_telemetry')]
     entities=list(set(TELEMETRY)|set(REFERENCE_ENTITIES)|set(own)|
@@ -63,4 +70,5 @@ async def backfill(hass, cutoff, zone, model, now=None, daily_only=False):
         datetime.fromtimestamp(start,timezone.utc),datetime.fromtimestamp(cutoff,timezone.utc),
         entity_ids=entities,include_start_time_state=True,significant_changes_only=False,
         minimal_response=False,no_attributes=False))
-    return await hass.async_add_executor_job(replay,recorded,start,cutoff,zone,model,daily_only)
+    return await hass.async_add_executor_job(replay, recorded, start, cutoff, zone, model,
+                                            daily_only, offset_attributes, tariffs)

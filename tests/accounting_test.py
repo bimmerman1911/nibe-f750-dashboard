@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import copy
 import unittest
 from types import SimpleNamespace
-from integration_test import load
+from integration_test import engine, load
 from adaptive_test import states_at
 
 accounting=load('accounting')
@@ -144,9 +144,12 @@ class AccountingTests(unittest.TestCase):
         recorded = {}
         for entity, state in native_readings(start, room=19.5).items():
             state.last_updated = state.last_reported
+            if entity == engine.C1:
+                # The actual offset survives Recorder without actuator limits.
+                state.attributes = {}
             recorded[entity] = [state]
-        old = history.replay(recorded, start, start + 60, str(a.zone), {}, daily_only=True)
-        self.assertEqual(old.days, {})
+        old = history.replay(recorded, start, start + 60, str(a.zone), {}, daily_only=True,
+                             offset_attributes={'min': -10, 'max': 10, 'step': 1})
         a.daily_reference.observe(native_readings(BASE, room=20.), BASE, a.zone)
         a.daily_reference.merge(old.daily_reference)
         restored = accounting.Accounting()
@@ -155,6 +158,27 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual(snapshot['time'], start)
         self.assertEqual(float(snapshot['readings'][accounting.ROOM1]['state']), 19.5)
         self.assertEqual([t for t, _ in snapshot['outdoor']], [start + 60, BASE])
+
+    def test_daily_usage_recorder_fills_only_missing_intervals(self):
+        a = accounting.Accounting()
+        start, end = accounting.day_bounds(BASE, a.zone)
+        date = datetime.fromtimestamp(start, a.zone).date().isoformat()
+        a.observation_day = date
+        a.observations = [(start + 120, start + 180, 2., 2.)]
+        a.previous = {'time': start + 300}
+        old = accounting.Accounting()
+        old.observation_day = date
+        old.observations = [(start, start + 240, 1., 2.), (start + 240, start + 300, 1., -1.)]
+        a.merge_day(old)
+        a.merge_day(old)
+        self.assertEqual([(t - start, u - start) for t, u, _, _ in a.observations],
+                         [(0, 120), (120, 180), (180, 240), (240, 300)])
+        forecast = {'generated_at': start + 300, 'steps': [
+            {'start': start + 300, 'end': end, 'price': 0., 'compressor_kw': 1., 'inline_kw': 0.}
+        ]}
+        daily = a.daily_cost(start + 300, forecast, True, False)
+        self.assertAlmostEqual(daily['smart_sek'], (180 * 2 + 60 * 4 - 60) / 3600.)
+        self.assertFalse(daily['smart_partial'])
 
     def test_merge_and_historical_replay(self):
         old={}

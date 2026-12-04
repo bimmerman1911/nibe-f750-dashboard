@@ -39,6 +39,28 @@ def power_rows(steps):
             for step in steps if all(key in step for key in ('start', 'end', 'price', 'compressor_kw', 'inline_kw'))]
 
 
+def merge_usage(live, recovered):
+    """Fill holes with Recorder intervals while keeping direct observations."""
+    merged = list(live)
+    index = 0
+    for start, end, kw, price in recovered:
+        while index < len(live) and live[index][1] <= start:
+            index += 1
+        cursor = start
+        for i in range(index, len(live)):
+            a, b, _, _ = live[i]
+            if a >= end:
+                break
+            if a > cursor:
+                merged.append((cursor, a, kw, price))
+            cursor = max(cursor, b)
+            if cursor >= end:
+                break
+        if cursor < end:
+            merged.append((cursor, end, kw, price))
+    return sorted(merged)
+
+
 def restore_readings(saved):
     return {entity: SimpleNamespace(state=row['state'], attributes=row['attributes'],
                                     last_reported=datetime.fromtimestamp(row['reported'], timezone.utc))
