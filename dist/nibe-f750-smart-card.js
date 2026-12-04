@@ -326,7 +326,8 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       } else if(kind==='indoor'){for(const key of ['c1','c2'])if(c[key]!==false&&Number.isFinite(row[key]))values.push(`${key.toUpperCase()} ${round(row[key],2)} °C`);values.push(row.start>Date.now()?'Plan prediction':'Recorded');
       } else values.push(`${round(row.outdoor,2)} °C`);
       root.querySelector('.chart-inspector').textContent=`${clock(row.start,d.tz)}–${clock(row.end,d.tz)} · ${values.join(' · ')||'No selected data available'}`;
-      const line=root.querySelector('[data-crosshair]'),x=d.left+(Math.max(d.start,row.start)-d.start)/(d.end-d.start)*(d.width-d.left-d.right);
+      const selectedTime=Math.max(d.start,Math.min(d.end,row.sampleTime??row.start));
+      const line=root.querySelector('[data-crosshair]'),x=d.left+(selectedTime-d.start)/(d.end-d.start)*(d.width-d.left-d.right);
       line.setAttribute('x1',x);line.setAttribute('x2',x);line.setAttribute('visibility','visible');
     }
     bindCharts(){
@@ -453,18 +454,38 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
     }
     weatherChart(){
       const prediction=this.forecastAttributes().forecast;
-      const suggested=!this.config.demo&&prediction?.steps?.length&&prediction.steps.every(s=>Number.isFinite(s.start))?prediction.steps.map(s=>({...s,start:s.start*1000,end:s.end*1000})):null;
+      const suggested=!this.config.demo&&prediction?.steps?.length&&prediction.steps.every(s=>Number.isFinite(s.start))?prediction.steps.map(s=>({
+        ...s,start:s.start*1000,end:s.end*1000,sampleTime:Number.isFinite(s.outdoor_at)?s.outdoor_at*1000:undefined,
+      })):null;
       const rows=suggested||this._slots||[];if(!rows.length)return '<h2>Outdoor forecast</h2><p>No continuous forecast interval is available.</p>';
       const tz=this._market?.tz||this._hass?.config?.time_zone||'Europe/Stockholm';
       const [start,end]=this.chartBounds('weather',rows[0].start,rows.at(-1).end);
-      const points=rows.filter(r=>r.end>start&&r.start<end&&Number.isFinite(r.outdoor));
+      const samples=[];
+      for(const row of rows){
+        if(!Number.isFinite(row.outdoor))continue;
+        const sampleTime=row.sampleTime??(row.start+row.end)/2;
+        const previous=samples.at(-1);
+        // A ventilation change can split an interval while keeping its weather sample.
+        if(previous?.sampleTime===sampleTime)previous.end=row.end;
+        else samples.push({...row,sampleTime});
+      }
+      const points=samples.filter(r=>r.end>start&&r.start<end);
       if(!points.length)return '<h2>Outdoor forecast</h2><p>No forecast data in this interval.</p>';
+      const temperatureAt=time=>{
+        const index=samples.findIndex(point=>point.sampleTime>=time);
+        if(index===-1)return samples.at(-1).outdoor;
+        if(index===0)return samples[0].outdoor;
+        const before=samples[index-1],after=samples[index];
+        return before.outdoor+(after.outdoor-before.outdoor)*(time-before.sampleTime)/(after.sampleTime-before.sampleTime);
+      };
+      const visible=[{sampleTime:start,outdoor:temperatureAt(start)},
+        ...samples.filter(point=>point.sampleTime>start&&point.sampleTime<end),
+        {sampleTime:end,outdoor:temperatureAt(end)}];
       const width=Math.max(320,Math.min(760,(this._width||this.clientWidth)-80)),height=180,left=38,right=12,top=24,bottom=32;
-      const values=points.map(p=>p.outdoor);
+      const values=visible.map(p=>p.outdoor);
       const lo=Math.min(...values,0),hi=Math.max(...values,lo+1);
       const x=t=>left+(t-start)/(end-start)*(width-left-right),y=v=>height-bottom-(v-lo)/(hi-lo)*(height-top-bottom);
-      const path=points.map((r,i)=>`${i?'L':'M'}${x(Math.max(start,r.start))} ${y(r.outdoor)}`).join(' ')
-        +(points.length===1?` H${x(Math.min(end,points[0].end))}`:'');
+      const path=visible.map((r,i)=>`${i?'L':'M'}${x(r.sampleTime)} ${y(r.outdoor)}`).join(' ');
       return this.chartShell('weather','Outdoor forecast',`<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Outdoor temperature forecast"><text x="0" y="12">°C</text><path data-series="temperature" d="${path}" fill="none" stroke="#527eb5" stroke-width="2.5"/><text x="0" y="${top+8}">${round(hi,2)}</text><text x="0" y="${height-bottom}">${round(lo,2)}</text>${Array.from({length:4},(_,i)=>start+(end-start)*i/3).map((t,i)=>`<text x="${x(t)}" y="${height-5}" text-anchor="${i===3?'end':i===0?'start':'middle'}">${clock(t,tz)}</text>`).join('')}</svg>`,{points,start,end,width,left,right,top,bottom,height,tz});
     }
 

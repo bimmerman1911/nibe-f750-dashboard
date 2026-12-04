@@ -25,6 +25,11 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(len(forecast), 38 * 4)
         self.assertEqual(forecast[-1]['end'], BASE + 38 * 3600)
 
+    def test_ventilation_split_preserves_weather_sample_time(self):
+        first = p.timeline(p.prices(rows(1), 'SEK/kWh'), weather(hours=3), BASE)[0]
+        split = list(load('ventilation').split_slots([first], BASE + 120))
+        self.assertEqual([row['outdoor_at'] for row in split], [BASE + 450] * 2)
+
     def test_units_negative_prices_and_dst(self):
         r=[{'start':'2026-10-25T02:00:00+02:00','end':'2026-10-25T02:00:00+01:00','price':-200}]
         result=p.prices(r,'SEK/MWh')

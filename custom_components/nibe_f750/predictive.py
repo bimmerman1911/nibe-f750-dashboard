@@ -99,8 +99,10 @@ def timeline_from_points(price_rows, forecast, now):
         if pair is None or pair[1][0]-pair[0][0] > 10800:
             break
         a,b=pair
+        # Weather is sampled here even when actuator planning subdivides the slot.
         slots.append({'start':cursor,'end':end,'dt':(end-cursor)/3600,
-                      'price':row['price'],'outdoor':a[1]+(b[1]-a[1])*(mid-a[0])/(b[0]-a[0])})
+                      'price':row['price'],'outdoor_at':mid,
+                      'outdoor':a[1]+(b[1]-a[1])*(mid-a[0])/(b[0]-a[0])})
         cursor=end
     return slots
 

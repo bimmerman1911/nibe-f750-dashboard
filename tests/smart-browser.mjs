@@ -259,6 +259,28 @@ try {
   assert.equal(await weatherChart.locator('[data-series="weatherRaw"],[data-point-label],summary').count(),0);
   assert.ok(await weatherChart.locator('[data-series="temperature"]').isVisible());
   assert.match(await weatherChart.locator('.chart-inspector').textContent(),/ · 5 °C$/);
+  const weatherPaths=await card.evaluate(c=>{
+    const forecast=c.forecastAttributes().forecast,original=forecast.steps,now=Date.now()/1000;
+    const rows=[5,4,3,3].map((outdoor,i)=>({
+      start:now+i*900,end:now+(i+1)*900,outdoor_at:now+i*900+450,outdoor,
+    }));
+    const path=()=>{
+      c.render();
+      return c.shadowRoot.querySelector('[data-series="temperature"]').getAttribute('d');
+    };
+    forecast.steps=rows;
+    const whole=path();
+    const split=rows[1].start+120;
+    forecast.steps=[rows[0],{...rows[1],end:split},{...rows[1],start:split},...rows.slice(2)];
+    const subdivided=path();
+    c.inspectChart('weather',(split+1)*1000);
+    const inspection=c.shadowRoot.querySelector('[data-chart="weather"] .chart-inspector').textContent;
+    forecast.steps=original;
+    c.render();
+    return {whole,subdivided,inspection};
+  });
+  assert.equal(weatherPaths.subdivided,weatherPaths.whole);
+  assert.match(weatherPaths.inspection,/13:15–13:30 · 4 °C/);
   const basePower = await card.locator('[data-series="predicted"]').getAttribute('d');
   await page.evaluate(()=>{
     const now=Date.now()/1000;
