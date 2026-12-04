@@ -1,4 +1,5 @@
 """Forecast parsing, thermal model and background source integration checks."""
+import asyncio
 from datetime import datetime, timezone, timedelta
 from dataclasses import replace
 import unittest
@@ -6,7 +7,7 @@ import sys
 from types import ModuleType
 from unittest.mock import patch
 from types import SimpleNamespace
-from integration_test import load, Fixture, engine
+from integration_test import load, Fixture, engine, runtime
 
 p=load('predictive')
 f=load('forecast')
@@ -130,6 +131,37 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'], 'Adaptive schedule')
         self.assertTrue(result['commands'])
         self.assertIsNone(result.get('cost_comparison'))
+
+    async def test_myuplink_rereport_during_weather_fetch_keeps_the_forecast(self):
+        hass, states, calls = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
+        hass.states = SimpleNamespace(async_all=lambda: list(states.values()))
+        hass.services.has_service = lambda *_: False
+        read_weather = hass.services.async_call
+        clock = BASE
+
+        async def weather_with_rereport(*args, **kwargs):
+            nonlocal clock
+            await asyncio.sleep(0)
+            clock = BASE + 10
+            # HA updates this field in place when myUplink repeats an unchanged value.
+            states[engine.REQUIRED].last_reported = datetime.fromtimestamp(clock, timezone.utc)
+            return await read_weather(*args, **kwargs)
+
+        hass.services.async_call = weather_with_rereport
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        controller = runtime.Controller(hass, clock=lambda: clock, predictor=predictor)
+        controller.offset_learner.air_limit.sustained = {'time': BASE, 'flow': 170., 'tin': 20., 'hz': 70.}
+        controller.data['last_cycle'] = BASE
+        with patch.object(runtime, 'adaptive_request', wraps=runtime.adaptive_request) as apply_plan:
+            await controller.async_tick()
+        self.assertEqual(controller.forecast['status'], 'Adaptive schedule', controller.forecast.get('message'))
+        self.assertEqual(controller.forecast['generated_at'], BASE)
+        self.assertTrue(controller.forecast['steps'])
+        self.assertEqual(calls, [('weather', 'get_forecasts')])
+        _, live_states, live_time, _ = apply_plan.call_args.args
+        self.assertEqual(live_time, clock)
+        self.assertEqual(live_states[engine.REQUIRED].last_reported.timestamp(), clock)
 
     async def test_official_nordpool_converts_mwh_once_and_handles_unpublished_tomorrow(self):
         hass,states,calls=self.make()

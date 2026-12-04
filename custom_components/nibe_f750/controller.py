@@ -3,6 +3,7 @@ import asyncio
 from datetime import datetime, timedelta
 import logging
 import time
+from types import SimpleNamespace
 
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
@@ -308,9 +309,19 @@ class Controller:
                     self.journal.capture(self.forecast, active, self.inline_heat_allowed)
                 self.notify()
 
-    async def _cycle(self):
+    def _capture_readings(self):
+        """Pair the cycle time with readings insulated from later HA reports."""
         now = self.clock()
-        states = {s.entity_id: s for s in self.hass.states.async_all()}
+        # HA updates last_reported in place when a poll repeats a reading.
+        return now, {
+            state.entity_id: SimpleNamespace(
+                entity_id=state.entity_id, state=state.state, attributes=state.attributes,
+                last_reported=state.last_reported)
+            for state in self.hass.states.async_all()
+        }
+
+    async def _cycle(self):
+        now, states = self._capture_readings()
         if self.hass.services.has_service('script', 'nibe_smart_control_cycle'):
             self.status = 'Legacy backend detected'
             return
@@ -420,8 +431,7 @@ class Controller:
         except Exception:
             _LOGGER.exception('Could not update local electricity history')
         # Source retrieval may await I/O: use current readings for live control.
-        now = self.clock()
-        states = {s.entity_id:s for s in self.hass.states.async_all()}
+        now, states = self._capture_readings()
         # Entity registry/restored states can outlive the YAML package. The
         # script-specific service exists only while the old writer is loaded.
         if self.hass.services.has_service('script', 'nibe_smart_control_cycle'):
