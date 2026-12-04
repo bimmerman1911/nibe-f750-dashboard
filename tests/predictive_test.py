@@ -190,6 +190,23 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live_time, clock)
         self.assertEqual(live_states[engine.REQUIRED].last_reported.timestamp(), clock)
 
+    async def test_bad_daily_history_snapshot_does_not_block_heating_forecast(self):
+        hass, states, _ = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
+        hass.states = SimpleNamespace(async_all=lambda: list(states.values()))
+        hass.services.has_service = lambda *_: False
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        controller = runtime.Controller(hass, clock=lambda: BASE, predictor=predictor)
+        controller.offset_learner.air_limit.sustained = {'time': BASE, 'flow': 170., 'tin': 20., 'hz': 70.}
+        controller.data['last_cycle'] = BASE
+        reference = controller.accounting.daily_reference
+        with patch.object(reference, 'snapshot', side_effect=TypeError('bad daily history')):
+            with self.assertLogs(runtime._LOGGER, level='ERROR') as logs:
+                await controller.async_tick()
+        self.assertIn('Could not prepare daily reference history', logs.output[0])
+        self.assertEqual(controller.forecast['status'], 'Adaptive schedule')
+        self.assertTrue(controller.forecast['steps'])
+
     async def test_official_nordpool_converts_mwh_once_and_handles_unpublished_tomorrow(self):
         hass,states,calls=self.make()
         states[engine.PRICE].attributes={}

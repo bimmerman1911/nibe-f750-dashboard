@@ -1,5 +1,6 @@
 """Electricity estimates for one local calendar day."""
 from datetime import datetime, timedelta, timezone
+from operator import itemgetter
 from types import SimpleNamespace
 
 from .engine import C1, DHW, ROOM1, ROOM2, fresh, number, offset_levels
@@ -58,7 +59,7 @@ def merge_usage(live, recovered):
                 break
         if cursor < end:
             merged.append((cursor, end, kw, price))
-    return sorted(merged)
+    return sorted(merged, key=itemgetter(0))
 
 
 def restore_readings(saved):
@@ -82,7 +83,8 @@ class DailyReference:
         if isinstance(saved, dict):
             self.day = saved.get('day')
             self.anchor = saved.get('anchor')
-            self.outdoor = dict(saved.get('outdoor') or {})
+            # JSON stores weather pairs as lists. Restore the live representation.
+            self.outdoor = {key: tuple(point) for key, point in (saved.get('outdoor') or {}).items()}
 
     def merge(self, earlier):
         if earlier.day != self.day:
@@ -125,4 +127,4 @@ class DailyReference:
     def snapshot(self):
         if not self.anchor:
             return None
-        return {**self.anchor, 'day': self.day, 'outdoor': tuple(sorted(self.outdoor.values()))}
+        return {**self.anchor, 'day': self.day, 'outdoor': tuple(sorted(self.outdoor.values(), key=itemgetter(0)))}

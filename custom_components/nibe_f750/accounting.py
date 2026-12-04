@@ -52,7 +52,7 @@ class Accounting:
             self.daily_reference.restore(data.get('daily_reference'))
             daily_usage = data.get('daily_usage') or {}
             self.observation_day = daily_usage.get('day')
-            self.observations = daily_usage.get('observations', [])
+            self.observations = [tuple(row) for row in daily_usage.get('observations', [])]
         # Do not bridge unobserved downtime or claim a continuous reference run.
         self.previous=self.reference=None
 

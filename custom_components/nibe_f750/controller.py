@@ -358,7 +358,13 @@ class Controller:
         if self.hass.services.has_service('script', 'nibe_smart_control_cycle'):
             self.status = 'Legacy backend detected'
             return
-        self.accounting.daily_reference.observe(states, now, self.accounting.zone)
+        day_reference = None
+        try:
+            self.accounting.daily_reference.observe(states, now, self.accounting.zone)
+            if self.predictor:
+                day_reference = self.accounting.daily_reference.snapshot()
+        except Exception:
+            _LOGGER.exception('Could not prepare daily reference history')
         options = getattr(self.predictor, 'options', {}) if self.predictor else {}
         ventilation_enabled = bool(self.predictor and options.get('ventilation_enabled', False))
         lease = self.data['ventilation_lease']
@@ -430,7 +436,7 @@ class Controller:
                 next_inline = self._next_inline_window(now)
                 self.predictor.inline_used_until = self.data['inline_used_until']
                 self.predictor.inline_heat_allowed = self.inline_heat_allowed
-                self.predictor.day_reference = self.accounting.daily_reference.snapshot()
+                self.predictor.day_reference = day_reference
                 if next_inline and now >= next_inline['start'] and self.forecast.get('generated_at', 0) < next_inline['start']:
                     self.predictor.last_refresh = None
                 self.predictor.command_not_before = max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)

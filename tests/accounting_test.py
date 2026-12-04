@@ -1,6 +1,7 @@
 """Power integration, counterfactual coverage, history replay and calendar checks."""
 from datetime import datetime, timezone
 import copy
+import json
 import unittest
 from types import SimpleNamespace
 from integration_test import engine, load
@@ -153,11 +154,12 @@ class AccountingTests(unittest.TestCase):
         a.daily_reference.observe(native_readings(BASE, room=20.), BASE, a.zone)
         a.daily_reference.merge(old.daily_reference)
         restored = accounting.Accounting()
-        restored.restore(copy.deepcopy(a.dump()))
+        restored.restore(json.loads(json.dumps(a.dump())))
+        restored.daily_reference.observe(native_readings(BASE + 900), BASE + 900, restored.zone)
         snapshot = restored.daily_reference.snapshot()
         self.assertEqual(snapshot['time'], start)
         self.assertEqual(float(snapshot['readings'][accounting.ROOM1]['state']), 19.5)
-        self.assertEqual([t for t, _ in snapshot['outdoor']], [start + 60, BASE])
+        self.assertEqual([t for t, _ in snapshot['outdoor']], [start + 60, BASE, BASE + 900])
 
     def test_daily_usage_recorder_fills_only_missing_intervals(self):
         a = accounting.Accounting()
@@ -165,6 +167,9 @@ class AccountingTests(unittest.TestCase):
         date = datetime.fromtimestamp(start, a.zone).date().isoformat()
         a.observation_day = date
         a.observations = [(start + 120, start + 180, 2., 2.)]
+        saved = json.loads(json.dumps(a.dump()))
+        a = accounting.Accounting()
+        a.restore(saved)
         a.previous = {'time': start + 300}
         old = accounting.Accounting()
         old.observation_day = date
