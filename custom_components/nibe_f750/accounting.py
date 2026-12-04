@@ -11,6 +11,13 @@ def power(hz, bt12):
     return hz*(.0161+.000208*(bt12-45))
 
 
+def quarter_parts(start, end):
+    quarter = math.floor(start / 900) * 900
+    while quarter < end:
+        yield quarter, max(start, quarter), min(end, quarter + 900)
+        quarter += 900
+
+
 class Accounting:
     def __init__(self, timezone_name='Europe/Stockholm'):
         self.zone=ZoneInfo(timezone_name)
@@ -35,23 +42,40 @@ class Accounting:
     def forecast(self, result, now):
         estimates = {}
         for part in (result.get('inline_plan') or {}).get('activity', []):
-            start = math.floor(part['start'] / 900) * 900
-            while start < part['end']:
-                estimates.setdefault(start, []).append({**part, 'start': max(part['start'], start),
-                                                        'end': min(part['end'], start + 900)})
-                start += 900
-        for s in result.get('steps',[]):
-            if any(not isinstance(s.get(k),(int,float)) or not math.isfinite(s[k]) for k in ('start','end','compressor_kw','inline_kw','price')):
+            for quarter, start, end in quarter_parts(part['start'], part['end']):
+                estimates.setdefault(quarter, []).append({**part, 'start': start, 'end': end})
+        predicted = {}
+        for step in result.get('steps', []):
+            if any(not isinstance(step.get(k), (int, float)) or not math.isfinite(step[k])
+                   for k in ('start', 'end', 'compressor_kw', 'inline_kw', 'price')):
                 continue
-            start=math.floor(s['start']/900)*900
-            if start < now-43200 or start > now+86400:
+            if step['end'] <= step['start']:
                 continue
-            row=self.bins.setdefault(start,{})
+            events = step.get('activity')
+            if not isinstance(events, list):
+                events = [{k: step[k] for k in ('start', 'end', 'action', 'inline_kw')}]
+            for quarter, start, end in quarter_parts(step['start'], step['end']):
+                if quarter < now - 43200 or quarter > now + 86400:
+                    continue
+                block = predicted.setdefault(quarter, {'seconds': 0., 'power_seconds': 0.,
+                                                       'inline_seconds': 0., 'activity': []})
+                seconds = end - start
+                block['seconds'] += seconds
+                block['power_seconds'] += (step['compressor_kw'] + step['inline_kw']) * seconds
+                block['inline_seconds'] += step['inline_kw'] * seconds
+                block.update(price=step['price'], action=step['action'])
+                for event in events:
+                    a, b = max(start, event['start']), min(end, event['end'])
+                    if a < b:
+                        block['activity'].append({**event, 'start': a, 'end': b})
+        for quarter, block in predicted.items():
+            row = self.bins.setdefault(quarter, {})
             # Once an interval has begun, preserve its as-issued prediction.
-            if start>now or 'predicted_kw' not in row:
-                row.update(predicted_kw=s['compressor_kw']+s['inline_kw'],price=s['price'],
-                           inline_kw=s['inline_kw'],action=s['action'],activity=[dict(a) for a in s['activity']] if isinstance(s.get('activity'),list) else None,issued_at=result.get('generated_at',now))
-                row['inline_estimate'] = estimates.get(start)
+            if quarter > now or 'predicted_kw' not in row:
+                row.update(predicted_kw=block['power_seconds'] / block['seconds'], price=block['price'],
+                           inline_kw=block['inline_seconds'] / block['seconds'], action=block['action'],
+                           activity=block['activity'], issued_at=result.get('generated_at', now),
+                           inline_estimate=estimates.get(quarter))
         self.revision+=1
 
     def observe(self, states, now, learned, forecast):

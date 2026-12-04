@@ -336,11 +336,17 @@ try {
   assert.equal(await card.locator('[data-series="actual"]').count(),1);
   assert.equal(await card.locator('[data-series="predicted"]').count(),1);
   assert.equal(await card.getByText('Inline estimate',{exact:true}).count(),1);
-  assert.equal(await card.locator('rect[data-inline-kw]').count(),3);
-  assert.deepEqual(await card.locator('rect[data-inline-kw]').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('fill'))),['#d59a58','#d59a58','#d59a58']);
+  assert.equal(await card.locator('rect[data-inline-kw]').count(),2);
+  assert.ok(await card.locator('rect[data-inline-kw]').evaluateAll(nodes=>nodes.every(n=>n.getAttribute('fill')==='#d59a58')));
   assert.match(await card.locator('rect[data-inline-kw="2"] title').textContent(),/Inline estimate 2 kW/);
   assert.ok(await card.locator('rect:not([data-inline-kw])').evaluateAll(nodes=>nodes.every(n=>n.getAttribute('fill')!=='#d59a58')));
   assert.equal(await card.locator('[data-plan-inactive]').count(),0);
+  await card.evaluate(c=>{
+    const now=Date.now();
+    c._hass.states['weather.smhi_home'].attributes.forecast=[{temperature:5}];
+    c.inspectChart('price',now+70*900000-43200000);
+  });
+  assert.match(await prices.locator('.chart-inspector').textContent(),/DHW/);
   const actualPath=await card.locator('[data-series="actual"]').getAttribute('d');
   assert.equal((actualPath.match(/M/g)||[]).length,2); // Missing quarter-hour breaks the line.
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
@@ -353,6 +359,7 @@ try {
   assert.equal(await card.locator('[data-plan-inactive]').count(),1);
   assert.equal(await card.locator('[data-series="predicted"]').getAttribute('stroke-dasharray'),'4 4');
   assert.ok(await card.locator('rect[data-schedule="inactive"]').evaluateAll(nodes=>nodes.length>0&&nodes.every(n=>n.getAttribute('fill')==='#e1e9ed')));
+  assert.match(await prices.locator('.chart-inspector').textContent(),/Schedule inactive/);
   await page.evaluate(()=>{
     window.smartHass.states['switch.nibe_smart_control'].attributes.control=window.jointControl;
     window.smartHass.states['switch.nibe_smart_control'].state='off';
@@ -388,6 +395,24 @@ try {
   assert.deepEqual(await card.locator('[data-activity="dhw"]').evaluateAll(nodes=>nodes.map(n=>Math.round(Number(n.dataset.activitySeconds)))),[45,900,15]);
   await card.evaluate(c=>c.inspectChart('price',window.activityStart+1000));
   assert.match(await card.locator('[data-chart="price"] .chart-inspector').textContent(),/DHW 45 s/);
+  const splitQuarter=await card.evaluate(c=>{
+    const forecast=c.forecastAttributes().forecast;
+    const t=Date.now()/1000+4*3600;
+    const step=(start,end,action,compressor_kw)=>({
+      start,end,price:1,compressor_kw,inline_kw:0,outdoor:5,
+      action,activity:[{start,end,action,inline_kw:0}],
+    });
+    forecast.steps.push(step(t,t+120,'heat',1),step(t+120,t+900,'dhw',2));
+    c.render();
+    c.inspectChart('price',(t+60)*1000);
+    return {
+      segments:[...c.shadowRoot.querySelectorAll(`rect[data-start="${t*1000}"][data-activity]`)]
+        .map(n=>[n.dataset.activity,Number(n.dataset.activitySeconds),n.getAttribute('fill')]),
+      label:c.shadowRoot.querySelector('[data-chart="price"] .chart-inspector').textContent,
+    };
+  });
+  assert.deepEqual(splitQuarter.segments,[['heat',120,'#a3c7b7'],['dhw',780,'#b0c7df']]);
+  assert.match(splitQuarter.label,/Predicted 1\.87 kW.*DHW 13 min · Heating 2 min/);
   await page.evaluate(()=>{window.smartHass.states['switch.nibe_smart_control'].state='off';document.querySelector('nibe-f750-smart-card').hass=window.smartHass;});
   assert.equal(await card.locator('[data-activity="dhw"]').count(),0);
   await page.evaluate(()=>{window.smartHass.states['switch.nibe_smart_control'].state='on';document.querySelector('nibe-f750-smart-card').hass=window.smartHass;});

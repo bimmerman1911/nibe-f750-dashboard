@@ -89,6 +89,20 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual(past['predicted_kw'], 1.)
         self.assertIsNone(future['inline_estimate'])
 
+    def test_split_forecast_quarter_keeps_both_activities(self):
+        a = accounting.Accounting()
+        common = {'price': 2., 'inline_kw': 0.}
+        steps = [
+            {**common, 'start': BASE, 'end': BASE + 120, 'compressor_kw': 1., 'action': 'heat'},
+            {**common, 'start': BASE + 120, 'end': BASE + 900, 'compressor_kw': 2., 'action': 'dhw'},
+        ]
+        a.forecast({'steps': steps}, BASE - 60)
+        a.forecast({'steps': steps[1:]}, BASE + 150)
+        row, = a.view(BASE + 150)['history']
+        self.assertAlmostEqual(row['predicted_kw'], (120 + 2 * 780) / 900)
+        self.assertEqual([(event['action'], event['end'] - event['start']) for event in row['activity']],
+                         [('heat', 120), ('dhw', 780)])
+
     def test_merge_and_historical_replay(self):
         old={}
         for minute in range(16):

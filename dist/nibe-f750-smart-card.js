@@ -2,13 +2,13 @@
 const finite=v=>typeof v==='number'?Number.isFinite(v):typeof v==='string'&&v.trim()!==''&&Number.isFinite(Number(v));
 const stamp=v=>typeof v==='string'&&/(Z|[+-]\d{2}:\d{2})$/.test(v)?Date.parse(v):NaN;
 const escapeHTML=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const chartTimestamp=v=>Number.isFinite(v)?v<1e12?v*1000:v:NaN;
 // Forecasts carry actual simulated activity, rather than Normal permission.
 export function chartActivity(rows,start,end) {
   if(!Array.isArray(rows))return null; // Legacy quarter-hour forecast.
-  const time=v=>Number.isFinite(v)?v<1e12?v*1000:v:NaN;
   const result=[];
   for(const row of rows){
-    const a=Math.max(start,time(row.start)),b=Math.min(end,time(row.end));
+    const a=Math.max(start,chartTimestamp(row.start)),b=Math.min(end,chartTimestamp(row.end));
     if(!Number.isFinite(a)||!Number.isFinite(b)||b<=a||!['dhw','heat','off'].includes(row.action))continue;
     result.push({start:a,end:b,action:row.action,inline_kw:Number.isFinite(row.inline_kw)&&row.inline_kw>0?row.inline_kw:0});
   }
@@ -317,11 +317,11 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
           ? estimate.reduce((sum,s)=>sum+s.inline_kw*(s.end-s.start),0)/(row.end-row.start)
           : row.inline_kw;
         if(c.inline!==false&&Number.isFinite(inlineKw))values.push(`Inline estimate ${round(inlineKw,2)} kW`);
-        if(c.schedule!==false&&row.action){
+        if(c.schedule!==false){
           const activity=chartActivity(row.activity,row.start,row.end);
-          if(row.end>Date.now()&&!this.planIsActive(Object.values(this._hass?.states||{}).find(s=>s.attributes?.forecast)?.attributes.forecast))values.push('Schedule inactive');
+          if(row.inactive)values.push('Schedule inactive');
           else if(activity){for(const mode of ['dhw','heat','off']){const seconds=activity.filter(s=>s.action===mode).reduce((n,s)=>n+(s.end-s.start)/1000,0);if(seconds>0)values.push(`${mode==='dhw'?'DHW':mode==='heat'?'Heating':'Coast'} ${seconds<60?round(seconds,1)+' s':round(seconds/60,1)+' min'}`);}}
-          else values.push(row.action==='off'?'Coast':row.action==='dhw'?'DHW':'Heating');
+          else if(row.action)values.push(row.action==='off'?'Coast':row.action==='dhw'?'DHW':'Heating');
         }
       } else if(kind==='indoor'){for(const key of ['c1','c2'])if(c[key]!==false&&Number.isFinite(row[key]))values.push(`${key.toUpperCase()} ${round(row[key],2)} °C`);values.push(row.start>Date.now()?'Plan prediction':'Recorded');
       } else values.push(`${round(row.outdoor,2)} °C`);
@@ -383,16 +383,44 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
     }
     pricePowerChart(){
       const now=Date.now(),[start,end]=this.chartBounds('price',now-43200000,now+43200000),quarter=900000,data=this.electricityData();
-      const forecast=Object.values(this._hass?.states||{}).find(s=>s.attributes?.controller_domain==='nibe_f750'&&s.attributes?.forecast)?.attributes?.forecast;
+      const {forecast}=this.forecastAttributes();
       const scheduleActive=this.planIsActive(forecast);
       const rows=new Map((data?.history||[]).map(r=>[r.start*1000,{...r,start:r.start*1000,end:r.end*1000}]));
+      const live=new Map();
       const planned=(this.config.demo?this._plan?.steps:scheduleActive?forecast?.steps:[])||[];
-      for(const s of planned){if(!['start','end','compressor_kw','inline_kw','price'].every(k=>Number.isFinite(s[k])))continue;const time=s.start<1e12?s.start*1000:s.start,t=Math.floor(time/quarter)*quarter;if(t<start-quarter||t>end)continue;const old=rows.get(t)||{start:t,end:t+quarter};if(t>=now||old.predicted_kw==null){Object.assign(old,{predicted_kw:s.compressor_kw+s.inline_kw,inline_kw:s.inline_kw,price:s.price,action:s.action,activity:s.activity});}rows.set(t,old);}
+      for(const step of planned){
+        if(!['start','end','compressor_kw','inline_kw','price'].every(k=>Number.isFinite(step[k])))continue;
+        const from=Math.max(now,chartTimestamp(step.start)),until=chartTimestamp(step.end);
+        if(until<=from)continue;
+        // A price quarter can contain multiple commands or ventilation intervals.
+        for(let t=Math.floor(Math.max(start,from)/quarter)*quarter;t<Math.min(end,until);t+=quarter){
+          const a=Math.max(t,from),b=Math.min(t+quarter,until),duration=b-a;
+          if(duration<=0)continue;
+          const row=live.get(t)||{price:step.price,duration:0,power:0,inline:0,activity:[]};
+          const activity=chartActivity(step.activity,a,b)??chartActivity([step],a,b);
+          row.activity.push(...activity);
+          row.duration+=duration;
+          row.power+=(step.compressor_kw+step.inline_kw)*duration;
+          row.inline+=step.inline_kw*duration;
+          live.set(t,row);
+        }
+      }
+      for(const [t,latest] of live)rows.set(t,{start:t,end:t+quarter,...rows.get(t),price:latest.price});
       for(const p of this._market?.prices||[]){for(let t=Math.floor(Math.max(p.start,start)/quarter)*quarter;t<Math.min(p.end,end);t+=quarter){if(t<p.start)continue;const row=rows.get(t)||{start:t,end:t+quarter};row.price=p.price;rows.set(t,row);}}
       const points=[];
       for(let t=Math.floor(start/quarter)*quarter;t<end;t+=quarter){
         const row=rows.get(t)||{start:t,end:t+quarter};
-        if(t>=now)row.inline_estimate=scheduleActive?forecast?.inline_plan?.activity:null;
+        if(row.end>now){
+          row.inactive=!scheduleActive;
+          row.inline_estimate=scheduleActive?forecast?.inline_plan?.activity:null;
+          if(scheduleActive){
+            const current=live.get(t);
+            const past=t<now?(chartActivity(row.activity,t,now)??chartActivity([row],t,now)):[];
+            row.activity=[...past,...(current?.activity||[])];
+            if(t>=now||row.predicted_kw==null)row.predicted_kw=current?current.power/current.duration:null;
+            row.inline_kw=current?current.inline/current.duration:null;
+          }else row.inline_kw=null;
+        }
         points.push(row);
       }
       const width=Math.max(320,Math.min(760,(this._width||this.clientWidth)-80)),height=220,left=38,right=38,top=24,bottom=32;
@@ -400,7 +428,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const x=t=>left+(t-start)/(end-start)*(width-left-right),y=v=>height-bottom-(v-lo)/(hi-lo)*(height-top-bottom),yp=v=>height-bottom-v/powerMax*(height-top-bottom),tz=data?.timezone||this._hass?.config?.time_zone||'Europe/Stockholm';
       const state=this.chartState('price');
       const bars=points.filter(r=>r.end>start&&r.start<end&&Number.isFinite(r.price)).map(r=>{
-        const inactive=r.end>now&&!scheduleActive,a=Math.max(start,r.start),b=Math.min(end,r.end);
+        const inactive=r.inactive,a=Math.max(start,r.start),b=Math.min(end,r.end);
         const left=x(a),barWidth=Math.max(.5,x(b)-left-1),segments=chartActivity(r.activity,a,b);
         const colour=(action,inline)=>inactive?'#e1e9ed':inline>0&&state.inline!==false?'#d59a58':state.schedule===false?'#e1e9ed':action==='heat'?'#a3c7b7':action==='dhw'?'#b0c7df':'#e1e9ed';
         const rect=(from,to,action,inline,precise,estimated=false)=>`<rect data-schedule="${inactive?'inactive':'forecast'}" data-start="${r.start}" ${estimated?`data-inline-estimate data-inline-seconds="${(to-from)/1000}"`: ''} ${precise?`data-activity="${action}" data-activity-seconds="${(to-from)/1000}"`:''} ${inline>0?`data-inline-kw="${inline}"`:''} x="${left+(from-a)/(b-a)*barWidth}" y="${Math.min(y(0),y(r.price))}" width="${(to-from)/(b-a)*barWidth}" height="${Math.max(1,Math.abs(y(r.price)-y(0)))}" fill="${colour(action,inline)}"><title>${clock(from,tz)} · ${round(r.price,3)} SEK/kWh${precise?` · ${action==='dhw'?'DHW':action==='heat'?'Heating':'Coast'} ${round((to-from)/60e3,2)} min`:estimated?` · ${round((to-from)/60e3,2)} min`:' · Quarter-hour estimate'}${inline>0?` · Inline estimate ${round(inline,2)} kW`:''}</title></rect>`;
