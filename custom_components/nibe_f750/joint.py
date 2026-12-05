@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 import math
 from statistics import median
 from time import monotonic
-from .engine import ROOM1, ROOM2, C1, C2, SUPPLY, REQUIRED, DHW, fresh, number, capacity_balance, offset_levels, thermostat_offset
+from .engine import ROOM1, ROOM2, C1, C2, SUPPLY, REQUIRED, DHW, fresh, number, capacity_balance, offset_levels
 from .offset import inputs
 from .native import (response_step, emitter_estimate, attainable_supply, primary_degree_minutes_step,
                      modulating_supply)
@@ -23,7 +23,7 @@ from .temporary_heat import EVENT_SECONDS, NO_HEAT, cooler_room_needs_heat, fore
 from .economics import Recovery, plan_limits, recovery_limits, room_heat_shortfall, selection_key
 from .space_heat import compressor_kw, space_heating_estimate
 from .dispatch import HeatSchedule, dispatch, transfers as dispatch_transfers
-from .plan_costs import REFERENCE_ROOM_C
+from .native_curve import HeatingCurve
 
 COMMAND_SECONDS=960.
 
@@ -380,16 +380,16 @@ def improve_dispatch(incumbent, results, slots, states, now, model, response, mi
     return winner, diagnostics
 
 
-def thermostat_plan(slots, states, now, model, response, min_hz, max_hz, command_not_before, budget, emitter):
-    """Replay a fixed room target and Normal DHW through the native model."""
-    return _search(slots, states, now, model, response, min_hz, max_hz, command_not_before,
-                   budget, emitter, width=1, strategy='thermostat')
+def native_curve_plan(slots, states, now, model, response, min_hz, max_hz, curve, budget, emitter):
+    """Replay the native degree-minute controller with a fixed heating curve."""
+    return _search(slots, states, now, model, response, min_hz, max_hz, now,
+                   budget, emitter, width=1, strategy=curve)
 
 
 def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
          command_not_before=None, budget=None, emitter=None, width=18, strategy=None, incumbent=None):
     m={**DEFAULTS,**(model or {})};response=response or {}
-    thermostat = strategy == 'thermostat'
+    native_reference = isinstance(strategy, HeatingCurve)
     tables = m.pop('_space_heat_tables', {})
     measured_flow = m.pop('_space_heat_flow', None)
     space_heat_derate = m.pop('_space_heat_derate', 1.)
@@ -508,7 +508,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     earliest=max(now,command_not_before or now)
     # A future gate is observed on the next minute tick; plan conservatively.
     if earliest>now+1:earliest=min(end,now+math.ceil((earliest-now)/60.)*60.)
-    balance = None if thermostat else capacity_balance(
+    balance = None if native_reference else capacity_balance(
         states, now, m['room_min_c'], m['room_max_c'], response, m['compressor_heat_kw'])
     first=State(room,water,sample['supply'],sample['heat'],stored_heat,
                 sample['dm'],sample['compressor_on'],sample['mode']=='Hot water' and sample['compressor_on'],
@@ -541,7 +541,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         return (*recovery.misses(limits), n.dispatch_error, n.cost+terminal(n), n.comfort_risk, n.aux, n.penalty)
     while cursor<end-1e-6:
         if budget:
-            if not thermostat and hasattr(budget,'remaining') and budget.remaining()<3.:limited=True
+            if not native_reference and hasattr(budget,'remaining') and budget.remaining()<3.:limited=True
             budget.check_cancelled() if limited else budget.check()
         holding=cursor<earliest-1e-6
         stop=min(end,earliest if holding else cursor+COMMAND_SECONDS)
@@ -556,7 +556,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         simulated_chunks = []
         for chunk in chunks:
             dt = (chunk['end'] - chunk['start']) / 3600
-            n = max(1, math.ceil(dt * 12))
+            n = max(1, math.ceil(dt * (60 if native_reference else 12)))
             h = dt / n
             warmth = [forecast_warmth(temporary, (chunk['start'] - now) / 3600 + (k + 1) * h)
                       for k in range(n)] if has_temporary_heat else [(0., 0.)] * n
@@ -588,10 +588,13 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             return max(0,full-achievable)
         for previous in beam[:1] if limited else beam:
             if budget:
-                if not thermostat and hasattr(budget,'remaining') and budget.remaining()<3.:limited=True
+                if not native_reference and hasattr(budget,'remaining') and budget.remaining()<3.:limited=True
                 budget.check_cancelled() if limited else budget.check()
-            reserve=policy(previous.water,previous.charging,False,cursor,
-                           {**first_dhw,'dhw_morning_pending':previous.pending,'dhw_morning_completed':previous.completed_day==datetime.fromtimestamp(cursor,zone).date().isoformat()},allow_pause=True)
+            if native_reference:
+                reserve = {'dhw': 'Normal', 'dhw_reason': 'Native Normal hot water', 'dhw_morning_override': False}
+            else:
+                reserve=policy(previous.water,previous.charging,False,cursor,
+                               {**first_dhw,'dhw_morning_pending':previous.pending,'dhw_morning_completed':previous.completed_day==datetime.fromtimestamp(cursor,zone).date().isoformat()},allow_pause=True)
             modes=[previous.mode] if holding else ['Economy','Normal']
             # Forced reserve/charge completion collapses equivalent choices.
             if not holding and reserve['dhw']=='Normal':modes=['Normal']
@@ -607,7 +610,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 offsets=[min(levels,key=lambda v:abs(v-wanted))]
                 if reserve['dhw']=='Normal':modes=['Normal']
                 else:modes=['Normal' if cheap and previous.water<=m.get('dhw_start_c',m['tank_target_c']) else 'Economy']
-            if strategy is not None and strategy not in ('capacity', 'steady', 'thermostat') and not heat_schedule and not holding:
+            if strategy is not None and not native_reference and strategy not in ('capacity', 'steady') and not heat_schedule and not holding:
                 # Compare the current price to known later prices, never a
                 # hard-coded clock window. Restore heat ahead of a predicted
                 # comfort shortfall, including heat already in transit.
@@ -692,7 +695,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     offsets = sorted(options, key=lambda v: abs(base+gain*v-desired))[:3 if dispatch_target and not limited else 1]
             load_at_minimum = max(0., heat_loss(chunks[0],m['room_min_c'])
                                    - m['internal_gain_kw'])
-            protect = (not thermostat and not holding and 'sustained_heat_kw' in chunks[0] and available <= load_at_minimum
+            protect = (not native_reference and not holding and 'sustained_heat_kw' in chunks[0] and available <= load_at_minimum
                        and cold <= m['room_min_c'] + .6 and warm <= m['room_max_c'])
             drive_capacity = False
             if strategy == 'capacity' and not holding:
@@ -723,11 +726,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 floor = next((v for v in levels if v >= wanted), levels[-1])
                 offsets = list(dict.fromkeys(max(offset, floor) for offset in offsets))
             balancing = bool(balance and cursor == earliest and not holding)
-            if thermostat and not holding:
-                wanted = thermostat_offset(previous.offset, cold, REFERENCE_ROOM_C)
-                if warm > REFERENCE_ROOM_C + .5:
-                    wanted = min(wanted, previous.offset - 1)
-                offsets = [min(levels, key=lambda offset: abs(offset - wanted))]
+            if native_reference:
+                offsets = [strategy.offset]
                 modes = ['Normal']
             elif balancing:
                 # Only the first writable interval has measured shunt and
@@ -736,7 +736,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             else:
                 offsets=list(dict.fromkeys(committed_offset(o,previous.offset,previous.offset_direction,previous.offset_changed,cursor,
                     protect or cold<m['room_min_c'] or warm>m['room_max_c']) if not holding else o for o in offsets))
-            if (not thermostat and not holding and has_temporary_heat and cursor - now < EVENT_SECONDS and previous.running
+            if (not native_reference and not holding and has_temporary_heat and cursor - now < EVENT_SECONDS and previous.running
                     and not previous.charging and cooler_room_needs_heat(
                         room_pair(previous.room, previous.room_delta, previous.temporary_warmth),
                         temporary, m['room_min_c'])):
@@ -767,8 +767,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                         fan_kw = chunk.get('ventilation_fan_kw', 0.)
                         vent_delta = chunk.get('ventilation_loss_delta', 0.)
                         inlet_offset = chunk.get('ventilation_inlet_offset', 0.)
-                        required=max(15.,min(60.,sample['required']+gain*(offset-sample['offset'])
-                                            -1.2*(chunk['outdoor']-sample['outside'])))
+                        required = (strategy.target(chunk['outdoor']) if native_reference
+                                    else max(15., min(60., sample['required'] + gain * (offset - sample['offset'])
+                                                      - 1.2 * (chunk['outdoor'] - sample['outside']))))
                         for k, extra_warmth in enumerate(warmth):
                             draw=profile[chunk['local_hour']]
                             observed_aux=min(allowed_aux,sample['inline']) if sample['mode']=='Hot water' else 0.
@@ -862,7 +863,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             'supply':supply})
                     if dispatch_target and not holding:
                         dispatch_error += abs(sum(q['space_heat_kwh'] for q in pieces)-dispatch_target[0]*(stop-cursor)/3600.)
-                    if not holding and strategy not in ('previous', 'thermostat') and mode=='Normal' and reserve['dhw']=='Economy' and not any(q['action']=='dhw' for q in pieces):
+                    if not holding and strategy!='previous' and mode=='Normal' and reserve['dhw']=='Economy' and not any(q['action']=='dhw' for q in pieces):
                         continue
                     if not holding:
                         penalty+=.015*abs(offset-previous.offset)+(.025 if mode!=previous.mode else 0)
@@ -874,8 +875,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                         command['protect_heating_capacity'] = True
                     if (protect or drive_capacity) and not balancing and mode == 'Economy':
                         command['reason'] = 'Sustained compressor output is needed to protect room temperature'
-                    if thermostat:
-                        command['reason'] = 'Hold current settings' if holding else '20°C thermostat and Normal hot water'
+                    if native_reference:
+                        command['reason'] = 'Fixed heating curve and native degree minutes'
                     candidates.append(State(r,w,supply,heat,stored,dm,running,charging,pending,offset,mode,
                         cost,penalty,auxiliary_energy,miss,previous,command,pieces,completed_day=completed_day,violation=violation,room_delta=room_delta,comfort_risk=comfort_risk,offset_direction=(1. if offset>previous.offset else -1.) if offset!=previous.offset else previous.offset_direction,offset_changed=cursor if offset!=previous.offset else previous.offset_changed,
                         temporary_warmth=extra_warmth, worst_deficit=worst, end_deficit=end_deficit,
@@ -884,7 +885,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                         dispatch_error=dispatch_error))
         if not candidates:
             raise ValueError('No bounded joint plan found')
-        if thermostat:
+        if native_reference:
             beam = candidates
             cursor = stop
             continue
@@ -958,7 +959,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         'heat_balance':heat_balance,
         'inline_kwh':best.aux,'compressor_only':best.aux<.01,'dhw_auxiliary_uncertain':aux_limit>0,'recovery_plan':recovery,'constraint_violation_score':best.violation,
         'dhw_deadline_shortfall_c':best.shortfall,'emitter':calibration,
-        'planning':{'defer_until':strategy.until if isinstance(strategy,DeferHeat) else None,'strategy':'beam' if strategy is None else ('defer-bridge' if strategy.bridge else 'defer')+' until '+str(int(strategy.until)) if isinstance(strategy,DeferHeat) else 'dispatch projection' if heat_schedule else 'thermostat' if thermostat else 'price-aware '+str(strategy),'expanded':expanded,'command_period_seconds':COMMAND_SECONDS,'command_not_before':earliest,
+        'planning':{'defer_until':strategy.until if isinstance(strategy,DeferHeat) else None,'strategy':'beam' if strategy is None else ('defer-bridge' if strategy.bridge else 'defer')+' until '+str(int(strategy.until)) if isinstance(strategy,DeferHeat) else 'dispatch projection' if heat_schedule else 'native heating curve' if native_reference else 'price-aware '+str(strategy),'expanded':expanded,'command_period_seconds':COMMAND_SECONDS,'command_not_before':earliest,
             'initial_state':{**sample,'rooms':rooms,'water':water,'dhw_mode':native_mode.state,'offset_grid':levels},
             'capacity_balance':balance,
             'actuator_roles':{'degree_minutes':{'offset':C1,'target':REQUIRED,'supply':SUPPLY},

@@ -5,6 +5,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from .controller import DOMAIN
 from .local_weather import DEFAULT_CORRECTION
+from .native_curve import DEFAULT_OFFSET
 from .predictive import DEFAULTS, active_compressor_heat
 
 
@@ -57,6 +58,8 @@ class OptionsFlow(config_entries.OptionsFlow):
             fields[vol.Optional(key, default=self._entry.options.get(key, DEFAULT_CORRECTION[key]))] = validator
         fields[vol.Optional('inline_max_kw', default=self._entry.options.get('inline_max_kw', 6.5))] = vol.In(
             [n / 2 for n in range(1, 14)])
+        fields[vol.Optional('default_curve_offset', default=self._entry.options.get('default_curve_offset', DEFAULT_OFFSET))] = vol.All(
+            vol.Coerce(int), vol.Range(min=-10, max=10))
         fields[vol.Optional('active_compressor_heat_kw', default=active_compressor_heat(self._entry.options))] = vol.All(
             vol.Coerce(float), vol.Range(min=1, max=10))
         limits={'heat_loss_kw_per_k':(.01,1), 'thermal_capacity_kwh_per_k':(2,100),

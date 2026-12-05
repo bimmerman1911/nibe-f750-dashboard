@@ -7,6 +7,7 @@ from integration_test import load, engine
 from adaptive_test import states_at
 
 joint=load('joint')
+from _nibe_test.native_curve import HeatingCurve
 work=load('work')
 NOW=datetime.fromisoformat('2026-11-09T12:00:00+01:00').timestamp()
 MODEL={'room_min_c':18.,'dhw_draw_kw':0.,'dhw_profile':[0.]*24,
@@ -37,16 +38,20 @@ class LimitedBudget:
         if self.cancelled:raise RuntimeError('cancelled')
 
 class JointScenarios(unittest.TestCase):
-    def test_thermostat_reference_uses_normal_dhw_and_is_price_blind(self):
+    def test_native_reference_uses_a_fixed_curve_and_is_price_blind(self):
         states = readings(room=19.3, tank=41.)
         states[engine.DHW].state = 'Economy'
+        states[engine.C1].state = '8'
+        curve = HeatingCurve(0., 34., .6, 1.6, 30, 6., True)
         slots = timeline(count=120, price=lambda i: .2 if i < 80 else 5.)
+        for i, row in enumerate(slots):
+            row['outdoor'] = -5. if i < 48 else 5.
         slots[-1]['end'] -= 120
         slots[-1]['dt'] -= 120 / 3600.
 
         def replay(rows):
-            return joint.thermostat_plan(rows, states, NOW, MODEL, {}, 20., 84.,
-                                         NOW + 600, work.PlanningBudget(2.), None)
+            return joint.native_curve_plan(rows, states, NOW, MODEL, {}, 20., 84.,
+                                           curve, work.PlanningBudget(2.), None)
 
         first = replay(slots)
         second = replay([{**row, 'price': -1. if i < 80 else .1} for i, row in enumerate(slots)])
@@ -54,15 +59,15 @@ class JointScenarios(unittest.TestCase):
         self.assertNotEqual(first['model_cost'], second['model_cost'])
         self.assertEqual(first['terminal_state'], second['terminal_state'])
         self.assertEqual(first['horizon_end'], slots[-1]['end'])
-        self.assertEqual(first['commands'][0]['dhw_mode'], 'Economy')
-        self.assertTrue(first['commands'][0]['locked'])
-        self.assertTrue(all(c['dhw_mode'] == 'Normal' for c in first['commands'][1:]))
+        self.assertTrue(all(c['dhw_mode'] == 'Normal' and c['offset'] == 0. for c in first['commands']))
+        self.assertAlmostEqual(first['steps'][0]['required_supply'], 37.)
+        self.assertAlmostEqual(first['steps'][-1]['required_supply'], 31.)
         self.assertTrue(any(row['action'] == 'dhw' for row in first['steps']))
         self.assertAlmostEqual(first['model_cost'], sum(row['compressor_kw'] *
                                (row['end'] - row['start']) / 3600. * row['price'] for row in first['steps']))
         with self.assertRaises(RuntimeError):
-            joint.thermostat_plan(slots, states, NOW, MODEL, {}, 20., 84.,
-                                  NOW, work.PlanningBudget(0.), None)
+            joint.native_curve_plan(slots, states, NOW, MODEL, {}, 20., 84.,
+                                    curve, work.PlanningBudget(0.), None)
 
     def test_price_flexibility_uses_allowed_minimum_and_future_prices(self):
         slots=timeline()

@@ -149,7 +149,7 @@ class AccountingTests(unittest.TestCase):
                 # The actual offset survives Recorder without actuator limits.
                 state.attributes = {}
             recorded[entity] = [state]
-        old = history.replay(recorded, start, start + 60, str(a.zone), {}, daily_only=True,
+        old = history.replay(recorded, start, start + 240, str(a.zone), {}, daily_only=True,
                              offset_attributes={'min': -10, 'max': 10, 'step': 1})
         a.daily_reference.observe(native_readings(BASE, room=20.), BASE, a.zone)
         a.daily_reference.merge(old.daily_reference)
@@ -159,7 +159,8 @@ class AccountingTests(unittest.TestCase):
         snapshot = restored.daily_reference.snapshot()
         self.assertEqual(snapshot['time'], start)
         self.assertEqual(float(snapshot['readings'][accounting.ROOM1]['state']), 19.5)
-        self.assertEqual([t for t, _ in snapshot['outdoor']], [start + 60, BASE, BASE + 900])
+        self.assertEqual([t for t, _ in snapshot['outdoor']], [start + 240, BASE, BASE + 900])
+        self.assertEqual([point[0] for point in snapshot['curve']], [start + 240])
 
     def test_daily_usage_recorder_fills_only_missing_intervals(self):
         a = accounting.Accounting()

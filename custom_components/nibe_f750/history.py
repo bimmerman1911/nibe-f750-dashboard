@@ -4,6 +4,7 @@ from functools import partial
 from types import SimpleNamespace
 from .accounting import Accounting, published_prices
 from .engine import C1, PRICE, TELEMETRY
+from .native_curve import CURVE_NUMBER
 from .plan_costs import REFERENCE_ENTITIES, day_bounds
 
 
@@ -63,7 +64,7 @@ async def backfill(hass, cutoff, zone, model, now=None, daily_only=False):
     tariffs = (published_prices(hass.states.get(PRICE)) or None) if daily_only else None
     own=[e.entity_id for e in registry.entities.values() if e.platform=='nibe_f750' and e.unique_id in
          ('nibe_f750_forecast','nibe_f750_telemetry')]
-    entities=list(set(TELEMETRY)|set(REFERENCE_ENTITIES)|set(own)|
+    entities=list(set(TELEMETRY)|set(REFERENCE_ENTITIES)|set(own)|{CURVE_NUMBER}|
                   {'sensor.vp_exhaust_air_bt20','sensor.nibe_heating_forecast','sensor.nibe_control_telemetry'})
     recorder=get_instance(hass)
     recorded=await recorder.async_add_executor_job(partial(get_significant_states,hass,

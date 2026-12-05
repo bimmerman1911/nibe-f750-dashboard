@@ -965,7 +965,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       return `<div class="fact cost-fact">
         <div class="label">Estimated cost today</div>
         <dl><div title="Recorded usage so far and the rest of today’s plan"><dt>Smart Control</dt><dd>${amount(costs.smart_sek,costs.smart_partial)}</dd></div>
-        <div title="20°C thermostat with Normal hot water"><dt>Default</dt><dd>${amount(costs.default_sek,costs.default_partial)}</dd></div></dl>
+        <div title="Fixed F750 heating curve, degree-minute control and Normal hot water"><dt>Default</dt><dd>${amount(costs.default_sek,costs.default_partial)}</dd></div></dl>
       </div>`;
     }
 

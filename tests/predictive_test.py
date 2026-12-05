@@ -32,6 +32,21 @@ class ModelTests(unittest.TestCase):
         split = list(load('ventilation').split_slots([first], BASE + 120))
         self.assertEqual([row['outdoor_at'] for row in split], [BASE + 450] * 2)
 
+    def test_default_curve_removes_live_offsets_and_ignores_old_curve_settings(self):
+        from _nibe_test.native_curve import fit_curve
+        samples = []
+        for outdoor in (-6., -3., 0., 3., 6.):
+            for offset in (-10., -4., 0., 4., 8.):
+                samples.append((BASE, outdoor, offset, max(20., 34. - .6 * outdoor + 1.5 * offset), 6.))
+            samples.append((BASE, outdoor, 0., 48. - outdoor, 10.))
+        curve = fit_curve(samples, (BASE, 0., 8., 46., 6.), offset=-1., gain=2.5)
+        self.assertTrue(curve.fitted_weather)
+        self.assertAlmostEqual(curve.slope, .6)
+        self.assertAlmostEqual(curve.offset_gain, 1.5)
+        self.assertAlmostEqual(curve.target(0.), 32.5)
+        self.assertAlmostEqual(curve.target(-5.), 35.5)
+        self.assertEqual(curve.target(45.), 20.)
+
     def test_units_negative_prices_and_dst(self):
         r=[{'start':'2026-10-25T02:00:00+02:00','end':'2026-10-25T02:00:00+01:00','price':-200}]
         result=p.prices(r,'SEK/MWh')
@@ -125,7 +140,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         hass, states, _ = self.make()
         states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
         predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
-        with patch.object(f, 'thermostat_plan', side_effect=RuntimeError('Reference budget expired')):
+        with patch.object(f, 'native_curve_plan', side_effect=RuntimeError('Reference budget expired')):
             result = await predictor.async_update(states, BASE)
         self.assertEqual(result['status'], 'Adaptive schedule')
         self.assertTrue(result['commands'])
@@ -146,18 +161,19 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         midnight_states[engine.ROOM1].state = '19.0'
         reference = costs.DailyReference()
         reference.observe(midnight_states, start, zone)
-        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home', 'default_curve_offset': -2})
         predictor.day_reference = {**reference.snapshot(), 'outdoor': tuple(
             (t, -1.) for t in range(int(start + 900), int(BASE), 900))}
-        with patch.object(f, 'thermostat_plan', wraps=f.thermostat_plan) as thermostat:
+        with patch.object(f, 'native_curve_plan', wraps=f.native_curve_plan) as native_plan:
             result = await predictor.async_update(states, BASE)
         self.assertEqual(result['status'], 'Adaptive schedule')
         self.assertGreater(result['horizon_end'], end)
         self.assertEqual(result['daily_default_cost']['seconds'], end - start)
-        slots, initial, time, *_ = thermostat.call_args.args
+        slots, initial, time, _, _, _, _, curve, *_ = native_plan.call_args.args
         self.assertEqual((slots[0]['start'], slots[-1]['end'], time), (start, end, start))
         self.assertEqual(initial[engine.ROOM1].state, '19.0')
         self.assertNotEqual(initial[engine.ROOM1].state, states[engine.ROOM1].state)
+        self.assertEqual(curve.offset, -2.)
 
     async def test_myuplink_rereport_during_weather_fetch_keeps_the_forecast(self):
         hass, states, calls = self.make()

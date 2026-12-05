@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 from .engine import C1, DHW, ROOM1, ROOM2, fresh, number, offset_levels
 from .offset import ACTUATOR_READINGS, inputs
+from .native_curve import curve_reading
 
-REFERENCE_ROOM_C = 20.
 BT1 = 'sensor.vp_current_outd_temp_bt1'
 THERMAL_READINGS = (ROOM1, ROOM2, 'sensor.vp_hot_water_top_bt7', 'sensor.vp_hot_water_charging_bt6')
 REFERENCE_ENTITIES = (*ACTUATOR_READINGS, *THERMAL_READINGS, DHW,
@@ -75,9 +75,12 @@ class DailyReference:
         self.anchor = None
         self.outdoor = {}
         self.previous = None
+        self.curve = {}
+        self.curve_setting = None
+        self.curve_stable_since = None
 
     def dump(self):
-        return {'day': self.day, 'anchor': self.anchor, 'outdoor': self.outdoor}
+        return {'day': self.day, 'anchor': self.anchor, 'outdoor': self.outdoor, 'curve': self.curve}
 
     def restore(self, saved):
         if isinstance(saved, dict):
@@ -85,8 +88,12 @@ class DailyReference:
             self.anchor = saved.get('anchor')
             # JSON stores weather pairs as lists. Restore the live representation.
             self.outdoor = {key: tuple(point) for key, point in (saved.get('outdoor') or {}).items()}
+            self.curve = {key: tuple(point) for key, point in (saved.get('curve') or {}).items()}
 
     def merge(self, earlier):
+        if self.day is not None:
+            self.curve = {**{key: point for key, point in earlier.curve.items()
+                             if point[0] >= self.day - 3 * 86400}, **self.curve}
         if earlier.day != self.day:
             return
         self.outdoor = {**earlier.outdoor, **self.outdoor}
@@ -97,6 +104,7 @@ class DailyReference:
         start, end = day_bounds(now, zone)
         if self.day != start:
             self.day, self.anchor, self.outdoor = start, None, {}
+            self.curve = {key: point for key, point in self.curve.items() if point[0] >= start - 3 * 86400}
             if self.previous and 0 <= start - self.previous['time'] <= 180 and now - start <= 180:
                 before = restore_readings(self.previous['readings'])
                 if all(fresh(s, start) for s in before.values()):
@@ -105,6 +113,15 @@ class DailyReference:
         outside = number(state.state) if fresh(state, now) else None
         if outside is not None and -55 <= outside <= 50:
             self.outdoor[str(int(now // 900))] = (now, outside)
+        curve = curve_reading(states, now)
+        if curve:
+            setting = (curve[2], curve[4])
+            if setting != self.curve_setting:
+                self.curve_setting, self.curve_stable_since = setting, now
+            elif now - self.curve_stable_since >= 180:
+                self.curve[str(int(now // 300))] = curve
+        else:
+            self.curve_setting = None
         # Save a fresh candidate at the end of the day to cover midnight even
         # if the minute timer runs a few seconds after the boundary.
         if self.anchor and now < end - 180:
@@ -127,4 +144,5 @@ class DailyReference:
     def snapshot(self):
         if not self.anchor:
             return None
-        return {**self.anchor, 'day': self.day, 'outdoor': tuple(sorted(self.outdoor.values(), key=itemgetter(0)))}
+        return {**self.anchor, 'day': self.day, 'outdoor': tuple(sorted(self.outdoor.values(), key=itemgetter(0))),
+                'curve': tuple(self.curve.values())}

@@ -1,4 +1,5 @@
 """Read forecasts/prices through HA integrations; no credentials or pump setters."""
+from dataclasses import asdict
 from datetime import datetime, timedelta
 import logging
 from zoneinfo import ZoneInfo
@@ -6,10 +7,11 @@ from zoneinfo import ZoneInfo
 from homeassistant.util import dt as dt_util
 from .engine import ROOM1, ROOM2, number, fresh, PRICE
 from .predictive import prices, timeline_from_points, weather_points, DEFAULTS, active_compressor_heat
-from .joint import plan as joint_plan, _search as replay_plan, thermostat_plan
+from .joint import plan as joint_plan, _search as replay_plan, native_curve_plan
 from .inline import compare_windows, supports_window, START_GRACE
 from .plan_costs import DailyReference, day_bounds, restore_readings, usage
 from .offset import inputs
+from .native_curve import DEFAULT_OFFSET, curve_reading, fit_curve
 from .dhw import next_deadline
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
@@ -204,8 +206,12 @@ class Predictor:
                     return None
                 ref_states = restore_readings(daily['readings'])
                 initial = inputs(ref_states, start, active_kw)
-                if initial is None:
+                anchor = curve_reading(states, now) or curve_reading(ref_states, start)
+                if initial is None or anchor is None:
                     return None
+                curve = fit_curve(daily.get('curve', ()), anchor,
+                                  offset=self.options.get('default_curve_offset', DEFAULT_OFFSET),
+                                  gain=response.get('offset_gain', 2.5))
                 normal_flow = PRESETS[0][1] if context else flow
                 normal_hz = max_hz
                 if context and self.air_limit:
@@ -219,9 +225,17 @@ class Predictor:
                                    'temporary_heat': NO_HEAT,
                                    'dhw_morning_pending': False, 'dhw_morning_completed': False,
                                    'auxiliary_limit_kw': requested_kw if inline_allowed and can_plan_inline else 0.}
-                reference = thermostat_plan(rows, ref_states, start, reference_model, response, min_hz,
-                                            normal_hz, start, comparison_budget, response.get('emitter'))
-                return {'day': day_start, **usage(reference['steps'], day_start, day_end)}
+                reference_response = dict(response)
+                additional = read_number(states, 'number.vp_start_diff_additional_heat', now)
+                if additional is not None and 0 < additional <= 2500:
+                    reference_response['aux_dm'] = max(-3000., response.get('start_dm', -60.) - additional)
+                reference = native_curve_plan(rows, ref_states, start, reference_model, reference_response,
+                                              min_hz, normal_hz, curve, comparison_budget, response.get('emitter'))
+                steps = reference['steps']
+                kwh = sum((step['compressor_kw'] + step['inline_kw']) * (step['end'] - step['start']) / 3600.
+                          for step in steps)
+                return {'day': day_start, **usage(steps, day_start, day_end), 'kwh': kwh, 'curve': asdict(curve),
+                        'end_rooms_c': [steps[-1]['room1'], steps[-1]['room2']], 'end_tank_c': steps[-1]['water']}
 
             def evaluate():
                 planned_slots, upper_hz = slots, max_hz

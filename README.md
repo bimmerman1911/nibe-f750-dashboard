@@ -23,11 +23,13 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
-## Estimated cost today — v0.47.0
+## Estimated cost today — v0.48.0
 
 The Smart Control card shows estimated compressor and inline-heater electricity costs for the current local day. **Smart Control** adds the recorded cost since midnight to the cost of the current plan through the next midnight.
 
-**Default** simulates a fixed 20°C thermostat with Normal hot water, starting from the midnight readings and using the same electricity prices. It uses recorded outdoor temperatures for elapsed hours and the local weather forecast for the rest of the day. Home Assistant Recorder can recover missing starting readings and fill gaps in the recorded electricity history. Amounts with missing coverage are marked **Partial**.
+**Default** simulates the F750 on a fixed heating curve with Normal hot water. It learns the curve from the recorded C1 supply target, outdoor temperature and offset. The reference offset defaults to **0** and can be set independently in integration options. The supply target follows the weather, and the degree-minute balance drives simulated compressor operation.
+
+The simulation starts from the midnight readings and uses the same electricity prices. It uses recorded outdoor temperatures for elapsed hours and the local forecast for the rest of the day. Home Assistant Recorder can recover missing starting readings and fill gaps in the recorded electricity history. Amounts with missing coverage are marked **Partial**. Diagnostics include the estimated curve, electricity use and end-of-day temperatures.
 
 ## Plan journal — v0.46.4
 
@@ -282,7 +284,7 @@ No dedicated F750 meter is assumed. Electrical power uses the owner's compressor
 
 The light, portrait-friendly combined circuit diagram includes positional temperatures, operation animations, Q/P, estimated COP and shower minutes.
 
-Prices & schedule spans the past 12 hours and next 12 hours, with 15-minute power estimates and orange predicted inline-heater markers. The separate weekly area compares recorded estimated cost against a modelled ordinary 20°C thermostat with Normal DHW. Future days and unavailable history remain blank. Recorded predictions stay as issued.
+Prices & schedule spans the past 12 hours and next 12 hours, with 15-minute power estimates and orange predicted inline-heater markers. The daily cost card compares Smart Control with the fixed heating curve through midnight. Recorded predictions stay as issued.
 
 - [Electricity history and comparison basis](docs/electricity-history.md)
 - [Sensor discovery](docs/discovery.md) and [manual-based schematic](docs/schematic.md)
