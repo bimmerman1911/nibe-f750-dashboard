@@ -298,6 +298,51 @@ def equivalent(candidate, baseline):
             and tail['water'] >= normal['water'] - .5)
 
 
+def preset_performance(source, context, model, now, min_hz, mode, cap, observations, *, fallback=False):
+    """Use the same fan preset and heat-pump performance in both simulations."""
+    if not source:
+        return [], []
+    percent, flow = PRESETS[mode]
+    if cap is None or cap < min_hz:
+        if not fallback:
+            return None, []
+        active_flow = PRESETS[context['active_mode']][1]
+        cap = max(min_hz, context['actual_max_hz'] * min(1., flow / active_flow))
+    inlet = context['inlet']
+    reference_flow = model.get('building_heat_loss', {}).get('reference_airflow_m3h')
+    inlet_offset = 0.
+    if reference_flow is None:
+        # A model without a normalised HLC contains its historical ventilation.
+        known_flows = [row['flow'] for row in context['capacity_samples']]
+        reference_flow = median(known_flows) if known_flows else NORMAL_FLOW
+        inlet_offset = inlet - context['room']
+    fan_max_kw = context['options'].get('ventilation_fan_power_w', 140.) / 1000.
+    rows, fits = [], []
+    for slot in source:
+        supply = max(24., min(55., context['supply'] + .8 * (context['outside'] - slot['outdoor'])))
+        fit = profile(observations, mode, slot['outdoor'], supply, inlet, now)
+        heating = fit['recovery_per_hz']
+        duty = 1.
+        if heating is not None:
+            duty = max(.45, 1. - fit['defrost'])
+            electrical_per_hz = .0161 + .000208 * (supply + 1.5 - 45.)
+            output = (heating + electrical_per_hz) * cap * duty
+        else:
+            output = slot['sustained_heat_kw'] * cap / context['actual_max_hz']
+        row = {**slot, 'ventilation_mode': mode, 'ventilation_airflow_m3h': flow,
+               'ventilation_fan_kw': .025 + max(0., fan_max_kw - .025) * (percent / 100.)**3,
+               'ventilation_loss_delta': AIR_HEAT * (flow - reference_flow),
+               'ventilation_inlet_offset': inlet_offset, 'ventilation_max_hz': cap,
+               'ventilation_duty': duty, 'sustained_heat_kw': max(.1, output),
+               'capacity_source': 'Observed ventilation performance' if heating is not None else slot['capacity_source']}
+        if fit['dhw_per_hz'] is not None:
+            electrical_per_hz = .0161 + .000208 * (model.get('dhw_supply_c', 55.) - 45.)
+            row['ventilation_dhw_heat_kw'] = (fit['dhw_per_hz'] + electrical_per_hz) * model['frequency_reference_hz']
+        rows.append(row)
+        fits.append(fit)
+    return rows, fits
+
+
 def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate, budget):
     """Simulate complete preset sequences and retain a small, diverse set of continuations."""
     active = context['active_mode']
@@ -307,17 +352,7 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
     horizon = slots[-1]['end']
     starts = [start + i * PERIOD for i in range(max(0, int((horizon - start + 1e-6) // PERIOD)))]
     end = start + PERIOD
-    inlet = context['inlet']
     building = model.get('building_heat_loss', {})
-    reference_flow = building.get('reference_airflow_m3h')
-    inlet_offset = 0.
-    if reference_flow is None:
-        # A model without a normalised HLC contains its historical ventilation.
-        known_flows = [row['flow'] for row in context['capacity_samples']]
-        reference_flow = median(known_flows) if known_flows else NORMAL_FLOW
-        inlet_offset = inlet - context['room']
-    fan_max_kw = context['options'].get('ventilation_fan_power_w', 140.) / 1000
-    reference_hz = model['frequency_reference_hz']
     assessment = {'mode': 0, 'active_mode': active, 'start': start, 'end': end,
                   'native_expires_at': native_until if active and native_until else None,
                   'committable': False, 'candidates': []}
@@ -328,38 +363,8 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
         observed[int(run.mode)].append(run)
 
     def preset_slots(idx, source, *, fallback=False):
-        if not source:
-            return [], []
-        percent, flow = PRESETS[idx]
-        cap = caps[idx]
-        if cap is None or cap < min_hz:
-            if not fallback:
-                return None, []
-            cap = max(min_hz, context['actual_max_hz'] * min(1., flow / PRESETS[active][1]))
-        rows, fits = [], []
-        for slot in source:
-            supply = max(24., min(55., context['supply'] + .8 * (context['outside'] - slot['outdoor'])))
-            fit = profile(observed[idx], idx, slot['outdoor'], supply, inlet, now)
-            heating = fit['recovery_per_hz']
-            duty = 1.
-            if heating is not None:
-                duty = max(.45, 1. - fit['defrost'])
-                electrical_per_hz = .0161 + .000208 * (supply + 1.5 - 45)
-                output = (heating + electrical_per_hz) * cap * duty
-            else:
-                output = slot['sustained_heat_kw'] * cap / context['actual_max_hz']
-            row = {**slot, 'ventilation_mode': idx, 'ventilation_airflow_m3h': flow,
-                   'ventilation_fan_kw': .025 + max(0., fan_max_kw - .025) * (percent / 100)**3,
-                   'ventilation_loss_delta': AIR_HEAT * (flow - reference_flow),
-                   'ventilation_inlet_offset': inlet_offset, 'ventilation_max_hz': cap,
-                   'ventilation_duty': duty, 'sustained_heat_kw': max(.1, output),
-                   'capacity_source': 'Observed ventilation performance' if heating is not None else slot['capacity_source']}
-            if fit['dhw_per_hz'] is not None:
-                electrical_per_hz = .0161 + .000208 * (model.get('dhw_supply_c', 55.) - 45)
-                row['ventilation_dhw_heat_kw'] = (fit['dhw_per_hz'] + electrical_per_hz) * reference_hz
-            rows.append(row)
-            fits.append(fit)
-        return rows, fits
+        return preset_performance(source, context, model, now, min_hz, idx, caps[idx], observed[idx],
+                                  fallback=fallback)
 
     head = [s for s in original if s['start'] < start]
     head_slots, _ = preset_slots(active, [s for s in head if s['start'] < native_until], fallback=True)
@@ -444,7 +449,7 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
             cost = 0.
             for row in variants[depth][idx]:
                 lift = max(0., context['room'] - row['outdoor'])
-                loss = base_loss * lift + row['ventilation_loss_delta'] * (lift + inlet_offset)
+                loss = base_loss * lift + row['ventilation_loss_delta'] * (lift + row['ventilation_inlet_offset'])
                 load = max(0., loss - model.get('internal_gain_kw', 0.))
                 capacity = row['sustained_heat_kw']
                 power = .015 * row['ventilation_max_hz'] * row['ventilation_duty']

@@ -12,12 +12,14 @@ from .inline import compare_windows, supports_window, START_GRACE
 from .plan_costs import DailyReference, day_bounds, reserve_at, restore_readings, usage
 from .offset import inputs
 from .native_curve import DEFAULT_OFFSET, curve_reading, fit_curve
+from .native_supply import fit_supply_response
 from .dhw import next_deadline
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
 from .air_limit import airflow
 from .local_weather import anchor_smhi, correct_outdoor
-from .ventilation import INLET, PRESETS, apply_coasting, plan_slots as ventilation_slots, read_number
+from .ventilation import (INLET, PRESETS, apply_coasting, plan_slots as ventilation_slots,
+                          preset_performance, read_number)
 from .cop_map import fit_cop_map
 from .space_heat import compressor_kw
 from .temporary_heat import NO_HEAT
@@ -183,6 +185,13 @@ class Predictor:
                 first.observe(states, now, zone)
                 daily = first.snapshot()
 
+            def preset_limit(_mode, volume):
+                if self.air_limit:
+                    estimate = self.air_limit.estimate(states, now, model['frequency_reference_hz'], min_hz,
+                                                       flow_override=volume)
+                    return estimate['effective_max_hz']
+                return max_hz
+
             def default_cost(context):
                 if not daily:
                     return None
@@ -215,11 +224,12 @@ class Predictor:
                                   gain=response.get('offset_gain', 2.5))
                 normal_flow = PRESETS[0][1] if context else flow
                 normal_hz = max_hz
-                if context and self.air_limit:
-                    estimate = self.air_limit.estimate(states, now, model['frequency_reference_hz'], min_hz,
-                                                       flow_override=normal_flow)
-                    normal_hz = max(min_hz, estimate['effective_max_hz'] or max_hz)
-                prepare_capacity(rows, normal_flow, normal_hz)
+                prepare_capacity(rows, flow, max_hz)
+                if context:
+                    observed = [run for run in context['runs'] if run.mode == 0]
+                    rows, _ = preset_performance(rows, context, model, now, min_hz, 0,
+                                                 preset_limit(0, normal_flow), observed, fallback=True)
+                    normal_hz = rows[0]['ventilation_max_hz']
                 reference_model = {**model, '_space_heat_flow': round(normal_flow, 1) if normal_flow else None,
                                    'building_heat_loss': {k: v for k, v in building.items() if k != 'stored_heat_kw'},
                                    'initial_heat_kw': initial['heat'], 'active_compressor_heat_kw': active_kw,
@@ -230,8 +240,10 @@ class Predictor:
                 additional = read_number(states, 'number.vp_start_diff_additional_heat', now)
                 if additional is not None and 0 < additional <= 2500:
                     reference_response['aux_dm'] = max(-3000., response.get('start_dm', -60.) - additional)
+                supply_response = fit_supply_response(daily.get('supply_windows', ()))
                 reference = native_curve_plan(rows, ref_states, start, reference_model, reference_response,
-                                              min_hz, normal_hz, curve, comparison_budget, response.get('emitter'))
+                                              min_hz, normal_hz, curve, comparison_budget, response.get('emitter'),
+                                              supply_response=supply_response)
                 steps = reference['steps']
                 kwh = sum((step['compressor_kw'] + step['inline_kw']) * (step['end'] - step['start']) / 3600.
                           for step in steps)
@@ -246,11 +258,14 @@ class Predictor:
                     'building_kwh_per_c': reference_model['thermal_capacity_kwh_per_k'],
                     'tank_kwh_per_c': reference_model['tank_capacity_kwh_per_k'],
                     'space_cop': reference['planning']['terminal_space_cop'],
-                    'tank_cop': max(1., reference_model['dhw_heat_kw'] * dhw_fraction / max(.1, dhw_power)),
+                    'tank_cop': max(1., rows[-1].get('ventilation_dhw_heat_kw', reference_model['dhw_heat_kw'])
+                                    * dhw_fraction / max(.1, dhw_power)),
                 }
                 return {'day': day_start, **usage(steps, day_start, day_end), 'kwh': kwh, 'curve': asdict(curve),
                         'end_rooms_c': [steps[-1]['room1'], steps[-1]['room2']], 'end_tank_c': steps[-1]['water'],
-                        'reserve': reserve_at(steps, day_end), 'recovery': recovery}
+                        'reserve': reserve_at(steps, day_end), 'recovery': recovery,
+                        'capacity_sources': sorted({row['capacity_source'] for row in rows}),
+                        'supply_response': asdict(supply_response)}
 
             def evaluate():
                 planned_slots, upper_hz = slots, max_hz
@@ -278,26 +293,23 @@ class Predictor:
                         'supported_hz_by_airflow': {str(v): t.bands for v, t in tables.items()},
                         'local_hz_by_airflow': {str(v): t.local_bands for v, t in tables.items() if t.local_bands},
                         'steady_hz_by_airflow': {str(v): t.steady_bands for v, t in tables.items() if t.steady_bands}}
-                try:
-                    daily_estimate = default_cost(context)
-                except Exception:
-                    daily_estimate = None
-                    _LOGGER.debug('Daily Default cost unavailable', exc_info=True)
+                ventilation_context = None
                 if context and measured is not None:
-                    upper = model['frequency_reference_hz']
-                    def preset_limit(idx, volume):
-                        if self.air_limit:
-                            estimate = self.air_limit.estimate(states, now, upper, min_hz, flow_override=volume)
-                            return estimate['effective_max_hz']
-                        return max_hz
-                    def compare(rows, comparison_budget):
-                        return replay_plan(rows, states, now, model, response, min_hz, upper,
-                                           self.command_not_before, comparison_budget, response.get('emitter'),
-                                           width=1, strategy='flex')
                     inlet_known = inlet is not None and 8 <= inlet <= 35
                     ventilation_context = {**context, 'inlet': inlet if inlet_known else room,
                         'compare_presets': inlet_known, 'room': room, 'outside': measured,
                         'supply': current_supply or 35., 'actual_max_hz': max_hz, 'capacity_samples': samples}
+                try:
+                    daily_estimate = default_cost(ventilation_context)
+                except Exception:
+                    daily_estimate = None
+                    _LOGGER.debug('Daily Default cost unavailable', exc_info=True)
+                if ventilation_context:
+                    upper = model['frequency_reference_hz']
+                    def compare(rows, comparison_budget):
+                        return replay_plan(rows, states, now, model, response, min_hz, upper,
+                                           self.command_not_before, comparison_budget, response.get('emitter'),
+                                           width=1, strategy='flex')
                     try:
                         planned_slots, ventilation, minimum_slots = ventilation_slots(
                             slots, ventilation_context, now, self.command_not_before, model, min_hz,

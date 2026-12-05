@@ -2,6 +2,7 @@
 import asyncio
 from datetime import datetime, timezone, timedelta
 from dataclasses import replace
+from math import expm1
 import unittest
 import sys
 from types import ModuleType
@@ -46,6 +47,28 @@ class ModelTests(unittest.TestCase):
         self.assertAlmostEqual(curve.target(0.), 32.5)
         self.assertAlmostEqual(curve.target(-5.), 35.5)
         self.assertEqual(curve.target(45.), 20.)
+
+    def test_default_supply_response_learns_separate_heating_and_cooling_rates(self):
+        from joint_scenarios_test import readings
+        from _nibe_test.native_supply import SupplyHistory, fit_supply_response
+        history = SupplyHistory()
+        for i, hz in enumerate((28, 35, 40, 52, 61, 70, 80, 90, 0, 0, 0, 0, 0)):
+            mode = 'Heating' if hz else 'Hot water' if i % 2 else 'Off'
+            lag = 1.5 if hz else 2.5
+            start = BASE + 900 * i
+            room, supply = 20., 29. + i % 3
+            for minute in range(11):
+                now = start + minute * 60.
+                states = readings(now, room=room, mode=mode)
+                states[engine.SUPPLY].state = str(supply + (room + .2 * hz - supply) * -expm1(-minute / 60. / lag))
+                states['sensor.vp_current_compressor_frequency'].state = str(hz or 70.)
+                history.observe(states, now)
+        result = fit_supply_response(history.windows.values())
+        self.assertEqual((result.heating_windows, result.cooling_windows), (8, 5))
+        self.assertAlmostEqual(result.degrees_per_hz, .2)
+        self.assertEqual(result.heating_hours, 1.5)
+        self.assertEqual(result.cooling_hours, 2.5)
+        self.assertIsNone(fit_supply_response([]).degrees_per_hz)
 
     def test_units_negative_prices_and_dst(self):
         r=[{'start':'2026-10-25T02:00:00+02:00','end':'2026-10-25T02:00:00+01:00','price':-200}]
@@ -183,6 +206,28 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(initial[engine.ROOM1].state, '19.0')
         self.assertNotEqual(initial[engine.ROOM1].state, states[engine.ROOM1].state)
         self.assertEqual(curve.offset, -2.)
+
+    async def test_daily_default_uses_the_same_normal_fan_performance_as_smart_control(self):
+        hass, states, _ = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
+        states['sensor.vp_exhaust_air_bt20'] = SimpleNamespace(
+            state='20', attributes={'unit_of_measurement': '°C'},
+            last_reported=datetime.fromtimestamp(BASE, timezone.utc))
+        fan = load('ventilation')
+        normal_runs = [fan.Run(BASE - 600. * i, 0, 0., 35., 20., 171.9, .034, .024, .15)
+                       for i in range(1, 5)]
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        predictor.ventilation = {'runs': normal_runs, 'active_mode': 0, 'until': 0., 'options': {}}
+        with patch.object(f, 'native_curve_plan', wraps=f.native_curve_plan) as default, \
+                patch.object(f, 'replay_plan', wraps=f.replay_plan) as smart:
+            result = await predictor.async_update(states, BASE)
+        self.assertEqual(result['status'], 'Adaptive schedule')
+        default_slot = default.call_args.args[0][0]
+        smart_slot = next(call.args[0][0] for call in smart.call_args_list
+                          if call.kwargs.get('strategy') == 'flex' and call.args[0][0]['ventilation_mode'] == 0)
+        self.assertEqual(result['daily_default_cost']['capacity_sources'], ['Observed ventilation performance'])
+        for key in ('sustained_heat_kw', 'ventilation_max_hz', 'ventilation_duty', 'ventilation_dhw_heat_kw'):
+            self.assertAlmostEqual(default_slot[key], smart_slot[key])
 
     async def test_myuplink_rereport_during_weather_fetch_keeps_the_forecast(self):
         hass, states, calls = self.make()

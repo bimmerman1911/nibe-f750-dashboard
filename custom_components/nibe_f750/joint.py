@@ -381,14 +381,16 @@ def improve_dispatch(incumbent, results, slots, states, now, model, response, mi
     return winner, diagnostics
 
 
-def native_curve_plan(slots, states, now, model, response, min_hz, max_hz, curve, budget, emitter):
+def native_curve_plan(slots, states, now, model, response, min_hz, max_hz, curve, budget, emitter,
+                      *, supply_response=None):
     """Replay the native degree-minute controller with a fixed heating curve."""
     return _search(slots, states, now, model, response, min_hz, max_hz, now,
-                   budget, emitter, width=1, strategy=curve)
+                   budget, emitter, width=1, strategy=curve, supply_response=supply_response)
 
 
 def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
-         command_not_before=None, budget=None, emitter=None, width=18, strategy=None, incumbent=None):
+         command_not_before=None, budget=None, emitter=None, width=18, strategy=None, incumbent=None,
+         supply_response=None):
     m={**DEFAULTS,**(model or {})};response=response or {}
     native_reference = isinstance(strategy, HeatingCurve)
     tables = m.pop('_space_heat_tables', {})
@@ -790,9 +792,16 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             q=compressor+extra
                             dm=primary_degree_minutes_step(dm,supply,required,h)
                             ambient = r + sum(extra_warmth) / 2
-                            equilibrium=ambient+q/conductance
-                            supply=max(15.,min(80.,supply+(equilibrium-supply)*(1-math.exp(-h/.5))))
                             hz=reference_hz*fraction if dhw else hz_limit*compressor/chunk_cap
+                            equilibrium = ambient + q / conductance
+                            supply_lag = .5
+                            if supply_response is not None:
+                                if compressor > 0 and supply_response.heating_hours is not None:
+                                    supply_lag = supply_response.heating_hours
+                                    equilibrium = ambient + hz * supply_response.degrees_per_hz + extra / conductance
+                                elif q == 0 and supply_response.cooling_hours is not None:
+                                    supply_lag = supply_response.cooling_hours
+                            supply=max(15.,min(80.,supply+(equilibrium-supply)*(1-math.exp(-h/supply_lag))))
                             bt12=m.get('dhw_supply_c',55.) if dhw else supply+1.5
                             power=compressor_kw(hz,bt12) if dhw else 0.
                             production=0.

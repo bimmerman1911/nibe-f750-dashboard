@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from .engine import C1, DHW, ROOM1, ROOM2, fresh, number, offset_levels
 from .offset import ACTUATOR_READINGS, inputs
 from .native_curve import curve_reading
+from .native_supply import SupplyHistory
 
 BT1 = 'sensor.vp_current_outd_temp_bt1'
 THERMAL_READINGS = (ROOM1, ROOM2, 'sensor.vp_hot_water_top_bt7', 'sensor.vp_hot_water_charging_bt6')
@@ -99,9 +100,11 @@ class DailyReference:
         self.curve = {}
         self.curve_setting = None
         self.curve_stable_since = None
+        self.supply = SupplyHistory()
 
     def dump(self):
-        return {'day': self.day, 'anchor': self.anchor, 'outdoor': self.outdoor, 'curve': self.curve}
+        return {'day': self.day, 'anchor': self.anchor, 'outdoor': self.outdoor, 'curve': self.curve,
+                'supply_windows': self.supply.windows}
 
     def restore(self, saved):
         if isinstance(saved, dict):
@@ -110,11 +113,14 @@ class DailyReference:
             # JSON stores weather pairs as lists. Restore the live representation.
             self.outdoor = {key: tuple(point) for key, point in (saved.get('outdoor') or {}).items()}
             self.curve = {key: tuple(point) for key, point in (saved.get('curve') or {}).items()}
+            self.supply.windows = {key: tuple(row) for key, row in (saved.get('supply_windows') or {}).items()}
 
     def merge(self, earlier):
         if self.day is not None:
             self.curve = {**{key: point for key, point in earlier.curve.items()
                              if point[0] >= self.day - 3 * 86400}, **self.curve}
+            self.supply.windows = {**{key: row for key, row in earlier.supply.windows.items()
+                                      if row[0] >= self.day - 3 * 86400}, **self.supply.windows}
         if earlier.day != self.day:
             return
         self.outdoor = {**earlier.outdoor, **self.outdoor}
@@ -126,6 +132,7 @@ class DailyReference:
         if self.day != start:
             self.day, self.anchor, self.outdoor = start, None, {}
             self.curve = {key: point for key, point in self.curve.items() if point[0] >= start - 3 * 86400}
+            self.supply.windows = {key: row for key, row in self.supply.windows.items() if row[0] >= start - 3 * 86400}
             if self.previous and 0 <= start - self.previous['time'] <= 180 and now - start <= 180:
                 before = restore_readings(self.previous['readings'])
                 if all(fresh(s, start) for s in before.values()):
@@ -134,6 +141,7 @@ class DailyReference:
         outside = number(state.state) if fresh(state, now) else None
         if outside is not None and -55 <= outside <= 50:
             self.outdoor[str(int(now // 900))] = (now, outside)
+        self.supply.observe(states, now)
         curve = curve_reading(states, now)
         if curve:
             setting = (curve[2], curve[4])
@@ -166,4 +174,4 @@ class DailyReference:
         if not self.anchor:
             return None
         return {**self.anchor, 'day': self.day, 'outdoor': tuple(sorted(self.outdoor.values(), key=itemgetter(0))),
-                'curve': tuple(self.curve.values())}
+                'curve': tuple(self.curve.values()), 'supply_windows': tuple(self.supply.windows.values())}

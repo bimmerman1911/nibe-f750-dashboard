@@ -8,6 +8,7 @@ from adaptive_test import states_at
 
 joint=load('joint')
 from _nibe_test.native_curve import HeatingCurve
+from _nibe_test.native_supply import SupplyResponse
 work=load('work')
 NOW=datetime.fromisoformat('2026-11-09T12:00:00+01:00').timestamp()
 MODEL={'room_min_c':18.,'dhw_draw_kw':0.,'dhw_profile':[0.]*24,
@@ -68,6 +69,24 @@ class JointScenarios(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             joint.native_curve_plan(slots, states, NOW, MODEL, {}, 20., 84.,
                                     curve, work.PlanningBudget(0.), None)
+
+    def test_native_reference_uses_measured_cooling_rate_during_hot_water(self):
+        states = readings(room=20., tank=35., mode='Hot water')
+        states[engine.SUPPLY].state = '34'
+        slots = timeline(count=1)
+        curve = HeatingCurve(0., 34., .6, 1.6, 30, 6., True)
+
+        def replay(supply_response=None):
+            plan = joint.native_curve_plan(slots, states, NOW, MODEL, {}, 20., 84., curve, None, None,
+                                           supply_response=supply_response)
+            return plan['steps'][0]
+
+        prior = replay()
+        learned = replay(SupplyResponse(cooling_hours=2.5))
+        self.assertEqual(learned['action'], 'dhw')
+        self.assertGreater(learned['supply'], prior['supply'])
+        self.assertGreater(learned['degree_minutes'], prior['degree_minutes'])
+        self.assertAlmostEqual(learned['water'], prior['water'])
 
     def test_price_flexibility_uses_allowed_minimum_and_future_prices(self):
         slots=timeline()

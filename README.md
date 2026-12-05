@@ -23,11 +23,15 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
-## Estimated cost today — v0.49.0
+## Estimated cost today — v0.50.0
 
 The Smart Control card shows estimated compressor and inline-heater electricity costs for the current local day. **Smart Control** adds the recorded cost since midnight to the cost of the current plan through the next midnight.
 
 **Default** simulates the F750 on a fixed heating curve with Normal hot water. It learns the curve from the recorded C1 supply target, outdoor temperature and offset. The reference offset defaults to **0** and can be set independently in integration options. The supply target follows the weather, and the degree-minute balance drives simulated compressor operation.
+
+Default learns from BT61 how the heating supply warms at different compressor speeds and how quickly it cools while space heating is off or paused for hot water. It uses recent Recorder history and live readings with stable curve offsets, excluding defrost and resistance heating. Diagnostics report the fitted response and the number of qualifying observation windows. Until sufficient readings are available, the simulation uses its initial supply response.
+
+Default uses the same learned compressor capacity, defrost and hot-water performance as Smart Control at the Normal fan speed.
 
 The simulation starts from the midnight readings and uses the same electricity prices. It uses recorded outdoor temperatures for elapsed hours and the local forecast for the rest of the day. Home Assistant Recorder can recover missing starting readings and fill gaps in the recorded electricity history. Amounts with missing coverage are marked **Partial**. Diagnostics include the estimated curve, electricity use and end-of-day temperatures.
 
