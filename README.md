@@ -23,13 +23,15 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
-## Estimated cost today — v0.48.0
+## Estimated cost today — v0.49.0
 
 The Smart Control card shows estimated compressor and inline-heater electricity costs for the current local day. **Smart Control** adds the recorded cost since midnight to the cost of the current plan through the next midnight.
 
 **Default** simulates the F750 on a fixed heating curve with Normal hot water. It learns the curve from the recorded C1 supply target, outdoor temperature and offset. The reference offset defaults to **0** and can be set independently in integration options. The supply target follows the weather, and the degree-minute balance drives simulated compressor operation.
 
 The simulation starts from the midnight readings and uses the same electricity prices. It uses recorded outdoor temperatures for elapsed hours and the local forecast for the rest of the day. Home Assistant Recorder can recover missing starting readings and fill gaps in the recorded electricity history. Amounts with missing coverage are marked **Partial**. Diagnostics include the estimated curve, electricity use and end-of-day temperatures.
+
+When both scenarios cover the full day, the comparison adjusts **Default** to finish with the same stored heat as Smart Control. The adjustment values the difference in building heat, heat still reaching the rooms and hot-water reserve using the model's recovery efficiencies and today's average electricity price. When Smart Control finishes with less stored heat, the adjustment lowers Default. When it finishes with more, the adjustment raises Default. Smart Control continues to show recorded usage plus the forecast for the rest of the day.
 
 ## Plan journal — v0.46.4
 

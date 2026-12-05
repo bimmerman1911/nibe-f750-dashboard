@@ -962,10 +962,13 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const formatter=new Intl.NumberFormat(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
       const amount=(value,partial)=>Number.isFinite(value)
         ?`${formatter.format(value)} kr${partial?'<small>Partial</small>':''}`:'—';
+      const defaultBasis=Number.isFinite(costs.default_reserve_adjustment_sek)
+        ?'Fixed F750 heating curve and Normal hot water. Adjusted to match Smart Control’s stored heat at midnight.'
+        :'Fixed F750 heating curve, degree-minute control and Normal hot water';
       return `<div class="fact cost-fact">
         <div class="label">Estimated cost today</div>
         <dl><div title="Recorded usage so far and the rest of today’s plan"><dt>Smart Control</dt><dd>${amount(costs.smart_sek,costs.smart_partial)}</dd></div>
-        <div title="Fixed F750 heating curve, degree-minute control and Normal hot water"><dt>Default</dt><dd>${amount(costs.default_sek,costs.default_partial)}</dd></div></dl>
+        <div title="${defaultBasis}"><dt>Default</dt><dd>${amount(costs.default_sek,costs.default_partial)}</dd></div></dl>
       </div>`;
     }
 

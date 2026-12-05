@@ -1,5 +1,6 @@
 """Electricity estimates for one local calendar day."""
 from datetime import datetime, timedelta, timezone
+from math import isfinite
 from operator import itemgetter
 from types import SimpleNamespace
 
@@ -35,9 +36,29 @@ def usage(steps, start, end):
 
 
 def power_rows(steps):
-    """Keep the chosen inline replay's electricity, including compressor changes."""
+    """Keep the chosen inline replay's electricity and midnight reserve."""
     return [{key: step[key] for key in ('start', 'end', 'price', 'compressor_kw', 'inline_kw')}
+            | ({'reserve': step['reserve']} if 'reserve' in step else {})
             for step in steps if all(key in step for key in ('start', 'end', 'price', 'compressor_kw', 'inline_kw'))]
+
+
+def reserve_at(steps, midnight):
+    return next((step.get('reserve') for step in steps if step['end'] == midnight), None)
+
+
+def reserve_adjustment(reference, smart):
+    """Value the heat Default would need to finish with Smart's reserve."""
+    original, rates = reference.get('reserve'), reference.get('recovery')
+    if not (original and rates and smart):
+        return None
+    try:
+        space = ((smart['building_c'] - original['building_c']) * rates['building_kwh_per_c']
+                 + smart['in_transit_kwh'] - original['in_transit_kwh'])
+        water = (smart['tank_c'] - original['tank_c']) * rates['tank_kwh_per_c']
+        cost = rates['price'] * (space / rates['space_cop'] + water / rates['tank_cop'])
+    except (KeyError, TypeError, ZeroDivisionError):
+        return None
+    return cost if isfinite(cost) else None
 
 
 def merge_usage(live, recovered):

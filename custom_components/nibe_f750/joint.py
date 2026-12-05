@@ -24,6 +24,7 @@ from .economics import Recovery, plan_limits, recovery_limits, room_heat_shortfa
 from .space_heat import compressor_kw, space_heating_estimate
 from .dispatch import HeatSchedule, dispatch, transfers as dispatch_transfers
 from .native_curve import HeatingCurve
+from .plan_costs import day_bounds
 
 COMMAND_SECONDS=960.
 
@@ -504,6 +505,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     profile=m.get('dhw_profile',[m['dhw_draw_kw']]*24)
     if len(profile)!=24 or any(not math.isfinite(v) or v<0 for v in profile):raise ValueError('Invalid hourly DHW profile')
     zone=ZoneInfo(m.get('timezone','Europe/Stockholm'))
+    _, midnight = day_bounds(now, zone)
     end=slots[-1]['end']
     earliest=max(now,command_not_before or now)
     # A future gate is observed on the next minute tick; plan conservatively.
@@ -527,7 +529,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     water_heat_price = tail_price/max(1.5,reference_heat/max(.1, reference_power))
     reference_heat, reference_power, _ = space_heating_estimate(
         reference_speed, 38., reference_heat, last_slot, efficiency_table(last_slot))
-    heat_price=tail_price/max(1.5,reference_heat/max(.1, reference_power))
+    recovery_space_cop = max(1.5, reference_heat / max(.1, reference_power))
+    heat_price = tail_price / recovery_space_cop
     def heat_in_transit(n):
         load=max(0,heat_loss(slots[-1],n.room)-m.get('internal_gain_kw',0.))
         return max(0,n.stored-load)*m.get('heating_lag_hours',0.)
@@ -861,6 +864,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             'compressor_kw':(energy-extra_energy)/dt,'inline_kw':extra_energy/dt,
                             'hz':hz,'degree_minutes':dm,'required_supply':required,
                             'supply':supply})
+                        if chunk['end'] == midnight:
+                            pieces[-1]['reserve'] = {'building_c': r, 'tank_c': w,
+                                                     'in_transit_kwh': stored * m['heating_lag_hours']}
                     if dispatch_target and not holding:
                         dispatch_error += abs(sum(q['space_heat_kwh'] for q in pieces)-dispatch_target[0]*(stop-cursor)/3600.)
                     if not holding and strategy!='previous' and mode=='Normal' and reserve['dhw']=='Economy' and not any(q['action']=='dhw' for q in pieces):
@@ -934,6 +940,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             'inline_kw':sum(q['inline_kw']*(q['end']-q['start']) for q in matches)/duration,
             'activity':[{'start':a,'end':b,'action':mode,'inline_kw':kw} for q in matches for a,b,mode,kw in q['activity']],
             'action':'dhw' if any(q['action']=='dhw' for q in matches) else 'heat' if any(q['action']=='heat' for q in matches) else 'off'})
+        if 'reserve' in last:
+            output[-1]['reserve'] = last['reserve']
     space = {key:sum(q[key] for q in output) for key in efficiency_keys}
     space['cop'] = space['space_heat_kwh']/space['space_electric_kwh'] if space['space_electric_kwh'] else None
     space['part_load_minutes'] = space['space_heating_minutes'] - space['space_high_minutes']
@@ -966,7 +974,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 'secondary':{'offset':C2,'target':'sensor.vp_calculated_supply_climate_system_2','role':'mixing-valve target; indirect load on primary circuit'}},
             'search_limited':limited,'comfort_margin_c':uncertainty,'known_hours':(end-now)/3600,'frequency_limit':m.get('air_limit'),'available_compressor_heat_kw':cap,'frequency_reference_hz':reference_hz,'short_horizon':end-now<21600,
             'native_tank_goal_limited':native_goal_limited,'requested_tank_target_c':requested_tank_target,'terminal_heat_value_sek_per_kwh':heat_price,
-            'terminal_water_heat_value_sek_per_kwh': water_heat_price,
+            'terminal_water_heat_value_sek_per_kwh': water_heat_price, 'terminal_space_cop': recovery_space_cop,
             'heat_basis':building.get('capacity_source', building.get('source')) if validated or building.get('sustained_heat_kw') is not None else 'Frequency-based nominal heat; not metered',
             'building_heat_loss':building, 'space_heat':space,
             'available_building_heat_kw':native_capacity(slots[0])*heat_ratio(slots[0])},

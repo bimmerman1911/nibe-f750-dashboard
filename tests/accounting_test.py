@@ -9,6 +9,7 @@ from adaptive_test import states_at
 
 accounting=load('accounting')
 history=load('history')
+plan_costs=load('plan_costs')
 BASE=datetime(2026,11,4,11,0,tzinfo=timezone.utc).timestamp() # Wed noon Stockholm
 
 def readings(t,kw_inline=1.,tariff=2.):
@@ -131,6 +132,44 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual(cost['default_sek'], 18.)
         self.assertTrue(cost['default_partial'])
         self.assertIsNone(a.daily_cost(end, forecast, True, False)['default_sek'])
+
+    def test_daily_default_matches_midnight_reserve_of_the_costed_plan(self):
+        a = accounting.Accounting()
+        start, end = accounting.day_bounds(BASE, a.zone)
+        a.days['2026-11-04'] = {'actual': 8., 'seconds': BASE - start}
+        a.previous = {'time': BASE}
+        midnight = {'start': BASE, 'end': end, 'compressor_kw': 1., 'inline_kw': 0., 'price': 2.,
+                    'reserve': {'building_c': 19., 'tank_c': 48., 'in_transit_kwh': .5}}
+        tomorrow = {**midnight, 'start': end, 'end': end + 1800,
+                    'reserve': {'building_c': 20., 'tank_c': 50., 'in_transit_kwh': 1.}}
+        inline = {**midnight, 'compressor_kw': .5, 'inline_kw': 1.,
+                  'reserve': {'building_c': 21., 'tank_c': 52., 'in_transit_kwh': 1.5}}
+        forecast = {'generated_at': BASE, 'steps': [midnight, tomorrow],
+                    'inline_plan': {'power_steps': plan_costs.power_rows([inline])},
+                    'daily_default_cost': {'day': start, 'seconds': end - start, 'sek': 75.,
+                                           'reserve': tomorrow['reserve'],
+                                           'recovery': {'price': 3., 'space_cop': 3., 'tank_cop': 2.,
+                                                        'building_kwh_per_c': 9., 'tank_kwh_per_c': .25}}}
+        cost = a.daily_cost(BASE, forecast, True, False)
+        self.assertEqual(cost['smart_sek'], 32.)
+        self.assertEqual(cost['default_raw_sek'], 75.)
+        self.assertEqual(cost['default_reserve_adjustment_sek'], -10.25)
+        self.assertEqual(cost['default_sek'], 64.75)
+        cost = a.daily_cost(BASE, forecast, True, True)
+        self.assertEqual(cost['smart_sek'], 44.)
+        self.assertEqual(cost['default_reserve_adjustment_sek'], 10.25)
+        self.assertEqual(cost['default_sek'], 85.25)
+
+        missing_endpoint = {**forecast, 'steps': [{**midnight, 'end': end + 1800}]}
+        incomplete_reference = {**forecast, 'daily_default_cost': {
+            **forecast['daily_default_cost'], 'seconds': end - start - 60.}}
+        for unavailable in (missing_endpoint, incomplete_reference):
+            cost = a.daily_cost(BASE, unavailable, True, False)
+            self.assertEqual(cost['default_sek'], 75.)
+            self.assertIsNone(cost['default_reserve_adjustment_sek'])
+        a.days['2026-11-04']['seconds'] -= 300
+        self.assertIsNone(a.daily_cost(BASE, forecast, True, False)['default_reserve_adjustment_sek'])
+        self.assertIsNone(a.daily_cost(BASE, forecast, False, False)['default_reserve_adjustment_sek'])
 
     def test_daily_cost_tracks_local_midnight_across_dst(self):
         for day, expected_hours in [('2026-03-29', 23), ('2026-10-25', 25)]:

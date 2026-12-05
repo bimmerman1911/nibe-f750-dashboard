@@ -5,7 +5,7 @@ import math
 from .engine import fresh, number, ROOM1, ROOM2, PRICE
 from .predictive import DEFAULTS, thermal_step, prices
 from .adaptive import filtered_heat
-from .plan_costs import DailyReference, day_bounds, merge_usage, usage
+from .plan_costs import DailyReference, day_bounds, merge_usage, reserve_adjustment, reserve_at, usage
 
 
 def power(hz, bt12):
@@ -267,18 +267,25 @@ class Accounting:
         start, end = day_bounds(now, self.zone)
         cutoff = min(now, max(start, self.previous['time'])) if self.previous else now
         actual, past = self.recorded_today(start, cutoff)
-        projected = {'sek': None, 'seconds': 0.}
+        steps = []
         if active and -5 <= now - forecast.get('generated_at', 0) <= 1200:
             inline = forecast.get('inline_plan') if inline_allowed else None
-            projected = usage(inline.get('power_steps', []) if inline else forecast.get('steps', []), cutoff, end)
+            steps = inline.get('power_steps', []) if inline else forecast.get('steps', [])
+        projected = usage(steps, cutoff, end)
         future = projected['sek']
         reference = forecast.get('daily_default_cost') or {}
         if reference.get('day') != start:
             reference = {}
         smart = None if actual is None and future is None else (actual or 0.) + (future or 0.)
-        return {'start': start, 'end': end, 'smart_sek': smart, 'default_sek': reference.get('sek'),
-                'smart_partial': past < cutoff - start - 1. or projected['seconds'] < end - cutoff - 1.,
-                'default_partial': reference.get('seconds', 0.) < end - start - 1.}
+        smart_partial = past < cutoff - start - 1. or projected['seconds'] < end - cutoff - 1.
+        default_partial = reference.get('seconds', 0.) < end - start - 1.
+        default = reference.get('sek')
+        adjustment = (reserve_adjustment(reference, reserve_at(steps, end))
+                      if default is not None and not (smart_partial or default_partial) else None)
+        return {'start': start, 'end': end, 'smart_sek': smart,
+                'default_sek': default + adjustment if adjustment is not None else default,
+                'default_raw_sek': default, 'default_reserve_adjustment_sek': adjustment,
+                'smart_partial': smart_partial, 'default_partial': default_partial}
 
     def view(self, now):
         today=datetime.fromtimestamp(now,self.zone).date()

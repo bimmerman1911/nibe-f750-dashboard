@@ -168,7 +168,16 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
             result = await predictor.async_update(states, BASE)
         self.assertEqual(result['status'], 'Adaptive schedule')
         self.assertGreater(result['horizon_end'], end)
-        self.assertEqual(result['daily_default_cost']['seconds'], end - start)
+        default = result['daily_default_cost']
+        self.assertEqual(default['seconds'], end - start)
+        self.assertEqual(default['recovery']['price'], 1.)
+        self.assertGreater(default['recovery']['space_cop'], 1.)
+        self.assertGreater(default['recovery']['tank_cop'], 1.)
+        self.assertEqual(default['reserve']['tank_c'], default['end_tank_c'])
+        midpoint = next(step for step in result['steps'] if step['end'] == end)
+        self.assertEqual(midpoint['water'], midpoint['reserve']['tank_c'])
+        self.assertIsNotNone(costs.reserve_adjustment(default, midpoint['reserve']))
+        self.assertNotIn('reserve', result['steps'][-1])
         slots, initial, time, _, _, _, _, curve, *_ = native_plan.call_args.args
         self.assertEqual((slots[0]['start'], slots[-1]['end'], time), (start, end, start))
         self.assertEqual(initial[engine.ROOM1].state, '19.0')

@@ -9,7 +9,7 @@ from .engine import ROOM1, ROOM2, number, fresh, PRICE
 from .predictive import prices, timeline_from_points, weather_points, DEFAULTS, active_compressor_heat
 from .joint import plan as joint_plan, _search as replay_plan, native_curve_plan
 from .inline import compare_windows, supports_window, START_GRACE
-from .plan_costs import DailyReference, day_bounds, restore_readings, usage
+from .plan_costs import DailyReference, day_bounds, reserve_at, restore_readings, usage
 from .offset import inputs
 from .native_curve import DEFAULT_OFFSET, curve_reading, fit_curve
 from .dhw import next_deadline
@@ -19,6 +19,7 @@ from .air_limit import airflow
 from .local_weather import anchor_smhi, correct_outdoor
 from .ventilation import INLET, PRESETS, apply_coasting, plan_slots as ventilation_slots, read_number
 from .cop_map import fit_cop_map
+from .space_heat import compressor_kw
 from .temporary_heat import NO_HEAT
 
 _LOGGER = logging.getLogger(__name__)
@@ -234,8 +235,22 @@ class Predictor:
                 steps = reference['steps']
                 kwh = sum((step['compressor_kw'] + step['inline_kw']) * (step['end'] - step['start']) / 3600.
                           for step in steps)
+                reference_model = reference['model']
+                dhw_fraction = reference_model['dhw_fraction']
+                dhw_power = compressor_kw(reference_model['frequency_reference_hz'] * dhw_fraction,
+                                          reference_model['dhw_supply_c'])
+                # Value both end states at the same rates. Use today's average tariff
+                # so the valuation does not introduce another price-shifting benefit.
+                recovery = {
+                    'price': sum(row['price'] * (row['end'] - row['start']) for row in rows) / (rows[-1]['end'] - start),
+                    'building_kwh_per_c': reference_model['thermal_capacity_kwh_per_k'],
+                    'tank_kwh_per_c': reference_model['tank_capacity_kwh_per_k'],
+                    'space_cop': reference['planning']['terminal_space_cop'],
+                    'tank_cop': max(1., reference_model['dhw_heat_kw'] * dhw_fraction / max(.1, dhw_power)),
+                }
                 return {'day': day_start, **usage(steps, day_start, day_end), 'kwh': kwh, 'curve': asdict(curve),
-                        'end_rooms_c': [steps[-1]['room1'], steps[-1]['room2']], 'end_tank_c': steps[-1]['water']}
+                        'end_rooms_c': [steps[-1]['room1'], steps[-1]['room2']], 'end_tank_c': steps[-1]['water'],
+                        'reserve': reserve_at(steps, day_end), 'recovery': recovery}
 
             def evaluate():
                 planned_slots, upper_hz = slots, max_hz
