@@ -4,9 +4,9 @@ from datetime import datetime
 from math import isfinite
 import re
 
-_ACTIONS = {'heat': 'heat the house', 'off': 'let the compressor rest', 'dhw': 'warm up the hot water'}
+_ACTIVITY = {'heat', 'off', 'dhw'}
 _WAITING = {
-    'Fresh room and tank readings are needed for predictions': 'I’m waiting for fresh room and tank temperatures before I can plan ahead.',
+    'Fresh room and tank readings are needed for predictions': 'I’m waiting for fresh readings before I can plan ahead.',
     'Fresh reported compressor frequency limit is needed': 'I’m waiting to hear how much compressor speed is available before I plan ahead.',
     'No continuous known-price and weather interval is available': 'I’m waiting for a stretch with both electricity prices and a weather forecast.',
     'Hourly weather entity unavailable': 'I’m waiting for the weather forecast before I can plan ahead.',
@@ -27,7 +27,7 @@ def activity_runs(forecast):
     for row in forecast.get('steps', ()):
         for event in row.get('activity') or (row,):
             start, end, action = (event.get(k) for k in ('start', 'end', 'action'))
-            if not (finite_number(start) and finite_number(end) and action in _ACTIONS):
+            if not (finite_number(start) and finite_number(end) and action in _ACTIVITY):
                 continue
             start = max(start, timestamp)
             if end <= start:
@@ -108,25 +108,188 @@ def notably_different(a, b):
 def live_note(context):
     hz, limit = context.get('compressor_hz'), context.get('available_hz')
     if context.get('defrosting'):
-        return 'I’m clearing frost just now.', False
-    if not finite_number(hz) or hz < 0:
-        return '', False
+        return 'I’m clearing frost just now.'
+    if not finite_number(hz) or hz < 0 or context.get('priority') == 'Hot water':
+        return ''
     if hz == 0:
-        return 'I’m giving the compressor a rest right now.', False
-    if context.get('priority') == 'Hot water':
-        return 'I’m looking after the hot water right now.', False
+        return 'I’m giving the compressor a rest right now.'
     if finite_number(limit) and limit > 0:
         if hz >= .95 * limit:
-            return 'I’m running at full speed right now.', True
+            return 'I’m running at full speed right now.'
         if hz >= .85 * limit:
-            return 'I’m running near full speed right now.', True
+            return 'I’m running near full speed right now.'
         if .4 <= hz / limit <= .62:
-            return 'I’m running at about half speed right now.', False
-    return ('I’m heating the house right now.' if context.get('priority') == 'Heating' else ''), False
+            return 'I’m running at about half speed right now.'
+    return 'I’m heating the house right now.' if context.get('priority') == 'Heating' else ''
 
 
-def plan_story(forecast, runs, zone, active, inline_allowed, previous=None, last_focus=None, last_text=None):
-    """Offer different ways to tell the same verified facts in everyday language."""
+def space_heating_runs(runs):
+    """Group periods without space heat, even when the pump is otherwise busy."""
+    result = []
+    for start, end, action in runs:
+        action = 'heat' if action == 'heat' else 'off'
+        if result and action == result[-1][2] and abs(result[-1][1] - start) < 1.:
+            result[-1] = (result[-1][0], end, action)
+        else:
+            result.append((start, end, action))
+    return result
+
+
+def coldest_room(steps, start, end):
+    """Use a comfort claim only for a stretch with a continuous room forecast."""
+    temperatures = []
+    cursor = start
+    for row in steps:
+        if row['end'] <= start or row['start'] >= end:
+            continue
+        if row['start'] > cursor + 1. or not all(finite_number(row.get(key)) for key in ('room1', 'room2')):
+            return None
+        temperatures.append(min(row['room1'], row['room2']))
+        cursor = min(end, row['end'])
+    return min(temperatures) if temperatures and cursor >= end - 1. else None
+
+
+def mostly_coasting(activity, start, end):
+    off = sum(max(0., min(end, b) - max(start, a)) for a, b, mode in activity if mode == 'off')
+    return off >= .75 * (end - start)
+
+
+def mean_space_output(steps, start, end):
+    energy = covered = 0.
+    for row in steps:
+        a, b = row['start'], row['end']
+        seconds = min(end, b) - max(start, a)
+        if seconds > 0. and finite_number(row.get('space_heat_kwh')):
+            energy += row['space_heat_kwh'] * seconds / (b - a)
+            covered += seconds
+    return energy * 3600. / covered if covered > 0. and covered >= .95 * (end - start) else None
+
+
+def cheaper_heating(steps, activity, runs, phases, now, zone, room_min):
+    """Identify a sustained reduction in heat as the electricity price rises."""
+    shifts = [(early, later) for early, later in zip(runs, runs[1:]) if early[2] == 'heat' and later[2] == 'off']
+    shifts += [(early, later) for early, later in zip(phases, phases[1:])
+               if early[2] == 'high' and later[2] in ('half', 'gentle') and later[0] - early[1] <= 900.]
+    for early, peak in sorted(shifts, key=lambda pair: pair[1][0]):
+        if early[1] - early[0] < 1800. or peak[1] - peak[0] < 1800. or peak[0] > now + 24 * 3600.:
+            continue
+        if peak[2] == 'off' and not mostly_coasting(activity, peak[0], peak[1]):
+            continue
+        early_window = max(early[0], early[1] - 7200.), early[1]
+        peak_window = peak[0], min(peak[1], peak[0] + 7200.)
+        before = window_price(steps, *early_window)
+        during = window_price(steps, *peak_window)
+        if not notably_different(before, during) or before >= during:
+            continue
+        if peak[2] != 'off':
+            early_heat = mean_space_output(steps, *early_window)
+            peak_heat = mean_space_output(steps, *peak_window)
+            if not (finite_number(early_heat) and finite_number(peak_heat) and early_heat - peak_heat >= .25):
+                continue
+        low = coldest_room(steps, peak[0], peak[1])
+        comfort = (finite_number(room_min) and finite_number(low) and low >= room_min)
+        reserve = ' The forecast says the house can hold enough warmth through that stretch.' if comfort else ''
+        resume = ''
+        if peak[2] == 'off':
+            later = next((r for r in runs if r[2] == 'heat' and r[0] >= peak[1] - 1. and r[1] - r[0] >= 600.), None)
+            if later:
+                next_price = window_price(steps, later[0], min(later[1], later[0] + 3600.))
+                if notably_different(during, next_price) and during > next_price:
+                    resume = f' I’ll pick up again {period(later[0], now, zone)} when power is cheaper.'
+        ease = {'off': 'let the house coast', 'half': 'ease back to about half speed', 'gentle': 'ease off'}[peak[2]]
+        window = period(peak[0], now, zone)
+        return (
+            f'I’m doing more of the heating while power is cheaper so I can {ease} during the pricier stretch {window}.{reserve}{resume}',
+            f'I’m moving more of my heating into the cheaper stretch before prices rise {window}. That gives me room to {ease} when power costs more.{reserve}{resume}',
+        )
+    return None
+
+
+def space_strategy(forecast, steps, activity, runs, now, zone):
+    """Explain the selected space-heating strategy using forecast evidence."""
+    room_min = forecast.get('model', {}).get('room_min_c')
+    planning = forecast.get('planning', {})
+    first = runs[0]
+    heat = next((r for r in runs if r[2] == 'heat' and r[1] - r[0] >= 600.), None)
+    priced = forecast.get('currency') == 'SEK'
+    balance = planning.get('heat_balance') or {}
+    selected, coast = balance.get('selected') or {}, balance.get('coast') or {}
+    selected_low, coast_low = selected.get('coldest_room_c'), coast.get('coldest_room_c')
+    if (first[2] == 'heat' and (selected.get('first_command') or {}).get('action') == 'heat'
+            and not balance.get('reference_before_coast_ventilation')
+            and all(finite_number(value) for value in (selected_low, coast_low, room_min))
+            and coast_low < room_min - .15 and selected_low - coast_low >= .3):
+        current = window_price(steps, first[0], min(first[1], now + 3600.))
+        later = window_price(steps, now + 3600., min(now + 10800., runs[-1][1]))
+        pricier = priced and first[1] >= now + 2700. and notably_different(current, later) and current > later
+        lead = 'I’ll keep heating through the pricier stretch.' if pricier else 'I’ll keep the heat going for now.'
+        caveat = ' The house may still run cooler than I’d like.' if selected_low < room_min - .15 else ''
+        return 'tradeoff', (
+            f'{lead} I tried waiting in the forecast, and that would have let the cooler room get too cold.{caveat}',
+            f'If I waited, the forecast says the cooler room would drop below our usual minimum. {lead}{caveat}',
+        )
+
+    low = coldest_room(steps, now, runs[-1][1])
+    if finite_number(low) and finite_number(room_min) and low < room_min - .15:
+        if forecast.get('message') == 'Forecast heating capacity falls short of the room minimum':
+            aim = 'The house needs more warmth than I expect to supply in this weather.'
+        elif heat:
+            when = 'for now' if heat[0] < now + 1800. else period(heat[0], now, zone)
+            aim = f'I’ll use the heating {when} to help the cooler room.'
+        else:
+            aim = 'The house will have to rely on the warmth already indoors for this stretch.'
+        return 'comfort', (
+            f'{aim} Keeping things comfy looks tight. The cooler room could dip to about {low:.1f} °C.',
+            f'The cooler room may reach around {low:.1f} °C, below what we’re aiming for. {aim}',
+        )
+
+    context = forecast.get('journal_context') or {}
+    phases = thermal_pace(steps, now, runs[-1][1], context.get('available_hz'))
+    if priced:
+        if shift := cheaper_heating(steps, activity, runs, phases, now, zone, room_min):
+            return 'shift', shift
+        for pause, resume in zip(runs, runs[1:]):
+            if not (pause[2] == 'off' and pause[1] - pause[0] >= 1800. and resume[1] - resume[0] >= 600.
+                    and resume[0] - pause[1] < 1. and resume[0] <= now + 24 * 3600.
+                    and mostly_coasting(activity, pause[0], pause[1])):
+                continue
+            resting = window_price(steps, pause[0], pause[1])
+            heating = window_price(steps, resume[0], min(resume[1], resume[0] + 3600.))
+            if notably_different(resting, heating) and resting > heating:
+                window = 'for now' if pause[0] < now + 1800. else period(pause[0], now, zone)
+                restart = period(resume[0], now, zone)
+                return 'coast', (
+                    f'I’m letting the house coast through the pricier stretch {window}. I’ll pick the heating up {restart} once power gets cheaper.',
+                    f'I’ll save some heating for cheaper electricity {restart}. For the pricier stretch, the plan is to coast on the warmth already in the house.',
+                )
+
+    gentle = phases and phases[0][2] in ('half', 'gentle') and phases[0][0] < now + 1800.
+    if gentle or planning.get('selected_strategy') in ('price-aware steady', 'Early part-load heating'):
+        return 'steady', (
+            'I’m aiming for a gentler, steadier run for this stretch so the house gets a bit of heat as it loses warmth to the outdoors.',
+            'I’ll keep a little heat going for a while to hold the rooms steady. That’s the idea behind this gentler plan.',
+        )
+    if first[2] == 'off':
+        resume = f' I’ll start heating again {period(heat[0], now, zone)}.' if heat else ''
+        return 'rest', (
+            f'I’ll let the house use the warmth it already has for now.{resume}',
+            f'The plan is to give the house a break from heating and let it hold on to its warmth.{resume}',
+        )
+    pause = next((r for r in runs[1:] if r[2] == 'off' and r[1] - r[0] >= 1800.), None)
+    if pause:
+        later = period(pause[0], now, zone)
+        return 'maintain', (
+            f'I’ll heat the house for a while, then let it coast {later}. The idea is to let the warmth carry over once I ease off.',
+            f'I’m putting heat into the house first. Then I’ll give it room to coast {later} on the warmth already indoors.',
+        )
+    return 'maintain', (
+        'I’m keeping some heat going to make up for the warmth the house loses to the outdoors. The plan is to hold the temperature steady.',
+        'I’ll keep topping up the warmth as the house cools. For this plan, keeping the rooms comfortable is where my effort is going.',
+    )
+
+
+def plan_story(forecast, runs, zone, active, inline_allowed, previous=None, last_text=None):
+    """Put the plan's space-heating strategy first in every version of the story."""
     now = forecast['generated_at']
     hello = greetings(now, zone, last_text)
     if not runs:
@@ -135,213 +298,71 @@ def plan_story(forecast, runs, zone, active, inline_allowed, previous=None, last
 
     steps = forecast.get('steps', ())
     context = forecast.get('journal_context') or {}
-    limit = runs[-1][1]
-    first = runs[0]
-    live, running_hard = live_note(context) if active else ('', False)
-    topics = {}
-
-    def when(timestamp, soon='later on'):
-        return soon if timestamp < now + 1800 else period(timestamp, now, zone)
-
-    room_min = forecast.get('model', {}).get('room_min_c')
-    samples = [(row['end'], min(row['room1'], row['room2'])) for row in steps
-               if all(finite_number(row.get(key)) for key in ('end', 'room1', 'room2'))]
-    if samples and finite_number(room_min):
-        low_at, low = min(samples, key=lambda pair: pair[1])
-        if low < room_min - .15:
-            window = when(low_at, 'soon')
-            topics['comfort'] = (100, (
-                f'Keeping the house comfy looks tricky {window}. The cooler room could dip to about {low:.1f} °C, below what we’re aiming for.',
-                f'The cooler room may feel a little chilly {window}, at around {low:.1f} °C. That’s below our usual minimum.',
-            ))
-
-    shortfall = forecast.get('dhw_deadline_shortfall_c')
-    if finite_number(shortfall) and shortfall >= .5:
-        topics['reserve'] = (100, (
-            'Getting the hot water fully topped up by early morning looks tight. I may fall short of our usual reserve.',
-            'I’m making room for the hot-water top-up, though the tank may still be short of full in the early morning.',
-        ))
-
-    balance = forecast.get('planning', {}).get('heat_balance') or {}
-    selected, coast = balance.get('selected') or {}, balance.get('coast') or {}
-    selected_low, coast_low = selected.get('coldest_room_c'), coast.get('coldest_room_c')
-    if (first[2] == 'heat' and (selected.get('first_command') or {}).get('action') == 'heat'
-            and not balance.get('reference_before_coast_ventilation')
-            and all(finite_number(value) for value in (selected_low, coast_low, room_min))
-            and coast_low < room_min - .15 and selected_low - coast_low >= .3):
-        topics['tradeoff'] = (93, (
-            'I’ll keep some heat going for now. I looked at waiting, and that would have let the cooler room get too chilly.',
-            'I’m keeping the house warm through this stretch. If I waited to get going, the cooler room would drop below our usual minimum.',
-        ))
-
-    phases = thermal_pace(steps, now, limit, context.get('available_hz'))
-    for a, b in zip(phases, phases[1:]):
-        speeds = {a[2], b[2]}
-        if len(speeds) != 2 or 'high' not in speeds or b[0] - a[1] > 900 or b[0] > now + 18 * 3600:
-            continue
-        window = when(b[0], 'before long')
-        before, after = _PACE[a[2]], _PACE[b[2]]
-        a_price = window_price(steps, a[0], a[1])
-        b_price = window_price(steps, b[0], b[1])
-        price = ''
-        if notably_different(a_price, b_price):
-            price = ' as electricity gets pricier' if b_price > a_price else ' when electricity looks cheaper'
-        if a[0] <= now + 1800 and a[2] == 'high' and running_hard:
-            ease = 'ease back to about half speed' if b[2] == 'half' else 'ease off'
-            words = (f'I’ll keep the heat up for a while, then {ease} {window}{price}.',
-                     f'I’m aiming to {ease} {window}{price}. I’ll keep the heating going until then.')
-        else:
-            beginning = when(a[0], 'for a while')
-            words = (f'My plan is to {before} {beginning}, then {after} {window}{price}.',
-                     f'I’ll {after} {window}{price}. Ahead of that, I’m planning to {before}.')
-        topics['pace'] = (89, words)
-        break
-    if 'pace' not in topics and phases:
-        start, _, pace = max(phases, key=lambda phase: phase[1] - phase[0])
-        window = when(start, 'for a while')
-        topics['pace'] = (75, (
-            f'I’m planning to {_PACE[pace]} {window} while I heat the house.',
-            f'For the house, I expect to {_PACE[pace]} {window}.',
-        ))
-
+    space = space_heating_runs(runs)
+    focus, explanation = space_strategy(forecast, steps, runs, space, now, zone)
+    topics = {'greeting': hello, focus: explanation}
+    supporting = []
+    outlook = ()
     if forecast.get('currency') == 'SEK':
-        for pause, resume in zip(runs, runs[1:]):
-            if not (pause[2] == 'off' and pause[1] - pause[0] >= 1800 and resume[0] <= now + 24 * 3600
-                    and abs(resume[0] - pause[1]) < 1 and resume[1] - resume[0] >= 600):
-                continue
-            rest_price = window_price(steps, pause[0], pause[1])
-            run_price = window_price(steps, resume[0], min(resume[1], resume[0] + 3600))
-            if not notably_different(rest_price, run_price):
-                continue
-            window = when(pause[0], 'for a while')
-            if rest_price > run_price:
-                words = (f'I’ll sit out the pricier stretch {window} and {_ACTIONS[resume[2]]} once power gets cheaper.',
-                         f'I can take a break {window}. I’ll get back to work after the price comes down.')
-            else:
-                words = (f'I’ll take a break {window}, then {_ACTIONS[resume[2]]}, even though power is expected to cost more by then.',
-                         f'I’ve planned a rest {window}. The next time I {_ACTIONS[resume[2]]}, electricity looks pricier.')
-            topics['prices'] = (86, words)
-            break
-
         rate = context.get('current_price')
-        today = context.get('today_price')
-        tomorrow = context.get('tomorrow_price')
-        if finite_number(rate):
-            rounded = f'{round(rate, 1) or 0.:g}'
-            topics['rate'] = (68, (f'Electricity’s around {rounded} kr/kWh.', f'Power is going for about {rounded} kr/kWh.'))
+        today, tomorrow = context.get('today_price'), context.get('tomorrow_price')
+        if finite_number(rate) and focus in ('shift', 'coast', 'tradeoff', 'steady'):
+            price = f'{round(rate, 1) or 0.:g}'
+            supporting.append(('rate', (f'Electricity’s around {price} kr/kWh right now.', f'Power is going for about {price} kr/kWh.')))
         if not forecast.get('tomorrow_unavailable') and notably_different(today, tomorrow):
-            if tomorrow < today:
-                words = ('Tomorrow’s prices look better overall.', 'The good news is that electricity looks cheaper overall tomorrow.')
-            else:
-                words = ('Electricity looks more expensive overall tomorrow.', 'Tomorrow looks like a pricier day for power.')
-            topics['outlook'] = (79, words)
+            outlook = ('Tomorrow’s electricity looks cheaper overall.', 'The good news is that power looks cheaper tomorrow.') if tomorrow < today else (
+                'Electricity looks more expensive overall tomorrow.', 'Tomorrow looks like a pricier day for power.')
 
-    if previous and 0 < now - previous[0] <= 2700 and previous[1]:
-        older = previous[1]
-        for action in ('heat', 'dhw'):
-            old = next((r for r in older if r[2] == action and r[0] >= now + 300 and r[1] - r[0] >= 900), None)
-            new = next((r for r in runs if r[2] == action and r[0] >= now + 300 and r[1] - r[0] >= 900), None)
-            if old and new and max(old[0], new[0]) < min(older[-1][1], limit) and abs(old[0] - new[0]) >= 1800:
-                shift = 'earlier' if new[0] < old[0] else 'later'
-                window = when(new[0], 'before long')
-                topics['change'] = (88, (
-                    f'I’ve moved the next time I’ll {_ACTIONS[action]} a little {shift}. I’m aiming for {window}.',
-                    f'I’ve had a change of plan. I’ll {_ACTIONS[action]} {shift} than I thought, {window}.',
-                ))
-                break
-
-    charging = next((r for r in runs if r[2] == 'dhw' and r[1] - r[0] >= 900), None)
-    if charging:
-        start, end, _ = charging
-        window = when(start, 'shortly')
-        follows = any(r[2] == 'heat' and end <= r[0] <= end + 1800 for r in runs)
-        after = ' Then I’ll get back to heating the house.' if follows else ''
-        topics['water'] = (84 if start < now + 3600 else 62, (
-            f'I’ve set aside some time for hot water {window}.{after}',
-            f'I’ll give the hot water a turn {window}.{after}',
-        ))
-
-    windows = (forecast.get('inline_plan') or {}).get('windows') or ()
-    candidate = next((w for w in windows if finite_number(w.get('start')) and now - 60 <= w['start'] <= limit), None)
-    if candidate:
-        window = when(candidate['start'], 'soon')
-        permission = 'I’ll only bring it in if the plan calls for it.' if inline_allowed else 'You’ve got the backup heater turned off, so I’ll leave it off.'
-        topics['backup'] = (92 if candidate['start'] < now + 3600 else 63, (
-            f'A little backup heat could help {window}. {permission}',
-            f'I could use a hand from the backup heater {window}. {permission}',
-        ))
-
-    if live:
+    live = live_note(context) if active else ''
+    if live and not (space[0][2] == 'off' and context.get('compressor_hz') == 0.):
         cold = finite_number(context.get('outside_c')) and context['outside_c'] <= 4.
-        variants = (f'It’s chilly outside, and {live}', live) if cold else (live,)
-        topics['current'] = (80 if cold else 72, variants)
+        supporting.insert(0, ('current', (f'It’s chilly outside, and {live}', live) if cold else (live,)))
 
-    outdoor = [(row['start'], row['outdoor']) for row in steps if finite_number(row.get('start'))
-               and now <= row['start'] <= now + 18 * 3600 and finite_number(row.get('outdoor'))]
-    if len(outdoor) >= 2:
-        start_temp = outdoor[0][1]
-        strongest_change = max(outdoor[1:], key=lambda sample: abs(sample[1] - start_temp))
-        when_outside, later_temp = strongest_change
-        if abs(later_temp - start_temp) >= 4.:
-            change = 'milder' if later_temp > start_temp else 'colder'
-            window = when(when_outside)
-            topics['weather'] = (66, (
-                f'It looks like it’ll feel {change} outside {window}.',
-                f'I’m expecting {change} weather {window}.',
-            ))
+    if previous and previous[1] and focus in ('rest', 'maintain') and 0 < now - previous[0] <= 2700.:
+        def next_heat(timeline):
+            return next((r[0] for r in timeline if r[2] == 'heat' and r[0] >= now + 300. and r[1] - r[0] >= 900.), None)
 
-    if not {'tradeoff', 'pace', 'prices', 'water', 'change'} & topics.keys():
-        window = when(first[0], 'for now')
-        later = next((r for r in runs[1:] if r[1] - r[0] >= 1800), None)
-        follow = f' After that I’ll {_ACTIONS[later[2]]} {when(later[0], "later on")}.' if later else ''
-        topics['schedule'] = (71, (f'I plan to {_ACTIONS[first[2]]} {window}.{follow}',
-                                   f'For the next stretch, I’ll {_ACTIONS[first[2]]}.{follow}'))
+        old, new = next_heat(previous[1]), next_heat(space)
+        if old is not None and new is not None and abs(old - new) >= 1800. and max(old, new) < min(previous[1][-1][1], space[-1][1]):
+            shift = 'earlier' if new < old else 'later'
+            supporting.insert(0, ('change', (f'That puts the next stretch of heating a little {shift} than in my previous plan.',)))
 
-    # Let the strongest evidence lead, with a different angle on similar plans.
-    conflicts = [{'comfort', 'tradeoff'}, {'pace', 'schedule'}, {'pace', 'prices'},
-                 {'prices', 'water'}, {'change', 'water'}]
-    if context.get('priority') == 'Hot water':
-        conflicts.append({'current', 'water'})
-    if first[2] == 'off' and context.get('compressor_hz') == 0.:
-        conflicts.extend(({'current', 'prices'}, {'current', 'schedule'}))
-    def score(key):
-        weight = topics[key][0]
-        return weight - (9 if key == last_focus and weight < 90 else 0)
+    windows = (forecast.get('inline_plan') or {}).get('activity') or ()
+    backup = next((w for w in windows if w.get('action') == 'heat' and finite_number(w.get('start'))
+                   and now <= w['start'] < space[-1][1]), None)
+    if backup:
+        when = period(backup['start'], now, zone)
+        note = 'I can use a little backup heat if needed.' if inline_allowed else 'You’ve got the backup heater turned off, so I’ll leave it off.'
+        supporting.insert(0, ('backup', (f'The forecast flags a stretch {when} where backup heat could help the house. {note}',)))
 
-    ranked = sorted(topics, key=score, reverse=True)[:6]
-    strongest = ranked[0]
-    leads = [key for key in ranked if key != 'outlook' and score(strongest) - score(key) <= 10][:3]
-    if not leads:
-        leads = [next(key for key in ranked if key != 'outlook')]
-    routes = []
+    if focus in ('comfort', 'maintain', 'steady', 'shift', 'coast'):
+        weather = [(row['start'], row['outdoor']) for row in steps if finite_number(row.get('start'))
+                   and now <= row['start'] < now + 18 * 3600 and finite_number(row.get('outdoor'))]
+        if len(weather) >= 2:
+            later_at, later = max(weather[1:], key=lambda row: abs(row[1] - weather[0][1]))
+            change = later - weather[0][1]
+            if abs(change) >= 4. and (focus == 'comfort') == (change < 0.):
+                when = period(later_at, now, zone)
+                note = (f'Milder weather {when} should help the house hold its warmth.' if change > 0 else
+                        f'Colder weather {when} will make it harder to keep the warmth indoors.')
+                supporting.append(('weather', (note,)))
+
     prefix = ('greeting',) if active else ('greeting', 'preview')
-
-    def story_order(lead, *detail):
-        ending = ('outlook',) if 'outlook' in detail else ()
-        return (*prefix, lead, *(key for key in detail if key != 'outlook'), *ending)
-
-    for lead in leads:
-        supporting = []
-        for key in ranked:
-            if key != lead and all({key, other} not in conflicts for other in (lead, *supporting)):
-                supporting.append(key)
-        if supporting:
-            details = [key for key in supporting if key != 'outlook']
-            ending = ['outlook'] if 'outlook' in supporting[:3] else []
-            routes.append(story_order(lead, *details[:3 - len(ending)], *ending))
-            routes.append(story_order(lead, *supporting[:2]))
-            if len(details) >= 2:
-                routes.append(story_order(lead, details[1], details[0], *ending))
-        else:
-            routes.append((*prefix, lead))
-    choices = {key: topics[key][1] for route in routes for key in route if key not in _PREFIXES}
-    if last_text:
-        choices = {key: tuple(text for text in variants if text not in last_text) or variants
-                   for key, variants in choices.items()}
-    choices['greeting'] = hello
     if not active:
-        choices['preview'] = ('Here’s what I’d do if Smart Control were active.',)
-    return {'topics': choices, 'routes': list(dict.fromkeys(routes)), 'variation': int(now // 900)}
+        topics['preview'] = ('Here’s what I’d do if Smart Control were active.',)
+    details = supporting[:2] + [('outlook', outlook)] if outlook else supporting[:3]
+    topics.update(details)
+    keys = [key for key, _ in details]
+    routes = [(*prefix, focus, *keys)]
+    if len(keys) >= 2:
+        routes.append((*prefix, focus, *keys[1:]))
+        routes.append((*prefix, focus, *keys[:-1]))
+        if len(keys) > 2 and 'outlook' not in keys[:2]:
+            routes.append((*prefix, focus, keys[1], keys[0], *keys[2:]))
+    if last_text:
+        topics = {key: tuple(text for text in variants if text not in last_text) or variants
+                  for key, variants in topics.items()}
+    return {'topics': topics, 'routes': list(dict.fromkeys(routes)), 'variation': int(now // 900)}
 
 
 def built_in_story(story):

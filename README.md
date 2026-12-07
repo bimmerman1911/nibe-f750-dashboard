@@ -37,11 +37,11 @@ The simulation starts from the midnight readings and uses the same electricity p
 
 When both scenarios cover the full day, the comparison adjusts **Default** to finish with the same stored heat as Smart Control. The adjustment values the difference in building heat, heat still reaching the rooms and hot-water reserve using the model's recovery efficiencies and today's average electricity price. When Smart Control finishes with less stored heat, the adjustment lowers Default. When it finishes with more, the adjustment raises Default. Smart Control continues to show recorded usage plus the forecast for the rest of the day.
 
-## Plan journal — v0.51.0
+## Plan journal — v0.52.0
 
-The Smart Control card shows and saves the current update from your heat pump. The pump opens with a greeting and speaks casually in the first person. It describes the parts of the plan that matter, such as easing off through an afternoon price peak, getting back to heating after hot water, or making use of cheaper electricity tomorrow. The journal can include the current compressor pace from myUplink, the approximate price now and tomorrow’s outlook when published. It describes the schedule using parts of the day.
+The Smart Control card shows and saves the current update from your heat pump. The pump opens with a greeting and explains its strategy for heating the house. It can describe doing more of the heating while electricity is cheaper, keeping a gentler pace to hold indoor warmth, or continuing through an expensive period because a tested alternative would let the house cool too far. It uses broad parts of the day and can include weather, current operation or published prices where relevant.
 
-The card shows a built-in summary as soon as a plan is ready. The local [Liquid AI LFM2.5‑350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) chooses the focus, order and wording of the details it shares. The journal stores one message at a time.
+The card shows a built-in summary as soon as a plan is ready. The local [Liquid AI LFM2.5‑350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) chooses the phrasing and supporting details of the selected space-heating strategy. The journal stores one message at a time.
 
 On supported 64-bit ARM and x86 Linux hosts, Home Assistant retrieves the runtime and a 219 MB model automatically in the background. The integration checks the model checksum and runs inference on one CPU thread in a short-lived, lower-priority process. If narration is unavailable, the journal continues with built-in summaries.
 

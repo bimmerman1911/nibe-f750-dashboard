@@ -44,7 +44,7 @@ def prepare_model(path):
 
 
 def grammar_for(story):
-    # Liquid chooses the greeting, focus, order and wording of the plan's facts.
+    # Liquid chooses the greeting, phrasing and supporting details of the strategy.
     routes = [' " " '.join(f'topic-{key}' for key in route) for route in story['routes']]
     rules = ['root ::= ' + ' | '.join(routes)]
     for key, choices in story['topics'].items():
@@ -62,8 +62,8 @@ def narrate(path, story):
     evidence = '\n'.join(f'- {choices[0]}' for choices in story['topics'].values())
     reply = model.create_chat_completion(messages=[
         {'role': 'system', 'content': 'Talk like a friendly heat pump giving a personal update to the person you keep warm. '
-                                     'Open with a greeting, then choose the angle that makes this particular plan worth sharing. '
-                                     'Speak casually in first person and use the facts that help explain what I am doing and why. '
+                                     'Open with a greeting, then explain my strategy for warming the house and why I chose it. '
+                                     'Speak casually in first person. Include supporting details only where they help explain the strategy. '
                                      'Think in parts of a day. Use the permitted wording.'},
         {'role': 'user', 'content': 'How are things looking, and what’s your plan?\n\n' + evidence},
     ], grammar=grammar, max_tokens=224, temperature=.7)

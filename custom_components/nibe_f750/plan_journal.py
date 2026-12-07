@@ -73,7 +73,7 @@ class PlanJournal:
             self._last_failure = failure
             last = self.entries[0] if self.entries else {}
             story = plan_story(forecast, runs, self.zone, active, inline_allowed, self._previous_plan,
-                               last.get('focus'), last.get('text'))
+                               last_text=last.get('text'))
             self._previous_plan = (timestamp, runs) if runs else None
             text, focus = built_in_story(story)
             entry = {'time': timestamp, 'text': text, 'narrated': False, 'focus': focus}
