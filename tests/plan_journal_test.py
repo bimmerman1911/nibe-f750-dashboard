@@ -115,6 +115,46 @@ class JournalFacts(unittest.TestCase):
         self.assert_general_timing(text)
         self.assertNotRegex(str(story).lower(), r'hot.water|tank|top.up|backup heat|full speed')
 
+    def test_afternoon_without_off_activity_never_promises_coasting(self):
+        start = datetime(2026, 12, 3, 10, tzinfo=ZONE).timestamp()
+        sample = schedule(('heat', 180, 2., {}), ('heat', 60, 2., {}), ('heat', 120, 2., {}), start=start)
+        middle = sample['steps'][1]
+        middle['activity'] = [{'start': middle['start'], 'end': middle['end'], 'action': 'dhw'}]
+        sample['journal_context'] = {'current_price': 2., 'compressor_hz': 85., 'available_hz': 85.,
+                                     'priority': 'Heating', 'outside_c': 3.}
+        runs = activity_runs(sample)
+        self.assertEqual([run[2] for run in runs], ['heat', 'dhw', 'heat'])
+        story = narrative(sample)
+        text, focus = built_in_story(story)
+        self.assertEqual(focus, 'maintain')
+        self.assertIn('2 kr/kWh', text)
+        self.assertNotRegex(str(story).lower(), r'coast|ease off|compressor a rest|hot.water')
+
+    def test_activity_is_clipped_to_its_forecast_slot_and_an_empty_list_stays_empty(self):
+        sample = schedule(('heat', 15, 2., {}), ('heat', 15, 2., {}), ('off', 60, 2., {'activity': []}))
+        sample['steps'][0]['activity'] = [{'start': START, 'end': START + 3600., 'action': 'off'}]
+        self.assertEqual(activity_runs(sample), [(START, START + 900., 'off'), (START + 900., START + 1800., 'heat')])
+        self.assertNotIn('coast', built_in_story(narrative(sample))[0])
+
+    def test_price_note_is_required_and_reflects_the_days_range(self):
+        sample = schedule(('heat', 90, 2., {}))
+        for context, expected in (
+            ({'current_price': 3., 'today_low_price': 2.9, 'today_high_price': 3.1}, ('3 kr/kWh', 'fairly steady')),
+            ({'current_price': 4.9, 'today_low_price': 1.8, 'today_high_price': 5.}, ('4.9 kr/kWh', 'near the high end', '1.8 to 5')),
+            ({'current_price': 1.9, 'today_low_price': 1.8, 'today_high_price': 5.}, ('1.9 kr/kWh', 'near the cheaper end', '1.8 to 5')),
+        ):
+            sample['journal_context'] = context
+            story = narrative(sample)
+            self.assertTrue(all(route[:3] == ('greeting', 'maintain', 'rate') for route in story['routes']))
+            for sentence in story['topics']['rate']:
+                for phrase in expected:
+                    self.assertIn(phrase, sentence)
+            self.assert_general_timing(built_in_story(story)[0])
+        sample['journal_context'] = {'current_price': 3.}
+        text, _ = built_in_story(narrative(sample))
+        self.assertIn('3 kr/kWh', text)
+        self.assertNotRegex(text, r'steady today|move around today|high end|cheaper end')
+
     def test_steady_part_load_and_comfort_warning_can_be_the_strategy(self):
         steady = schedule(('heat', 150, 2., {'space_heating_minutes': 150., 'space_high_minutes': 0.}),
                           planning={'selected_strategy': 'price-aware steady'})
@@ -217,20 +257,22 @@ class JournalLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Store.other['nibe_f750.plan_journal'], {'entries': [current]})
         self.journal._prepare.assert_not_awaited()
 
-    async def test_worker_can_skip_details_and_always_leads_with_the_strategy(self):
+    async def test_worker_can_skip_details_while_keeping_strategy_and_prices(self):
         async def run(action, model, timeout, story):
-            self.assertIn(('greeting', 'coast', 'outlook'), story['routes'])
-            return json.dumps(' '.join(story['topics'][name][1] for name in ('greeting', 'coast', 'outlook'))).encode()
+            route = ('greeting', 'coast', 'rate', 'outlook')
+            self.assertIn(route, story['routes'])
+            return json.dumps(' '.join(story['topics'][name][-1] for name in route)).encode()
 
         self.journal._run = run
-        sample = schedule(('off', 45, 4, {}), ('heat', 90, .6, {}),
+        sample = schedule(('off', 45, 4, {'outdoor': -5.}), ('heat', 90, .6, {'outdoor': 0.}),
                           journal_context={'current_price': 4., 'today_price': 3., 'tomorrow_price': 1.5})
         self.journal.capture(sample, True, False)
         await self.journal._task
         self.assertEqual(len(self.journal.entries), 1)
         self.assertTrue(self.journal.entries[0]['narrated'])
         self.assertEqual(self.journal.entries[0]['focus'], 'coast')
-        self.assertNotIn('kr/kWh', self.journal.entries[0]['text'])
+        self.assertIn('kr/kWh', self.journal.entries[0]['text'])
+        self.assertNotIn('Milder weather', self.journal.entries[0]['text'])
         self.assertEqual(Store.other['nibe_f750.plan_journal']['entries'], self.journal.entries)
 
     async def test_a_late_narration_does_not_replace_a_newer_plan(self):

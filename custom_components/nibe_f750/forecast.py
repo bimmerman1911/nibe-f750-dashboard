@@ -372,6 +372,9 @@ class Predictor:
             _, tomorrow_end = day_bounds(day_end, zone)
             journal_hz = (measured_hz if measured_hz is not None and now - running.last_reported.timestamp() <= 300.
                           else None)
+            today_price = window_price(market, day_start, day_end, min_coverage=1.)
+            today_rates = ([row['price'] for row in market if row['start'] < day_end and row['end'] > day_start]
+                           if today_price is not None else [])
             journal_context = {
                 'outside_c': measured, 'compressor_hz': journal_hz,
                 'available_hz': model['frequency_reference_hz'],
@@ -379,7 +382,9 @@ class Predictor:
                 'defrosting': any('defrost' in states[e].state.lower() for e in
                                    ('sensor.vp_status', 'sensor.vp_status_compressor') if fresh(states.get(e), now)),
                 'current_price': next((row['price'] for row in market if row['start'] <= now < row['end']), None),
-                'today_price': window_price(market, day_start, day_end, min_coverage=1.),
+                'today_price': today_price,
+                'today_low_price': min(today_rates, default=None),
+                'today_high_price': max(today_rates, default=None),
                 'tomorrow_price': (window_price(market, day_end, tomorrow_end, min_coverage=1.)
                                    if not unpublished else None),
             }

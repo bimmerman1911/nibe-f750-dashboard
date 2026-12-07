@@ -37,9 +37,11 @@ The simulation starts from the midnight readings and uses the same electricity p
 
 When both scenarios cover the full day, the comparison adjusts **Default** to finish with the same stored heat as Smart Control. The adjustment values the difference in building heat, heat still reaching the rooms and hot-water reserve using the model's recovery efficiencies and today's average electricity price. When Smart Control finishes with less stored heat, the adjustment lowers Default. When it finishes with more, the adjustment raises Default. Smart Control continues to show recorded usage plus the forecast for the rest of the day.
 
-## Plan journal — v0.52.0
+## Plan journal — v0.53.0
 
-The Smart Control card shows and saves the current update from your heat pump. The pump opens with a greeting and explains its strategy for heating the house. It can describe doing more of the heating while electricity is cheaper, keeping a gentler pace to hold indoor warmth, or continuing through an expensive period because a tested alternative would let the house cool too far. It uses broad parts of the day and can include weather, current operation or published prices where relevant.
+The Smart Control card shows and saves the current update from your heat pump. The pump opens with a greeting and explains its strategy for heating the house. It can describe doing more of the heating while electricity is cheaper, keeping a gentler pace to hold indoor warmth, or continuing through an expensive period because a tested alternative would let the house cool too far. Coasting refers to a sustained off period in the same activity used by the schedule chart.
+
+When price information is available, the journal gives an approximate current rate. It uses the full published day to say whether prices are steady or moving and where the current rate sits in that day's range. The journal speaks in broad parts of the day and can add weather, current operation or tomorrow's published outlook where relevant.
 
 The card shows a built-in summary as soon as a plan is ready. The local [Liquid AI LFM2.5‑350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) chooses the phrasing and supporting details of the selected space-heating strategy. The journal stores one message at a time.
 

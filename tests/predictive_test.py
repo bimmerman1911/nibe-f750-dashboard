@@ -148,6 +148,7 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['journal_context']['available_hz'], 84.)
         self.assertEqual(result['journal_context']['current_price'], .3)
         self.assertIsNone(result['journal_context']['tomorrow_price'])
+        self.assertIsNone(result['journal_context']['today_low_price'])
         self.assertEqual(result['steps'][0]['sustained_heat_kw'], 2.)
         self.assertEqual(result['planning']['available_building_heat_kw'], 2.)
         self.assertIn('dispatch', result['planning'])
@@ -201,6 +202,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'], 'Adaptive schedule')
         self.assertGreater(result['horizon_end'], end)
         self.assertEqual(result['journal_context']['today_price'], 1.)
+        self.assertEqual(result['journal_context']['today_low_price'], 1.)
+        self.assertEqual(result['journal_context']['today_high_price'], 1.)
         self.assertEqual(result['journal_context']['tomorrow_price'], .5)
         default = result['daily_default_cost']
         self.assertEqual(default['seconds'], end - start)

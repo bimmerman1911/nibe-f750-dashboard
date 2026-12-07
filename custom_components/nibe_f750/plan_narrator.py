@@ -63,10 +63,11 @@ def narrate(path, story):
     reply = model.create_chat_completion(messages=[
         {'role': 'system', 'content': 'Talk like a friendly heat pump giving a personal update to the person you keep warm. '
                                      'Open with a greeting, then explain my strategy for warming the house and why I chose it. '
-                                     'Speak casually in first person. Include supporting details only where they help explain the strategy. '
+                                     'Speak casually in first person. Give a rounded picture of electricity prices and how they move. '
+                                     'Include enough supporting detail for the update to feel complete. '
                                      'Think in parts of a day. Use the permitted wording.'},
         {'role': 'user', 'content': 'How are things looking, and what’s your plan?\n\n' + evidence},
-    ], grammar=grammar, max_tokens=224, temperature=.7)
+    ], grammar=grammar, max_tokens=256, temperature=.7)
     return reply['choices'][0]['message']['content']
 
 
