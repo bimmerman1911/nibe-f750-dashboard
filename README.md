@@ -37,9 +37,11 @@ The simulation starts from the midnight readings and uses the same electricity p
 
 When both scenarios cover the full day, the comparison adjusts **Default** to finish with the same stored heat as Smart Control. The adjustment values the difference in building heat, heat still reaching the rooms and hot-water reserve using the model's recovery efficiencies and today's average electricity price. When Smart Control finishes with less stored heat, the adjustment lowers Default. When it finishes with more, the adjustment raises Default. Smart Control continues to show recorded usage plus the forecast for the rest of the day.
 
-## Plan journal — v0.46.4
+## Plan journal — v0.51.0
 
-The Smart Control card shows and saves the current update from your heat pump. The update focuses on the most relevant details of the current plan. It can describe when heating shifts around a price peak, what would happen if the controller waited, or how the next hot-water charge affects heating. The card shows a built-in summary as soon as a plan is ready. The local [Liquid AI LFM2.5‑350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) chooses which available details to emphasize and how to phrase them. The journal stores one message at a time.
+The Smart Control card shows and saves the current update from your heat pump. The pump opens with a greeting and speaks casually in the first person. It describes the parts of the plan that matter, such as easing off through an afternoon price peak, getting back to heating after hot water, or making use of cheaper electricity tomorrow. The journal can include the current compressor pace from myUplink, the approximate price now and tomorrow’s outlook when published. It describes the schedule using parts of the day.
+
+The card shows a built-in summary as soon as a plan is ready. The local [Liquid AI LFM2.5‑350M](https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF) chooses the focus, order and wording of the details it shares. The journal stores one message at a time.
 
 On supported 64-bit ARM and x86 Linux hosts, Home Assistant retrieves the runtime and a 219 MB model automatically in the background. The integration checks the model checksum and runs inference on one CPU thread in a short-lived, lower-priority process. If narration is unavailable, the journal continues with built-in summaries.
 

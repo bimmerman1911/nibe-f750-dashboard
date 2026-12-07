@@ -23,6 +23,7 @@ from .ventilation import (INLET, PRESETS, apply_coasting, plan_slots as ventilat
 from .cop_map import fit_cop_map
 from .space_heat import compressor_kw
 from .temporary_heat import NO_HEAT
+from .plan_story import window_price
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -129,7 +130,8 @@ class Predictor:
             can_plan_inline = supports_window(states, now, requested_kw)
             priority=states.get('sensor.vp_priority')
             running=states.get('sensor.vp_current_compressor_frequency')
-            on=running and fresh(running,now) and (number(running.state) or 0)>0
+            measured_hz = number(running.state) if fresh(running, now) else None
+            on = (measured_hz or 0.) > 0.
             model['initial_mode']='dhw' if on and priority and priority.state=='Hot water' else 'heat' if on and priority and priority.state=='Heating' else 'off'
             bt12=states.get('sensor.vp_condenser_bt12')
             if bt12 and fresh(bt12,now) and number(bt12.state) is not None:
@@ -367,9 +369,24 @@ class Predictor:
                 # The worker observes this flag at each search expansion.
                 budget.cancelled.set()
             self.retry_after=min(900,max(60,result.get('horizon_end',now+900)-now-30))
+            _, tomorrow_end = day_bounds(day_end, zone)
+            journal_hz = (measured_hz if measured_hz is not None and now - running.last_reported.timestamp() <= 300.
+                          else None)
+            journal_context = {
+                'outside_c': measured, 'compressor_hz': journal_hz,
+                'available_hz': model['frequency_reference_hz'],
+                'priority': priority.state if fresh(priority, now) else None,
+                'defrosting': any('defrost' in states[e].state.lower() for e in
+                                   ('sensor.vp_status', 'sensor.vp_status_compressor') if fresh(states.get(e), now)),
+                'current_price': next((row['price'] for row in market if row['start'] <= now < row['end']), None),
+                'today_price': window_price(market, day_start, day_end, min_coverage=1.),
+                'tomorrow_price': (window_price(market, day_end, tomorrow_end, min_coverage=1.)
+                                   if not unpublished else None),
+            }
             self.result={**result,'generated_at':now,'weather_entity':weather_id, 'local_weather':local_weather,
                          'tomorrow_unavailable':unpublished,'currency':'SEK',
                          'initial_room':room,'initial_water':tank,'learning':self.learning,
+                         'journal_context': journal_context,
                          'price_basis':'Source Nord Pool prices; no extra VAT/add-ons applied.'}
         except Exception as err:
             self.retry_after=120

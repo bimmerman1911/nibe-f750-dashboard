@@ -144,6 +144,10 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         result=await predictor.async_update(states,BASE)
         self.assertEqual(result['status'],'Adaptive schedule')
         self.assertTrue(result['tomorrow_unavailable'])
+        self.assertEqual(result['journal_context']['compressor_hz'], 42.)
+        self.assertEqual(result['journal_context']['available_hz'], 84.)
+        self.assertEqual(result['journal_context']['current_price'], .3)
+        self.assertIsNone(result['journal_context']['tomorrow_price'])
         self.assertEqual(result['steps'][0]['sustained_heat_kw'], 2.)
         self.assertEqual(result['planning']['available_building_heat_kw'], 2.)
         self.assertIn('dispatch', result['planning'])
@@ -176,8 +180,13 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         start, end = costs.day_bounds(BASE, zone)
         states[engine.PRICE].attributes['raw_today'] = [
             {'start': iso(start + i * 3600), 'end': iso(start + (i + 1) * 3600), 'value': 1.}
-            for i in range(32)
+            for i in range(24)
         ]
+        states[engine.PRICE].attributes['raw_tomorrow'] = [
+            {'start': iso(end + i * 3600), 'end': iso(end + (i + 1) * 3600), 'value': .5}
+            for i in range(24)
+        ]
+        states[engine.PRICE].attributes['tomorrow_valid'] = True
         midnight_states = {e: SimpleNamespace(**vars(s)) for e, s in states.items()}
         for state in midnight_states.values():
             state.last_reported = datetime.fromtimestamp(start, timezone.utc)
@@ -191,6 +200,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
             result = await predictor.async_update(states, BASE)
         self.assertEqual(result['status'], 'Adaptive schedule')
         self.assertGreater(result['horizon_end'], end)
+        self.assertEqual(result['journal_context']['today_price'], 1.)
+        self.assertEqual(result['journal_context']['tomorrow_price'], .5)
         default = result['daily_default_cost']
         self.assertEqual(default['seconds'], end - start)
         self.assertEqual(default['recovery']['price'], 1.)

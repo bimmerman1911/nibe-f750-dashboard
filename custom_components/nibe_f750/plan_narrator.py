@@ -44,8 +44,7 @@ def prepare_model(path):
 
 
 def grammar_for(story):
-    # Liquid can choose the lead, add a second point and choose the wording.
-    # The forecast facts in each self-contained block are fixed.
+    # Liquid chooses the greeting, focus, order and wording of the plan's facts.
     routes = [' " " '.join(f'topic-{key}' for key in route) for route in story['routes']]
     rules = ['root ::= ' + ' | '.join(routes)]
     for key, choices in story['topics'].items():
@@ -62,12 +61,12 @@ def narrate(path, story):
     grammar = LlamaGrammar.from_string(grammar_for(story), verbose=False)
     evidence = '\n'.join(f'- {choices[0]}' for choices in story['topics'].values())
     reply = model.create_chat_completion(messages=[
-        {'role': 'system', 'content': 'You are the heat pump talking to the person you keep warm. '
-                                     'Start with what matters most about this specific plan. '
-                                     'Speak casually in first person. Add another point if it helps explain the plan. '
-                                     'Use the permitted wording and skip generic greetings or sign-offs.'},
-        {'role': 'user', 'content': 'Choose what you’d tell me about the new plan.\n\n' + evidence},
-    ], grammar=grammar, max_tokens=192, temperature=.65)
+        {'role': 'system', 'content': 'Talk like a friendly heat pump giving a personal update to the person you keep warm. '
+                                     'Open with a greeting, then choose the angle that makes this particular plan worth sharing. '
+                                     'Speak casually in first person and use the facts that help explain what I am doing and why. '
+                                     'Think in parts of a day. Use the permitted wording.'},
+        {'role': 'user', 'content': 'How are things looking, and what’s your plan?\n\n' + evidence},
+    ], grammar=grammar, max_tokens=224, temperature=.7)
     return reply['choices'][0]['message']['content']
 
 

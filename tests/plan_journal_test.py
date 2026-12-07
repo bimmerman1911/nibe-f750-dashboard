@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from integration_test import Store, runtime
-from _nibe_test.plan_story import activity_runs, built_in_story, narration_focus, plan_story
+from _nibe_test.plan_story import activity_runs, built_in_story, narration_focus, plan_story, window_price
 
 
 ZONE = ZoneInfo('Europe/Stockholm')
@@ -39,11 +39,14 @@ def schedule(*blocks, start=START, **details):
     return {'generated_at': start, 'horizon_end': cursor, 'currency': 'SEK', 'steps': steps, **details}
 
 
-def narrative(sample, previous=None, last_focus=None, inline_allowed=False):
-    return plan_story(sample, activity_runs(sample), ZONE, True, inline_allowed, previous, last_focus)
+def narrative(sample, previous=None, last_focus=None, inline_allowed=False, last_text=None):
+    return plan_story(sample, activity_runs(sample), ZONE, True, inline_allowed, previous, last_focus, last_text)
 
 
 class JournalFacts(unittest.TestCase):
+    def assert_general_timing(self, text):
+        self.assertNotRegex(text, r'\b\d{1,2}:\d{2}\b|\b\d+(?:-| )minutes?\b')
+
     def test_native_intervals_and_blocked_inline_candidate(self):
         sample = forecast()
         runs = activity_runs(sample)
@@ -51,9 +54,10 @@ class JournalFacts(unittest.TestCase):
         story = narrative(sample)
         text, focus = built_in_story(story)
         self.assertEqual(focus, 'backup')
-        self.assertIn('12:45', text)
+        self.assertIn('this afternoon', text)
         self.assertIn('backup heater turned off', text)
-        self.assertIn('12:30', text)  # The hot-water detail supports the backup decision.
+        self.assertIn('hot water', text)
+        self.assert_general_timing(text)
         self.assertEqual(narration_focus(text, story), focus)
         self.assertIsNone(narration_focus(text.replace('turned off', 'turned on'), story))
         self.assertIsNone(narration_focus(text + ' I’ll run at full speed.', story))
@@ -64,16 +68,16 @@ class JournalFacts(unittest.TestCase):
         story = narrative(sample)
         text, focus = built_in_story(story)
         self.assertEqual(focus, 'prices')
-        for expected in ('13:00', '4.50 SEK/kWh', '1.20', 'pricier stretch'):
-            self.assertIn(expected, text)
+        self.assertEqual(window_price(sample['steps'], START, START + 3600.), 4.5)
+        self.assertIn('price comes down', text)
+        self.assertIn('milder outside this afternoon', text)
+        self.assert_general_timing(text)
         self.assertNotIn('hot water', text)
-        self.assertNotIn('Hey', text)
-        self.assertIn(('prices',), story['routes'])
-        self.assertNotIn(('weather',), story['routes'])
-        self.assertEqual(narration_focus(story['topics']['prices'][1], story), 'prices')
-        self.assertIsNone(narration_focus(text.replace('4.50', '4.40'), story))
+        self.assertTrue(all(route[0] == 'greeting' for route in story['routes']))
+        self.assertEqual(narration_focus(text, story), 'prices')
+        self.assertIsNone(narration_focus(text.replace('comes down', 'reaches its daily low'), story))
         sample['steps'][2]['price'] = 8
-        self.assertIn('when power costs more', built_in_story(narrative(sample))[0])
+        self.assertIn('electricity looks pricier', built_in_story(narrative(sample))[0])
 
     def test_continuing_to_heat_can_explain_the_tested_comfort_tradeoff(self):
         sample = schedule(('heat', 90, 4, {'room1': 19.2, 'room2': 19.1}),
@@ -83,8 +87,8 @@ class JournalFacts(unittest.TestCase):
                           }})
         text, focus = built_in_story(narrative(sample))
         self.assertEqual(focus, 'tradeoff')
-        self.assertIn('18.4 °C', text)
-        self.assertIn('19.1 °C', text)
+        self.assertIn('waited', text)
+        self.assertIn('below our usual minimum', text)
         sample['planning']['heat_balance']['reference_before_coast_ventilation'] = True
         self.assertNotIn('tradeoff', narrative(sample)['topics'])
 
@@ -93,15 +97,17 @@ class JournalFacts(unittest.TestCase):
         sample = schedule(('off', 120, 1, {}), ('heat', 45, 1, {}), ('off', 90, 1, {}))
         text, focus = built_in_story(narrative(sample, (previous['generated_at'], activity_runs(previous))))
         self.assertEqual(focus, 'change')
-        self.assertIn('13:00', text)
-        self.assertIn('14:00', text)
+        self.assertIn('later than I thought', text)
+        self.assertIn('this afternoon', text)
+        self.assert_general_timing(text)
 
     def test_a_significant_charge_leads_with_hot_water_and_resuming_heat(self):
         sample = schedule(('dhw', 25, .6, {}), ('heat', 50, .6, {}))
         text, focus = built_in_story(narrative(sample))
         self.assertEqual(focus, 'water')
-        self.assertIn('25-minute turn until 12:25', text)
-        self.assertIn('turn back to the house', text)
+        self.assertIn('hot water a turn shortly', text)
+        self.assertIn('back to heating the house', text)
+        self.assert_general_timing(text)
         self.assertNotIn('weather', text)
 
     def test_comparable_plans_can_change_focus_without_repeating_the_room_warning(self):
@@ -110,17 +116,43 @@ class JournalFacts(unittest.TestCase):
         self.assertEqual(built_in_story(narrative(sample, last_focus='prices'))[1], 'water')
         cold = schedule(('heat', 120, 4, {'room1': 18.2, 'room2': 19}), model={'room_min_c': 19})
         story = narrative(cold)
-        self.assertEqual(story['routes'], [('comfort',)])
+        self.assertEqual(built_in_story(story)[1], 'comfort')
         self.assertEqual(built_in_story(story)[0].count('18.2 °C'), 1)
 
-    def test_repeated_local_hour_is_disambiguated(self):
+    def test_repeated_local_hour_still_reads_as_overnight(self):
         first = datetime(2026, 10, 25, 2, 0, tzinfo=ZONE, fold=0).timestamp()
         sample = {'generated_at': first, 'steps': [
             {'start': first, 'end': first + 3600, 'action': 'heat'},
             {'start': first + 3600, 'end': first + 7200, 'action': 'off'},
         ]}
         text = built_in_story(narrative(sample))[0]
-        self.assertIn('until 02:00 CET', text)
+        self.assertIn('overnight', text)
+        self.assert_general_timing(text)
+
+    def test_morning_update_mentions_live_speed_afternoon_pace_and_tomorrow_prices(self):
+        start = datetime(2026, 12, 3, 8, tzinfo=ZONE).timestamp()
+        sample = schedule(('heat', 240, 3., {'space_heating_minutes': 240., 'space_high_minutes': 240., 'hz': 92.}),
+                          ('heat', 180, 5.2, {'space_heating_minutes': 180., 'space_high_minutes': 0., 'hz': 45.}),
+                          start=start, journal_context={'available_hz': 92., 'compressor_hz': 91., 'priority': 'Heating',
+                                                        'outside_c': -5., 'current_price': 3., 'today_price': 4.,
+                                                        'tomorrow_price': 1.6})
+        story = narrative(sample)
+        text, focus = built_in_story(story)
+        self.assertRegex(text, r'^(Good morning!|Morning!|Hey, good morning!)')
+        self.assertEqual(focus, 'pace')
+        for expected in ('full speed right now', 'about half speed this afternoon', 'electricity gets pricier',
+                         '3 kr/kWh', 'Tomorrow’s prices look better overall'):
+            self.assertIn(expected, text)
+        self.assert_general_timing(text)
+        self.assertEqual(narration_focus(text, story), 'pace')
+        next_story = narrative(sample, last_text=text)
+        alternate, _ = built_in_story(next_story)
+        self.assertNotEqual(alternate.split('!')[0], text.split('!')[0])
+        self.assertTrue(all(variant not in text for variant in next_story['topics']['pace']))
+        sample.update(tomorrow_unavailable=True, journal_context={**sample['journal_context'], 'compressor_hz': None})
+        update, _ = built_in_story(narrative(sample))
+        self.assertNotIn('Tomorrow', update)
+        self.assertNotIn('full speed right now', update)
 
 
 class JournalLifecycle(unittest.IsolatedAsyncioTestCase):
@@ -163,8 +195,8 @@ class JournalLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_may_choose_a_different_lead_and_skip_details(self):
         async def run(action, model, timeout, story):
-            self.assertIn(('water',), story['routes'])
-            return json.dumps(story['topics']['water'][1]).encode()
+            self.assertIn(('greeting', 'water'), story['routes'])
+            return json.dumps(story['topics']['greeting'][1] + ' ' + story['topics']['water'][1]).encode()
 
         self.journal._run = run
         sample = schedule(('off', 45, 4, {}), ('dhw', 25, .6, {}), ('heat', 30, .6, {}))
