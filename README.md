@@ -35,7 +35,7 @@ Default uses the same learned compressor capacity, defrost and hot-water perform
 
 The simulation starts from the midnight readings and uses the same electricity prices. It uses recorded outdoor temperatures for elapsed hours and the local forecast for the rest of the day. Home Assistant Recorder can recover missing starting readings and fill gaps in the recorded electricity history. Amounts with missing coverage are marked **Partial**. Diagnostics include the estimated curve, electricity use and end-of-day temperatures.
 
-When both scenarios cover the full day, the comparison adjusts **Default** to finish with the same stored heat as Smart Control. The adjustment values the difference in building heat, heat still reaching the rooms and hot-water reserve using the model's recovery efficiencies and today's average electricity price. When Smart Control finishes with less stored heat, the adjustment lowers Default. When it finishes with more, the adjustment raises Default. Smart Control continues to show recorded usage plus the forecast for the rest of the day.
+When both simulations have complete forecasts through midnight, the comparison adjusts **Default** to finish with the same stored heat as Smart Control. The adjustment values the difference in building heat, heat still reaching the rooms and hot-water reserve using the model's recovery efficiencies and today's average electricity price. When Smart Control finishes with less stored heat, the adjustment lowers Default. When Smart Control finishes with more, the adjustment raises Default. A gap in recorded usage leaves the Smart Control total marked **Partial** while the midnight heat adjustment still applies.
 
 ## Plan journal — v0.53.0
 

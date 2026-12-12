@@ -161,14 +161,19 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual(cost['default_sek'], 85.25)
 
         missing_endpoint = {**forecast, 'steps': [{**midnight, 'end': end + 1800}]}
+        incomplete_plan = {**forecast, 'steps': [{**midnight, 'start': BASE + 60}]}
         incomplete_reference = {**forecast, 'daily_default_cost': {
             **forecast['daily_default_cost'], 'seconds': end - start - 60.}}
-        for unavailable in (missing_endpoint, incomplete_reference):
+        for unavailable in (missing_endpoint, incomplete_plan, incomplete_reference):
             cost = a.daily_cost(BASE, unavailable, True, False)
             self.assertEqual(cost['default_sek'], 75.)
             self.assertIsNone(cost['default_reserve_adjustment_sek'])
         a.days['2026-11-04']['seconds'] -= 300
-        self.assertIsNone(a.daily_cost(BASE, forecast, True, False)['default_reserve_adjustment_sek'])
+        cost = a.daily_cost(BASE, forecast, True, False)
+        self.assertTrue(cost['smart_partial'])
+        self.assertEqual(cost['smart_sek'], 32.)
+        self.assertEqual(cost['default_reserve_adjustment_sek'], -10.25)
+        self.assertEqual(cost['default_sek'], 64.75)
         self.assertIsNone(a.daily_cost(BASE, forecast, False, False)['default_reserve_adjustment_sek'])
 
     def test_daily_cost_tracks_local_midnight_across_dst(self):

@@ -277,11 +277,14 @@ class Accounting:
         if reference.get('day') != start:
             reference = {}
         smart = None if actual is None and future is None else (actual or 0.) + (future or 0.)
-        smart_partial = past < cutoff - start - 1. or projected['seconds'] < end - cutoff - 1.
+        future_partial = projected['seconds'] < end - cutoff - 1.
+        smart_partial = past < cutoff - start - 1. or future_partial
         default_partial = reference.get('seconds', 0.) < end - start - 1.
         default = reference.get('sek')
+        # A gap in recorded electricity leaves the total partial. The
+        # midnight heat comparison only depends on the two modelled end states.
         adjustment = (reserve_adjustment(reference, reserve_at(steps, end))
-                      if default is not None and not (smart_partial or default_partial) else None)
+                      if default is not None and not (future_partial or default_partial) else None)
         return {'start': start, 'end': end, 'smart_sek': smart,
                 'default_sek': default + adjustment if adjustment is not None else default,
                 'default_raw_sek': default, 'default_reserve_adjustment_sek': adjustment,
