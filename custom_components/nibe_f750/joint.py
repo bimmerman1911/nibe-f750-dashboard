@@ -18,15 +18,15 @@ from .predictive import DEFAULTS, MARKET_HORIZON_SECONDS, thermal_step
 from .dhw import policy, charge, next_deadline
 from .timing import improve as improve_timing
 from .work import ReservedBudget
-from .coordination import COMMIT_SECONDS, committed_offset, differential_rate, sustaining_supply_target
+from .coordination import (COMMAND_SECONDS, COMMIT_SECONDS, COMPRESSOR_ONLY_DM_FLOOR,
+                           committed_offset, compressor_only_supply_target, differential_rate,
+                           sustaining_supply_target)
 from .temporary_heat import EVENT_SECONDS, NO_HEAT, cooler_room_needs_heat, forecast_warmth, limit_offset_drop
 from .economics import Recovery, plan_limits, recovery_limits, room_heat_shortfall, selection_key
 from .space_heat import compressor_kw, space_heating_estimate
 from .dispatch import HeatSchedule, dispatch, transfers as dispatch_transfers
 from .native_curve import HeatingCurve
 from .plan_costs import day_bounds
-
-COMMAND_SECONDS=960.
 
 @dataclass(frozen=True, slots=True)
 class DeferHeat:
@@ -726,6 +726,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 # Use the same bounded search over these modes as other rollouts.
             if protect:
                 target = max(previous.supply, indoor_mean + first_cap / conductance)
+                if aux_limit <= 0. or not chunks[0].get('inline_allowed', True):
+                    target = max(target, compressor_only_supply_target(previous.supply, previous.dm))
                 wanted = sample['offset'] + (target - sample['required']
                          + 1.2 * (chunks[0]['outdoor'] - sample['outside'])) / gain
                 floor = next((v for v in levels if v >= wanted), levels[-1])
@@ -790,7 +792,12 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             compressor=0. if dhw or not running else max(chunk_cap*min_hz/hz_limit,min(chunk_cap,heat))
                             extra=0. if dhw or dm>response.get('aux_dm',-700) else min(allowed_aux,max(0,heat-chunk_cap))
                             q=compressor+extra
-                            dm=primary_degree_minutes_step(dm,supply,required,h)
+                            next_dm = primary_degree_minutes_step(dm, supply, required, h)
+                            if allowed_aux <= 0.:
+                                # A deficit observed below the compressor-only
+                                # floor can recover without a simulated reset.
+                                next_dm = max(min(dm, COMPRESSOR_ONLY_DM_FLOOR), next_dm)
+                            dm = next_dm
                             ambient = r + sum(extra_warmth) / 2
                             hz=reference_hz*fraction if dhw else hz_limit*compressor/chunk_cap
                             equilibrium = ambient + q / conductance

@@ -1,6 +1,6 @@
 """Control policy. No Home Assistant imports or cloud access."""
 import math
-from .coordination import committed_offset, sustaining_supply_target
+from .coordination import COMMIT_SECONDS, committed_offset, compressor_only_supply_target, sustaining_supply_target
 from .temporary_heat import NO_HEAT, cooler_room_needs_heat, limit_offset_drop
 
 C1 = 'number.vp_heating_offset_climate_system_1'
@@ -53,6 +53,21 @@ def offset_levels(control):
     return [round(lower + i * step, 10) for i in range(count)] if count <= 2048 else []
 
 
+def primary_target_settling(states, now, changed):
+    """Require a stable target report after a recent primary offset change."""
+    primary = states.get(C1)
+    if reported_change := getattr(primary, 'last_changed', None):
+        changed = max(changed, reported_change.timestamp())
+    if not 0 <= now - changed < COMMIT_SECONDS:
+        return False
+    target = states.get(REQUIRED)
+    if not fresh(target, now):
+        return True
+    target_changed = getattr(target, 'last_changed', None)
+    since = max(changed, target_changed.timestamp()) if target_changed else changed
+    return target.last_reported.timestamp() - since < 120.
+
+
 def capacity_balance(states, now, room_min, room_max, response, compressor_heat_kw):
     """Find a C1 target for a cold secondary room with a fully loaded compressor."""
     if not response or (number(response.get('windows')) or 0) < 6:
@@ -99,6 +114,34 @@ def capacity_balance(states, now, room_min, room_max, response, compressor_heat_
     return {'offset': level, 'target_c': target + gain * (level - offset)}
 
 
+def live_capacity_floor(states, now, current, response, compressor_heat_kw, compressor_only):
+    """Translate sustained heating demand using the current primary curve."""
+    entities = (C1, SUPPLY, REQUIRED, 'sensor.vp_degree_minutes_2')
+    if not all(fresh(states.get(e), now) for e in entities):
+        return None
+    reported = [states[e].last_reported.timestamp() for e in entities]
+    if now - min(reported) > 300 or max(reported) - min(reported) > 120:
+        return None
+    for entity in ('sensor.vp_status', 'sensor.vp_status_compressor'):
+        status = states.get(entity)
+        if fresh(status, now) and any(word in status.state.lower() for word in ('defrost', 'avfrost')):
+            return None
+    supply, target, dm = (number(states[e].state) for e in entities[1:])
+    if None in (supply, target, dm) or not (5 <= supply <= 90 and 5 <= target <= 80 and -3000 <= dm <= 1000):
+        return None
+    gain = number(response.get('offset_gain')) or 2.5
+    levels = offset_levels(states[C1])
+    if not levels or not 0 < gain <= 10:
+        return None
+    if compressor_only:
+        needed = compressor_only_supply_target(supply, dm)
+    else:
+        needed = sustaining_supply_target(supply, dm, compressor_heat_kw, response.get('theta', (.35, .25, .75, 0.)))
+        if needed is None:
+            needed = supply + 3.
+    return next((v for v in levels if target + gain * (v - current) >= needed), levels[-1])
+
+
 def thermostat_offset(current, cold_room, target):
     """Choose the primary offset from room temperature alone."""
     error = target - cold_room
@@ -110,7 +153,8 @@ def thermostat_offset(current, cold_room, target):
 
 
 def calculate(states, now, hour, persistent_shortfall=False, control=None, options=None,
-              response=None, compressor_heat_kw=4.2, recovery_offset=None, temporary_heat=NO_HEAT):
+              response=None, compressor_heat_kw=4.2, recovery_offset=None, temporary_heat=NO_HEAT,
+              target_settling=False, compressor_only=False):
     """Return bounded setting requests; release negative coasting if inputs fail."""
     if not all(fresh(states.get(e), now) and number(states[e].state) is not None for e in REQUIRED_READINGS):
         return release_coast(states,now)
@@ -169,6 +213,16 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
         max_diff = number((options or {}).get('compressor_max_supply_diff_c')) or 10.
         next1 = limit_offset_drop(next1, current1, value(SUPPLY), value(REQUIRED), gain, max_diff,
                               offset_levels(primary))
+    temporary_heat_trim = next1 != planned_offset
+    before_protection = next1
+    if (control and not control.get('locked') and recovery_offset is None
+            and maximum is not None and max(r1, r2) <= maximum):
+        if target_settling:
+            next1 = max(next1, current1)
+        elif control.get('protect_heating_capacity') and fresh(states.get(PRIORITY), now):
+            if states[PRIORITY].state in ('Heating', 'Off'):
+                floor = live_capacity_floor(states, now, current1, response or {}, compressor_heat_kw, compressor_only)
+                next1 = max(next1, current1 if floor is None else floor)
     shortfall = bool(heating and water_valid and value(SUPPLY) < value(REQUIRED)-2)
     # C2 follows the measured primary room so that the floor circuit does not
     # draw more heat when it is already warmer than the radiator circuit.
@@ -201,7 +255,8 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
             if lo is not None and hi is not None and lo <= proposed <= hi and abs(number(state.state)-proposed) > .01:
                 writes.append((entity, proposed))
     return {'targets': [target1, r1], 'writes': writes, 'shortfall': shortfall,
-            'capacity_balance': balance, 'offset_c1': next1, 'temporary_heat_trim': next1 != planned_offset}
+            'capacity_balance': balance, 'offset_c1': next1, 'temporary_heat_trim': temporary_heat_trim,
+            'primary_capacity_protected': next1 != before_protection}
 
 
 def restore_dhw(states):

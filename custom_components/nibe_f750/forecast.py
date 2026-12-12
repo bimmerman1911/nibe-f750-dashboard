@@ -5,7 +5,7 @@ import logging
 from zoneinfo import ZoneInfo
 
 from homeassistant.util import dt as dt_util
-from .engine import ROOM1, ROOM2, number, fresh, PRICE
+from .engine import C1, REQUIRED, ROOM1, ROOM2, number, fresh, PRICE
 from .predictive import prices, timeline_from_points, weather_points, DEFAULTS, active_compressor_heat
 from .joint import plan as joint_plan, _search as replay_plan, native_curve_plan
 from .inline import compare_windows, supports_window, START_GRACE
@@ -45,11 +45,23 @@ class Predictor:
         self.day_reference = None
         self.result={'status':'Waiting for forecast','message':'Loading prices and hourly weather.', 'steps':[]}
 
+    def _primary_target_drifted(self, states, now):
+        baseline = self.result.get('planning', {}).get('initial_state', {})
+        target, offset = (number(states[e].state) if fresh(states.get(e), now) else None
+                          for e in (REQUIRED, C1))
+        old_target, old_offset = (number(baseline.get(key)) for key in ('required', 'offset'))
+        if None in (target, offset, old_target, old_offset):
+            return False
+        gain = number(self.offset_response.get('offset_gain')) or 2.5
+        expected = old_target + gain * (offset - old_offset)
+        return abs(target - expected) >= 1.
+
     async def async_update(self, states, now):
         zone = ZoneInfo(getattr(getattr(self.hass, 'config', None), 'time_zone', 'Europe/Stockholm'))
         day_start, day_end = day_bounds(now, zone)
         if self.last_refresh is not None and day_start <= self.last_refresh and now-self.last_refresh < self.retry_after:
-            return self.result
+            if now < self.command_not_before or not self._primary_target_drifted(states, now):
+                return self.result
         self.last_refresh=now
         self.retry_after=900
         budget=PlanningBudget(seconds=24.)

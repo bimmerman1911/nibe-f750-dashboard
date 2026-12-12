@@ -164,6 +164,23 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'],[])
         self.assertEqual(result['message'],'Weather connection lost')
 
+    async def test_settled_primary_target_refreshes_plan_at_next_write(self):
+        hass, states, calls = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
+        states[engine.C1].state = '-5'
+        states[engine.REQUIRED].state = '37.2'
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        predictor.command_not_before = BASE + 840
+        earlier = await predictor.async_update(states, BASE)
+        self.assertEqual(earlier['planning']['initial_state']['required'], 37.2)
+        states[engine.REQUIRED].state = '27.7'
+        self.assertIs(await predictor.async_update(states, BASE + 839), earlier)
+        self.assertEqual(len(calls), 1)
+        updated = await predictor.async_update(states, BASE + 840)
+        self.assertEqual(updated['planning']['initial_state']['required'], 27.7)
+        self.assertIs(await predictor.async_update(states, BASE + 899), updated)
+        self.assertEqual(len(calls), 2)
+
     async def test_reference_timeout_leaves_the_selected_forecast_available(self):
         hass, states, _ = self.make()
         states[engine.PRICE].attributes['raw_today'] = rows(hours=2)

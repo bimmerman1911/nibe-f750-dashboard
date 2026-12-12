@@ -15,7 +15,8 @@ from .accounting import Accounting
 from .degree_recovery import DegreeMinuteRecovery
 from .predictive import DEFAULTS, active_compressor_heat
 from .supervisor import request as adaptive_request
-from .engine import restore_dhw, calculate, fresh, number, C1, C2, SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY
+from .engine import (restore_dhw, calculate, fresh, number, primary_target_settling,
+                     C1, C2, SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY)
 from .inline import CAP_ENTITY, START_GRACE, WRITE_INTERVAL, power_option, supports_window
 from .plan_journal import PlanJournal
 from .plan_costs import day_bounds
@@ -349,7 +350,7 @@ class Controller:
         return now, {
             state.entity_id: SimpleNamespace(
                 entity_id=state.entity_id, state=state.state, attributes=state.attributes,
-                last_reported=state.last_reported)
+                last_reported=state.last_reported, last_changed=getattr(state, 'last_changed', None))
             for state in self.hass.states.async_all()
         }
 
@@ -511,10 +512,15 @@ class Controller:
                 chosen.update({**bounds,'c1_transition':{'direction':self.data['c1_direction'],'time':self.data['c1_changed']}})
             response = self.offset_learner.parameters()
             recovery_offset = self.degree_recovery.offset(states, now, bounds['room_max_c'], number(response.get('offset_gain')))
+            target_settling = primary_target_settling(states, now, self.data['c1_changed'])
+            cap = states.get(CAP_ENTITY)
+            compressor_only = (not self.inline_heat_allowed
+                               or (fresh(cap, now) and cap.state == power_option(cap, 0)))
             result = calculate(states, now, dt_util.now().hour,
                 self.short_since is not None and now-self.short_since >= 900, control=chosen,options=options,
                 response=response, compressor_heat_kw=self.native_heat_kw,
-                recovery_offset=recovery_offset, temporary_heat=self.learner.temporary_heat.profile(now))
+                recovery_offset=recovery_offset, temporary_heat=self.learner.temporary_heat.profile(now),
+                target_settling=target_settling, compressor_only=compressor_only)
             if result is None:
                 result = {'targets':[], 'writes':restore_dhw(states)}
                 self.status = 'Waiting for readings'
@@ -528,6 +534,10 @@ class Controller:
                 self.control['degree_minute_recovery'] = self.degree_recovery.event
                 if recovery_offset is not None:
                     self.control['offset_c1'] = recovery_offset
+            elif result.get('primary_capacity_protected'):
+                self.control['offset_c1'] = result['offset_c1']
+                self.control['reason'] = ('Waiting for the primary supply target to settle' if target_settling
+                                          else 'Preserving compressor demand from live primary readings')
             elif result.get('temporary_heat_trim') and not self.control.get('locked'):
                 self.control['offset_c1'] = result['offset_c1']
                 self.control['reason'] = 'Keeping heat available to the cooler room.'

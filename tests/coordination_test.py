@@ -4,6 +4,7 @@ from datetime import datetime,timezone
 from integration_test import load,engine,Fixture,Store,runtime
 from runtime_quality_test import Predictor
 from joint_scenarios_test import joint,readings,timeline,NOW,MODEL
+from _nibe_test.predictive import DEFAULTS
 c=load('coordination')
 
 # Rounded readings from the cold-downstairs incident. The running compressor
@@ -32,6 +33,29 @@ def cold_secondary_states():
 
 
 class CoordinationTests(unittest.TestCase):
+    def test_supply_target_must_finish_settling_after_primary_write(self):
+        states = readings()
+        written = NOW - 903
+        states[engine.C1].last_changed = datetime.fromtimestamp(written + 40, timezone.utc)
+        target = states[engine.REQUIRED]
+        target.last_changed = datetime.fromtimestamp(NOW - 60, timezone.utc)
+        self.assertTrue(engine.primary_target_settling(states, NOW, written))
+        target.last_changed = datetime.fromtimestamp(NOW - 300, timezone.utc)
+        self.assertFalse(engine.primary_target_settling(states, NOW, written))
+
+    def test_compressor_only_simulation_holds_at_native_degree_minute_floor(self):
+        states = readings(room=19., tank=52., q=4.2)
+        states[engine.SUPPLY].state = '30'
+        states[engine.REQUIRED].state = '40'
+        states['sensor.vp_degree_minutes_2'].state = '-743'
+        slots = timeline(count=2)
+        held = {'commands': [{'start': NOW, 'end': slots[-1]['end'], 'offset': 0, 'dhw_mode': 'Economy'}]}
+        result = joint._search(slots, states, NOW, MODEL, strategy='previous', incumbent=held)
+        self.assertEqual(result['steps'][-1]['degree_minutes'], -759.)
+        with_aux = joint._search(slots, states, NOW, {**MODEL, 'auxiliary_limit_kw': 6.5},
+                                 strategy='previous', incumbent=held)
+        self.assertLess(with_aux['steps'][-1]['degree_minutes'], -759.)
+
     def test_cold_secondary_uses_sustainable_primary_target_in_plan_and_dispatch(self):
         s = cold_secondary_states()
         options = {**MODEL, 'room_min_c': 19.}
@@ -129,6 +153,38 @@ class CoordinationTests(unittest.TestCase):
         self.assertTrue(all(v['offset']==6 for v in r['commands'] if v['start']<NOW+2280))
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cached_capacity_command_is_rechecked_when_cloud_gate_opens(self):
+        h = Fixture()
+        write_at = NOW + 14 * 60
+        h.time = write_at - 1
+        h.states.values.update({engine.C1: '-5', engine.ROOM1: '18.77', engine.ROOM2: '18.87',
+            engine.SUPPLY: '29.7', engine.REQUIRED: '27.7', 'sensor.vp_degree_minutes_2': '-743',
+            'sensor.vp_current_compressor_frequency': '69', 'sensor.vp_max_compressor_frequency': '70',
+            'sensor.vp_hot_water_top_bt7': '51.2', 'sensor.vp_hot_water_charging_bt6': '51.2'})
+        Store.saved = {'last_cycle': write_at - 902, 'last_attempt': write_at - 902,
+                       'c1_direction': -1., 'c1_changed': write_at - 902}
+        Store.other = {}
+
+        class CachedPlan(Predictor):
+            async def async_update(self, states, now):
+                command = {'start': write_at, 'end': write_at + 960, 'offset': -10., 'dhw_mode': 'Economy',
+                           'action': 'heat', 'protect_heating_capacity': True}
+                held = {**command, 'start': NOW, 'end': write_at, 'offset': -5., 'locked': True}
+                return {'generated_at': NOW, 'planner': 'joint',
+                        'model': {**DEFAULTS, 'room_min_c': 18.5, 'room_target_c': 20., 'room_max_c': 22.},
+                        'steps': [{**command, 'room': 18.8, 'water': 51.2, 'hz': 67., 'inline_kw': 0.}],
+                        'commands': [held, command]}
+
+        controller = runtime.Controller(h, clock=lambda: h.time, predictor=CachedPlan())
+        await controller.async_start()
+        self.assertEqual(h.calls, [])
+        h.time = write_at
+        await controller.async_tick()
+        primary = [(when, data['value']) for when, _, _, data in h.calls if data['entity_id'] == engine.C1]
+        self.assertEqual(primary, [(write_at, -3.)])
+        self.assertEqual(controller.control['offset_c1'], -3.)
+        await controller.async_stop()
+
     async def test_fallback_balances_at_the_next_permitted_write(self):
         h = Fixture()
         h.time = NOW

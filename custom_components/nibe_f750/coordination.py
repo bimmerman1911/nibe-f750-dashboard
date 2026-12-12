@@ -1,6 +1,14 @@
 """Shared primary command commitment and power-dependent room response."""
 
-COMMIT_SECONDS=2880.  # Three existing command periods; not a cloud-write timer.
+COMMAND_SECONDS = 960.
+COMMIT_SECONDS = 3 * COMMAND_SECONDS
+COMPRESSOR_ONLY_DM_FLOOR = -759.
+
+
+def compressor_only_supply_target(supply, degree_minutes):
+    """Keep enough positive C1 supply error to reach or hold the native floor."""
+    backlog = max(0., degree_minutes - COMPRESSOR_ONLY_DM_FLOOR)
+    return supply + 1. + backlog / (COMMAND_SECONDS / 60.)
 
 
 def committed_offset(proposed,current,direction,changed,now,emergency=False):
