@@ -390,7 +390,7 @@ def native_curve_plan(slots, states, now, model, response, min_hz, max_hz, curve
 
 def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
          command_not_before=None, budget=None, emitter=None, width=18, strategy=None, incumbent=None,
-         supply_response=None):
+         supply_response=None, assess_inline_comfort=False):
     m={**DEFAULTS,**(model or {})};response=response or {}
     native_reference = isinstance(strategy, HeatingCurve)
     tables = m.pop('_space_heat_tables', {})
@@ -405,7 +405,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     for key,lo,hi in (('heat_loss_kw_per_k',.001,15),('thermal_capacity_kwh_per_k',1,200),
                       ('compressor_heat_kw',.1,20),('dhw_heat_kw',.1,20),('tank_capacity_kwh_per_k',.01,5),
                       ('compressor_max_supply_diff_c',1,25),
-                      ('room_min_c',5,35),('room_target_c',5,35),('room_max_c',5,35),
+                      ('room_min_c',5,35),('room_target_c',5,35),('room_max_c',5,35),('inline_room_min_c',16,23),
                       ('tank_min_c',10,80),('tank_target_c',10,80),('tank_max_c',20,80)):
         numeric(key,lo,hi)
     for key,default,lo,hi in (('internal_gain_kw',0,-10,20),('heating_lag_hours',1,0,12),
@@ -495,7 +495,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     if not isinstance(gain,(int,float)) or not math.isfinite(gain) or not 0<gain<=10:raise ValueError('Invalid native offset gain')
     balance_uncertainty = building.get('recent_balance_error_c') or 0.
     uncertainty=min(.25,max(.05,m['response_uncertainty_c']*.5,balance_uncertainty*.5),max(0,(m['room_max_c']-m['room_min_c'])/4))
-    comfort_floor = m['room_min_c'] + uncertainty
+    # Score the optional inline replay at its own floor while modelling the
+    # compressor controls with their usual room bounds.
+    recovery_room_min = m['inline_room_min_c'] if assess_inline_comfort else m['room_min_c']
+    comfort_floor = recovery_room_min if assess_inline_comfort else recovery_room_min + uncertainty
     room_response=m.get('room_response',{})
     rates=[room_response.get(k,0.) for k in ('coasting_rate','heating_rate')]
     if any(not isinstance(v,(int,float)) or not math.isfinite(v) or abs(v)>.3 for v in rates):raise ValueError('Invalid differential room response')
@@ -537,7 +540,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         load=max(0,heat_loss(slots[-1],n.room)-m.get('internal_gain_kw',0.))
         return max(0,n.stored-load)*m.get('heating_lag_hours',0.)
     def terminal(n):
-        deficit=max(0,(m['room_min_c']-cold_room(n))*m['thermal_capacity_kwh_per_k']-heat_in_transit(n))
+        deficit=max(0,(recovery_room_min-cold_room(n))*m['thermal_capacity_kwh_per_k']-heat_in_transit(n))
         water_deficit=max(0,m['tank_min_c']-n.water)*m['tank_capacity_kwh_per_k']
         return heat_price*deficit + water_heat_price*water_deficit
     def metrics(n, hours, morning):
@@ -846,7 +849,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             tank_below=max(0,m['tank_min_c']+1-w)
                             # The uncertainty buffer breaks ties between equal-cost plans.
                             comfort_risk+=h*(max(0,below-.02)**2+max(0,above-.02)**2)
-                            deficits = (max(0., m['room_min_c']-cold), max(0., warm-m['room_max_c']),
+                            deficits = (max(0., recovery_room_min-cold), max(0., warm-m['room_max_c']),
                                         math.sqrt(.1)*max(0., m['tank_min_c']-w))
                             violation += h * sum(d*d for d in deficits)
                             end_deficit = max(deficits)
@@ -967,7 +970,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         for event in row['activity']:
             space['starts'] += int(last_mode == 'off' and event['action'] == 'heat')
             last_mode = event['action']
-    recovery=any(min(s['room1'],s['room2'])<m['room_min_c'] or max(s['room1'],s['room2'])>m['room_max_c'] or s['water']<m['tank_min_c'] for s in output)
+    recovery=any(min(s['room1'],s['room2'])<recovery_room_min or max(s['room1'],s['room2'])>m['room_max_c'] or s['water']<m['tank_min_c'] for s in output)
     # Delivered heat minus the change stored in the building is the net loss
     # after gains. This includes varying outdoor temperature and airflow.
     heat_balance = {'hours': (end - now) / 3600, 'comfort_floor_c': comfort_floor, 'coldest_room_c': best.coldest_room_c,

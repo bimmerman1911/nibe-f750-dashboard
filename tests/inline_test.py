@@ -20,7 +20,7 @@ class WindowTests(unittest.TestCase):
         states['sensor.vp_degree_minutes_2'].state = '-1200'
         states[engine.REQUIRED].state = '44'
         states[engine.C1].state = '0'
-        model = {**MODEL, 'room_min_c': 19., 'room_max_c': 21., 'heat_loss_kw_per_k': .22,
+        model = {**MODEL, 'room_min_c': 19., 'inline_room_min_c': 19., 'room_max_c': 21., 'heat_loss_kw_per_k': .22,
                  'heating_lag_hours': .5, 'dhw_morning_completed': True}
         response = {'theta': [.5,.5,.2,1.]}
         commands = {'commands': [{'start': now, 'end': slots[-1]['end'], 'offset': 0, 'dhw_mode': 'Economy'}]}
@@ -47,10 +47,26 @@ class WindowTests(unittest.TestCase):
         costs = load('plan_costs').usage(plan['power_steps'], now, result['horizon_end'])
         self.assertAlmostEqual(costs['sek'], result['model_cost'])
 
-    def test_does_not_offer_for_a_small_comfort_simulation_error(self):
-        base = {'model': {'room_min_c': 19., 'tank_min_c': 42.}, 'morning_shortfall': 0.,
-                'constraint_violation_score': .001, 'steps': [{'room1': 18.99, 'room2': 19.1, 'water': 45}]}
+    def test_space_heat_between_the_two_minimums_does_not_trigger_inline_heat(self):
+        base = {'model': {'room_min_c': 18.5, 'inline_room_min_c': 18., 'tank_min_c': 42.},
+                'morning_shortfall': 0., 'steps': [{'room1': 18.37, 'room2': 19.1, 'water': 45}]}
         self.assertIsNone(inline.compare_windows([], base, NOW, NOW, 6.5, None, work.PlanningBudget()))
+        self.assertTrue(inline.needs_inline_heat({**base, 'model': {**base['model'], 'inline_room_min_c': 18.4}}))
+        base['steps'][0]['water'] = 41.
+        self.assertTrue(inline.needs_inline_heat(base))
+
+    def test_inline_replay_scores_its_floor_without_changing_compressor_commands(self):
+        states = readings(room=18.37, tank=52.)
+        slots = timeline(NOW, count=2, outdoor=-4.)
+        model = {**MODEL, 'room_min_c': 18.5, 'inline_room_min_c': 18., 'heat_loss_kw_per_k': .2}
+        commands = {'commands': [{'start': NOW, 'end': slots[-1]['end'], 'offset': 0, 'dhw_mode': 'Economy'}]}
+        normal = joint._search(slots, states, NOW, model, strategy='previous', incumbent=commands)
+        backup = joint._search(slots, states, NOW, model, strategy='previous', incumbent=commands,
+                               assess_inline_comfort=True)
+        self.assertEqual(normal['commands'], backup['commands'])
+        self.assertEqual(normal['steps'], backup['steps'])
+        self.assertGreater(normal['recovery']['rms_deficit_c'], 0)
+        self.assertEqual(backup['recovery']['rms_deficit_c'], 0)
 
     def test_cumulative_plan_covers_distant_cheap_quarters_within_visible_horizon(self):
         cheap = (2, 3, 28, 50)
@@ -270,12 +286,15 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
         def plan(slots, _states, _now, model, *_args, **_kwargs):
             self.assertEqual(model['auxiliary_limit_kw'], 0)
-            return {'horizon_end': slots[-1]['end'], 'steps': slots}
+            self.assertEqual(model['inline_room_min_c'], 18.)
+            return {'horizon_end': slots[-1]['end'], 'model': model, 'morning_shortfall': 0.,
+                    'steps': [{**slot, 'room1': 17.9, 'room2': 19., 'water': 49.} for slot in slots]}
 
-        with patch.object(f, 'joint_plan', side_effect=plan), patch.object(
-                f, 'compare_windows', return_value=self.plan) as compare:
+        with patch.object(f, 'joint_plan', side_effect=plan), patch.object(f, 'replay_plan', side_effect=plan) as replay, \
+                patch.object(f, 'compare_windows', return_value=self.plan) as compare:
             result = await predictor.async_update(states, BASE)
         compare.assert_called_once()
+        self.assertTrue(replay.call_args.kwargs['assess_inline_comfort'])
         self.assertEqual(result['inline_plan'], self.plan)
 
 

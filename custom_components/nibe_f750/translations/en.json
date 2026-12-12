@@ -42,6 +42,7 @@
           "tank_min_c": "Model hot-water reserve (\u00b0C)",
           "tank_target_c": "Model hot-water target (\u00b0C)",
           "tank_max_c": "Model tank ceiling (\u00b0C)",
+          "inline_room_min_c": "Minimum room temperature for inline heat (°C)",
           "inline_max_kw": "Maximum inline power (kW)",
           "default_curve_offset": "Fixed heating offset for Default"
         },

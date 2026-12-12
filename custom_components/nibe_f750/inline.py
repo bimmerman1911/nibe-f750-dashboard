@@ -39,11 +39,21 @@ def trial_slots(slots, windows):
                    'inline_allowed': any(a <= start < b for a, b in windows)}
 
 
+def needs_inline_heat(baseline):
+    """Check the room floor and the separate hot-water reserves."""
+    model = baseline['model']
+    room_min = model.get('inline_room_min_c', model['room_min_c'])
+    return baseline['morning_shortfall'] >= .5 or any(
+        min(s['room1'], s['room2']) < room_min or s['water'] <= model['tank_min_c'] - .1
+        for s in baseline['steps'])
+
+
 def candidate_windows(slots, baseline, now, earliest, horizon_end, follow_up=False):
     """Order reachable quarters by duration-weighted price, before a shortfall."""
     model = baseline['model']
+    room_min = model.get('inline_room_min_c', model['room_min_c'])
     shortfall_at = next((s['end'] for s in baseline['steps']
-                         if min(s['room1'], s['room2']) < model['room_min_c']
+                         if min(s['room1'], s['room2']) < room_min
                          or s['water'] < model['tank_min_c']), None)
     if shortfall_at is None and baseline['morning_shortfall'] > .05:
         shortfall_at = next_deadline(now, model['timezone'])
@@ -113,11 +123,9 @@ def describe_plan(windows, prediction, kw, horizon_end):
 
 def compare_windows(slots, baseline, now, earliest, kw, replay, budget, preferred=None):
     """Build a useful low-price plan, or recheck only an imminent window."""
-    model = baseline['model']
-    significant = any(min(s['room1'], s['room2']) <= model['room_min_c'] - .1
-                      or s['water'] <= model['tank_min_c'] - .1 for s in baseline['steps'])
-    if not significant and baseline['morning_shortfall'] < .5:
+    if not needs_inline_heat(baseline):
         return None
+    model = baseline['model']
 
     horizon_end = min(slots[-1]['end'], now + VISIBLE_HORIZON)
     # If the compressor already reaches the room and water targets, optional

@@ -8,7 +8,7 @@ from homeassistant.util import dt as dt_util
 from .engine import C1, REQUIRED, ROOM1, ROOM2, number, fresh, PRICE
 from .predictive import prices, timeline_from_points, weather_points, DEFAULTS, active_compressor_heat
 from .joint import plan as joint_plan, _search as replay_plan, native_curve_plan
-from .inline import compare_windows, supports_window, START_GRACE
+from .inline import compare_windows, needs_inline_heat, supports_window, START_GRACE
 from .plan_costs import DailyReference, day_bounds, reserve_at, restore_readings, usage
 from .offset import inputs
 from .native_curve import DEFAULT_OFFSET, curve_reading, fit_curve
@@ -359,19 +359,22 @@ class Predictor:
                                 'replayed_cost_after_ventilation_sek': result['model_cost']}
                 if ventilation is not None:
                     result['ventilation'] = ventilation
-                if can_plan_inline:
+                result['inline_plan'] = None
+                if can_plan_inline and budget.remaining() >= .35 and needs_inline_heat(result):
                     def replay(window_slots, kw):
                         return replay_plan(window_slots, states, now, {**model, 'auxiliary_limit_kw': kw},
                                            response, min_hz, upper_hz, self.command_not_before, budget,
-                                           response.get('emitter'), width=1, strategy='previous', incumbent=result)
+                                           response.get('emitter'), width=1, strategy='previous', incumbent=result,
+                                           assess_inline_comfort=True)
+                    baseline = replay(planned_slots, 0.)
                     earliest = max(self.command_not_before, self.inline_used_until)
                     previous = self.result.get('inline_plan') or {}
                     due = any(earliest < w['start'] + START_GRACE and w['start'] <= now
                               for w in previous.get('windows', ()))
-                    imminent = (compare_windows(planned_slots, result, now, earliest, requested_kw, replay, budget,
+                    imminent = (compare_windows(planned_slots, baseline, now, earliest, requested_kw, replay, budget,
                                                 preferred=previous) if due else None)
                     result['inline_plan'] = imminent or compare_windows(
-                        planned_slots, result, now, earliest, requested_kw, replay, budget)
+                        planned_slots, baseline, now, earliest, requested_kw, replay, budget)
                 result['daily_default_cost'] = daily_estimate
                 return result
             try:

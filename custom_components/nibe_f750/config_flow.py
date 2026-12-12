@@ -64,7 +64,7 @@ class OptionsFlow(config_entries.OptionsFlow):
             vol.Coerce(float), vol.Range(min=1, max=10))
         limits={'heat_loss_kw_per_k':(.01,1), 'thermal_capacity_kwh_per_k':(2,100),
                 'dhw_heat_kw':(1,10),'compressor_max_supply_diff_c':(1,25),
-                'room_min_c':(16,23),'room_target_c':(17,24),'room_max_c':(18,25),
+                'room_min_c':(16,23),'inline_room_min_c':(16,23),'room_target_c':(17,24),'room_max_c':(18,25),
                 'tank_min_c':(35,50),'tank_target_c':(40,55),'tank_max_c':(46,60)}
         for key,(low,high) in limits.items():
             fields[vol.Optional(key,default=self._entry.options.get(key,DEFAULTS[key]))]=vol.All(vol.Coerce(float),vol.Range(min=low,max=high))
