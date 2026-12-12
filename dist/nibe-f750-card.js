@@ -409,6 +409,7 @@ const finite=v=>typeof v==='number'?Number.isFinite(v):typeof v==='string'&&v.tr
 const stamp=v=>typeof v==='string'&&/(Z|[+-]\d{2}:\d{2})$/.test(v)?Date.parse(v):NaN;
 const escapeHTML=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const chartTimestamp=v=>Number.isFinite(v)?v<1e12?v*1000:v:NaN;
+const HOUR_MS=3600000;
 // Forecasts carry actual simulated activity, rather than Normal permission.
 function chartActivity(rows,start,end) {
   if(!Array.isArray(rows))return null; // Legacy quarter-hour forecast.
@@ -422,6 +423,42 @@ function chartActivity(rows,start,end) {
   const valid=[];
   for(const r of result){const end=valid.at(-1)?.end??start;if(r.start<end-1)continue;r.start=Math.max(r.start,end);if(r.end>r.start)valid.push(r);}
   return valid;
+}
+
+function hourlyPower(rows,now) {
+  const hours=new Map();
+  for(const row of rows){
+    const observedEnd=Math.min(row.end,now);
+    const observedSpan=observedEnd-row.start;
+    const observedDuration=Number.isFinite(row.covered_seconds)?Math.min(observedSpan,row.covered_seconds*1000):observedSpan;
+    const predicted=row.powerInterval??{start:row.start,end:row.end,duration:row.end-row.start};
+    for(const [key,value,start,end,duration] of [
+      ['actual',row.actual_kw,row.start,observedEnd,observedDuration],
+      ['predicted',row.predicted_kw,predicted.start,predicted.end,predicted.duration],
+    ]){
+      if(![value,start,end,duration].every(Number.isFinite)||duration<=0||end<=start)continue;
+      const firstHour=Math.floor(start/HOUR_MS)*HOUR_MS;
+      for(let time=firstHour;time<end;time+=HOUR_MS){
+        const from=Math.max(start,time),until=Math.min(end,time+HOUR_MS);
+        const weight=duration*(until-from)/(end-start);
+        const hour=hours.get(time)??{start:time,end:time+HOUR_MS};
+        const total=hour[key]??{start:from,end:until,energy:0,duration:0};
+        total.start=Math.min(total.start,from);
+        total.end=Math.max(total.end,until);
+        total.duration+=weight;
+        total.energy+=value*weight;
+        hour[key]=total;
+        hours.set(time,hour);
+      }
+    }
+  }
+  return [...hours.values()].sort((a,b)=>a.start-b.start).map(hour=>{
+    for(const key of ['actual','predicted']){
+      const total=hour[key];
+      if(total)hour[key]={start:total.start,end:total.end,kw:total.energy/total.duration};
+    }
+    return hour;
+  });
 }
 function normalizePrices(rows,{unit,currency='SEK',vat_percent=0,extra_per_kwh=0}={}) {
   if(!Array.isArray(rows)) throw Error('Timestamped Nord Pool prices are missing.');
@@ -715,8 +752,9 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const c=this.chartState(kind),values=[];
       if(kind==='price'){
         if(c.price!==false&&Number.isFinite(row.price))values.push(`Price ${round(row.price,3)} SEK/kWh`);
-        if(c.predicted!==false&&Number.isFinite(row.predicted_kw))values.push(`Predicted ${round(row.predicted_kw,2)} kW`);
-        if(c.actual!==false&&row.start<Date.now()&&Number.isFinite(row.actual_kw))values.push(`Observed estimate ${round(row.actual_kw,2)} kW`);
+        const hour=d.power.find(h=>h.start<=row.start&&h.end>row.start);
+        if(c.predicted!==false&&hour?.predicted)values.push(`Planned avg ${round(hour.predicted.kw,2)} kW`);
+        if(c.actual!==false&&row.start<Date.now()&&hour?.actual)values.push(`Observed avg estimate ${round(hour.actual.kw,2)} kW`);
         const estimate=chartActivity(row.inline_estimate,row.start,row.end);
         const inlineKw=estimate?.length
           ? estimate.reduce((sum,s)=>sum+s.inline_kw*(s.end-s.start),0)/(row.end-row.start)
@@ -765,11 +803,14 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
           if(['ArrowLeft','ArrowRight'].includes(e.key)){const rows=d.points.filter(r=>r.end>d.start&&r.start<d.end),i=rows.findIndex(r=>r.start===state.selected);const next=rows[Math.max(0,Math.min(rows.length-1,(i<0?0:i)+(e.key==='ArrowLeft'?-1:1)))];if(next)this.inspectChart(kind,next.start);}
         };
         if(options&&state.labels){
-          const rows=d.points.filter(r=>r.start>=d.start&&r.start<d.end),step=Math.max(1,Math.ceil(rows.length/5));
+          const powerKey=kind==='price'&&state.price===false?(state.predicted!==false?'predicted':state.actual!==false?'actual':null):null;
+          const rows=(powerKey?d.power.filter(r=>r[powerKey]):d.points).filter(r=>r.start>=d.start&&r.start<d.end);
+          const step=Math.max(1,Math.ceil(rows.length/5));
           rows.filter((_,i)=>i%step===0).forEach(row=>{
-            const value=kind==='indoor'?(state.c1!==false?row.c1:state.c2!==false?row.c2:null):state.price!==false?row.price:state.predicted!==false?row.predicted_kw:state.actual!==false?row.actual_kw:null;
+            const value=powerKey?row[powerKey].kw:kind==='indoor'?(state.c1!==false?row.c1:state.c2!==false?row.c2:null):state.price!==false?row.price:null;
             if(!Number.isFinite(value))return;
-            const text=document.createElementNS('http://www.w3.org/2000/svg','text');text.dataset.pointLabel='';text.setAttribute('x',d.left+(row.start-d.start)/(d.end-d.start)*(d.width-d.left-d.right));text.setAttribute('y',Math.max(d.top+10,Math.min(d.height-d.bottom-4,d.labelY(row)-6)));text.textContent=round(value,2);svg.append(text);
+            const time=powerKey?row[powerKey].start:row.start,y=powerKey?d.powerY(value):d.labelY(row);
+            const text=document.createElementNS('http://www.w3.org/2000/svg','text');text.dataset.pointLabel='';text.setAttribute('x',d.left+(time-d.start)/(d.end-d.start)*(d.width-d.left-d.right));text.setAttribute('y',Math.max(d.top+10,Math.min(d.height-d.bottom-4,y-6)));text.textContent=round(value,2);svg.append(text);
           });
         }
         if(state.selected!=null)this.inspectChart(kind,state.selected);
@@ -788,6 +829,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
     }
     pricePowerChart(){
       const now=Date.now(),[start,end]=this.chartBounds('price',now-43200000,now+43200000),quarter=900000,data=this.electricityData();
+      const firstHour=Math.floor(start/HOUR_MS)*HOUR_MS,lastHour=Math.ceil(end/HOUR_MS)*HOUR_MS;
       const {forecast}=this.forecastAttributes();
       const scheduleActive=this.planIsActive(forecast);
       const rows=new Map((data?.history||[]).map(r=>[r.start*1000,{...r,start:r.start*1000,end:r.end*1000}]));
@@ -798,12 +840,14 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
         const from=Math.max(now,chartTimestamp(step.start)),until=chartTimestamp(step.end);
         if(until<=from)continue;
         // A price quarter can contain multiple commands or ventilation intervals.
-        for(let t=Math.floor(Math.max(start,from)/quarter)*quarter;t<Math.min(end,until);t+=quarter){
+        for(let t=Math.floor(Math.max(firstHour,from)/quarter)*quarter;t<Math.min(lastHour,until);t+=quarter){
           const a=Math.max(t,from),b=Math.min(t+quarter,until),duration=b-a;
           if(duration<=0)continue;
-          const row=live.get(t)||{price:step.price,duration:0,power:0,inline:0,activity:[]};
+          const row=live.get(t)||{price:step.price,start:a,end:b,duration:0,power:0,inline:0,activity:[]};
           const activity=chartActivity(step.activity,a,b)??chartActivity([step],a,b);
           row.activity.push(...activity);
+          row.start=Math.min(row.start,a);
+          row.end=Math.max(row.end,b);
           row.duration+=duration;
           row.power+=(step.compressor_kw+step.inline_kw)*duration;
           row.inline+=step.inline_kw*duration;
@@ -813,8 +857,11 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       for(const [t,latest] of live)rows.set(t,{start:t,end:t+quarter,...rows.get(t),price:latest.price});
       for(const p of this._market?.prices||[]){for(let t=Math.floor(Math.max(p.start,start)/quarter)*quarter;t<Math.min(p.end,end);t+=quarter){if(t<p.start)continue;const row=rows.get(t)||{start:t,end:t+quarter};row.price=p.price;rows.set(t,row);}}
       const points=[];
-      for(let t=Math.floor(start/quarter)*quarter;t<end;t+=quarter){
+      for(let t=firstHour;t<lastHour;t+=quarter){
         const row=rows.get(t)||{start:t,end:t+quarter};
+        const archived=Number.isFinite(row.predicted_kw)?chartActivity(row.activity,row.start,row.end):null;
+        if(archived?.length)row.powerInterval={start:archived[0].start,end:archived.at(-1).end,
+          duration:archived.reduce((sum,part)=>sum+part.end-part.start,0)};
         if(row.end>now){
           row.inactive=!scheduleActive;
           row.inline_estimate=scheduleActive?forecast?.inline_plan?.activity:null;
@@ -822,16 +869,22 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
             const current=live.get(t);
             const past=t<now?(chartActivity(row.activity,t,now)??chartActivity([row],t,now)):[];
             row.activity=[...past,...(current?.activity||[])];
-            if(t>=now||row.predicted_kw==null)row.predicted_kw=current?current.power/current.duration:null;
+            if(t>=now||row.predicted_kw==null){
+              row.predicted_kw=current?current.power/current.duration:null;
+              if(current)row.powerInterval={start:current.start,end:current.end,duration:current.duration};
+            }
             row.inline_kw=current?current.inline/current.duration:null;
           }else row.inline_kw=null;
         }
         points.push(row);
       }
       const width=Math.max(320,Math.min(760,(this._width||this.clientWidth)-80)),height=220,left=38,right=38,top=24,bottom=32;
-      const pv=this.chartState('price').price===false?[]:points.map(r=>r.price).filter(Number.isFinite),lo=Math.min(0,...pv),hi=Math.max(1,...pv),powerMax=Math.max(1,...points.flatMap(r=>[this.chartState('price').predicted===false?null:r.predicted_kw,this.chartState('price').actual===false?null:r.actual_kw]).filter(Number.isFinite));
+      const state=this.chartState('price'),power=hourlyPower(points,now);
+      const pv=state.price===false?[]:points.filter(r=>r.end>start&&r.start<end).map(r=>r.price).filter(Number.isFinite);
+      const lo=Math.min(0,...pv),hi=Math.max(1,...pv);
+      const powerMax=Math.max(1,...power.flatMap(hour=>['predicted','actual']
+        .filter(key=>state[key]!==false&&hour[key]?.end>start&&hour[key]?.start<end).map(key=>hour[key].kw)));
       const x=t=>left+(t-start)/(end-start)*(width-left-right),y=v=>height-bottom-(v-lo)/(hi-lo)*(height-top-bottom),yp=v=>height-bottom-v/powerMax*(height-top-bottom),tz=data?.timezone||this._hass?.config?.time_zone||'Europe/Stockholm';
-      const state=this.chartState('price');
       const bars=points.filter(r=>r.end>start&&r.start<end&&Number.isFinite(r.price)).map(r=>{
         const inactive=r.inactive,a=Math.max(start,r.start),b=Math.min(end,r.end);
         const left=x(a),barWidth=Math.max(.5,x(b)-left-1),segments=chartActivity(r.activity,a,b);
@@ -842,8 +895,20 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
         const estimates=state.inline===false?[]:chartActivity(r.inline_estimate,a,b)||[];
         return schedule+estimates.filter(s=>s.inline_kw>0).map(s=>rect(s.start,s.end,s.action,s.inline_kw,false,true)).join('');
       }).join('');
-      const path=(key,actual)=>{let d='',open=false;for(const r of points){const t=actual?Math.min(now,r.start+quarter/2):r.start+quarter/2,v=r[key];if(!Number.isFinite(v)||(actual&&r.start>=now)||t<start||t>end){open=false;continue;}d+=`${open?'L':'M'}${x(t)} ${yp(v)} `;open=true;}return d;};
-      return this.chartShell('price','Prices & schedule',`<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Electricity prices and power"><text x="0" y="12">SEK/kWh</text><text x="${width}" y="12" text-anchor="end">kW</text>${bars}<path data-series="predicted" d="${path('predicted_kw',false)}" stroke="${scheduleActive?'#527eb5':'#8799a4'}" ${scheduleActive?'':'stroke-dasharray="4 4"'} stroke-width="2.4" fill="none"/><path data-series="actual" d="${path('actual_kw',true)}" stroke="#b6673b" stroke-width="2.4" fill="none"/><line x1="${x(now)}" x2="${x(now)}" y1="${top}" y2="${height-bottom}" stroke="#647b89" stroke-dasharray="3 4"/><text x="${x(now)+4}" y="${top+10}">Now</text><text x="0" y="${top+8}">${round(hi,2)}</text><text x="0" y="${height-bottom}">${round(lo,2)}</text><text x="${width}" y="${top+8}" text-anchor="end">${round(powerMax,1)}</text>${Array.from({length:5},(_,i)=>start+(end-start)*i/4).map(t=>`<text x="${x(t)}" y="${height-5}" text-anchor="${t===start?'start':t===end?'end':'middle'}">${clock(t,tz)}</text>`).join('')}</svg>${!scheduleActive?'<p data-plan-inactive>Future schedule inactive · archived predictions are shown for comparison.</p>':''}`,{points,start,end,width,left,right,top,bottom,height,tz,labelY:r=>this.chartState('price').price!==false?y(r.price):yp(this.chartState('price').predicted!==false?r.predicted_kw:r.actual_kw)});
+      const path=key=>{
+        let d='',previousEnd=null;
+        for(const hour of power){
+          const average=hour[key];
+          if(!average)continue;
+          const from=Math.max(start,average.start),until=Math.min(end,average.end);
+          if(until<=from)continue;
+          const level=yp(average.kw);
+          d+=(from===previousEnd?`V${level}`:`M${x(from)} ${level}`)+` H${x(until)} `;
+          previousEnd=until;
+        }
+        return d;
+      };
+      return this.chartShell('price','Prices & schedule',`<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Electricity prices and hourly average power"><text x="0" y="12">SEK/kWh</text><text x="${width}" y="12" text-anchor="end">kW · hourly avg</text>${bars}<path data-series="predicted" d="${path('predicted')}" stroke="${scheduleActive?'#527eb5':'#8799a4'}" ${scheduleActive?'':'stroke-dasharray="4 4"'} stroke-width="2.4" fill="none"/><path data-series="actual" d="${path('actual')}" stroke="#b6673b" stroke-width="2.4" fill="none"/><line x1="${x(now)}" x2="${x(now)}" y1="${top}" y2="${height-bottom}" stroke="#647b89" stroke-dasharray="3 4"/><text x="${x(now)+4}" y="${top+10}">Now</text><text x="0" y="${top+8}">${round(hi,2)}</text><text x="0" y="${height-bottom}">${round(lo,2)}</text><text x="${width}" y="${top+8}" text-anchor="end">${round(powerMax,1)}</text>${Array.from({length:5},(_,i)=>start+(end-start)*i/4).map(t=>`<text x="${x(t)}" y="${height-5}" text-anchor="${t===start?'start':t===end?'end':'middle'}">${clock(t,tz)}</text>`).join('')}</svg>${!scheduleActive?'<p data-plan-inactive>Future schedule inactive · archived predictions are shown for comparison.</p>':''}`,{points,power,start,end,width,left,right,top,bottom,height,tz,labelY:r=>y(r.price),powerY:yp});
     }
     async refreshIndoorHistory(force=false){
       if(!this._hass?.callApi||this.config?.demo||this._indoorBusy||(!force&&this._indoorFetched&&Date.now()-this._indoorFetched<300000))return;

@@ -216,6 +216,7 @@ try {
   await page.evaluate(()=>{
     const now=Date.now()/1000;
     const history=Array.from({length:96},(_,i)=>({start:now-43200+i*900,end:now-43200+(i+1)*900,price:.8+.5*Math.sin(i/8),inline_kw:i===4?.5:i===60?1:0,predicted_kw:i%24<12?1.3:0,actual_kw:i<48&&i!==12?(i%24<14?1.1:.15):null,action:i%24<12?'heat':'off'}));
+    [1.2,0,1.2,1.2].forEach((actual_kw,i)=>Object.assign(history[i],{actual_kw,covered_seconds:900}));
     window.smartHass.states['sensor.nibe_electricity_history']={state:'Recording',attributes:{controller_domain:'nibe_f750',electricity:{updated_at:now,timezone:'Europe/Stockholm',history,week:[{date:'2026-11-02',actual:20,baseline:25,covered_hours:24},{date:'2026-11-03',actual:18,baseline:22,covered_hours:24},{date:'2026-11-04',actual:8,baseline:10,covered_hours:4},{date:'2026-11-05',actual:999,baseline:999,covered_hours:4}]}}};
     window.jointControl={mode:'Adaptive',reason:'Using stored warmth during expensive prices',target_c:20,room_min_c:18,room_max_c:20.5,offset_c1:4,command_not_before:now+600,dhw:'Normal'};
     window.jointControl.inline_heat={state:'Scheduled', start:now+3600};
@@ -234,6 +235,15 @@ try {
     };
     const c=document.querySelector('nibe-f750-smart-card');c._error='';c.hass=window.smartHass;
   });
+  const inspection=await card.evaluate(c=>{
+    const start=Date.now()-43200000,readout=c.shadowRoot.querySelector('[data-chart="price"] .chart-inspector');
+    return [start,start+900000].map(t=>{c.inspectChart('price',t);return readout.textContent;});
+  });
+  for(const text of inspection){
+    assert.match(text,/Planned avg 1.3 kW/);
+    assert.match(text,/Observed avg estimate 0.9 kW/);
+  }
+  assert.notEqual(inspection[0],inspection[1]); // Price and activity still follow the selected quarter.
   const costCard=card.locator('.cost-fact');
   assert.deepEqual(await costCard.locator('dt').allTextContents(),['Smart Control','Default']);
   assert.deepEqual(await costCard.locator('dd').allTextContents(),['13.90 kr','18.10 kr']);
@@ -413,7 +423,7 @@ try {
     };
   });
   assert.deepEqual(splitQuarter.segments,[['heat',120,'#a3c7b7'],['dhw',780,'#b0c7df']]);
-  assert.match(splitQuarter.label,/Predicted 1\.87 kW.*DHW 13 min · Heating 2 min/);
+  assert.match(splitQuarter.label,/Planned avg 1\.87 kW.*DHW 13 min · Heating 2 min/);
   await page.evaluate(()=>{window.smartHass.states['switch.nibe_smart_control'].state='off';document.querySelector('nibe-f750-smart-card').hass=window.smartHass;});
   assert.equal(await card.locator('[data-activity="dhw"]').count(),0);
   await page.evaluate(()=>{window.smartHass.states['switch.nibe_smart_control'].state='on';document.querySelector('nibe-f750-smart-card').hass=window.smartHass;});
