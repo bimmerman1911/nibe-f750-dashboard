@@ -392,6 +392,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
          command_not_before=None, budget=None, emitter=None, width=18, strategy=None, incumbent=None,
          supply_response=None, assess_inline_comfort=False):
     m={**DEFAULTS,**(model or {})};response=response or {}
+    m.setdefault('room2_target_c', m['room_target_c'])
     native_reference = isinstance(strategy, HeatingCurve)
     tables = m.pop('_space_heat_tables', {})
     measured_flow = m.pop('_space_heat_flow', None)
@@ -405,7 +406,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     for key,lo,hi in (('heat_loss_kw_per_k',.001,15),('thermal_capacity_kwh_per_k',1,200),
                       ('compressor_heat_kw',.1,20),('dhw_heat_kw',.1,20),('tank_capacity_kwh_per_k',.01,5),
                       ('compressor_max_supply_diff_c',1,25),
-                      ('room_min_c',5,35),('room_target_c',5,35),('room_max_c',5,35),('inline_room_min_c',16,23),
+                      ('room_min_c',5,35),('room_target_c',5,35),('room2_target_c',5,35),
+                      ('room_max_c',5,35),('inline_room_min_c',16,23),
                       ('tank_min_c',10,80),('tank_target_c',10,80),('tank_max_c',20,80)):
         numeric(key,lo,hi)
     for key,default,lo,hi in (('internal_gain_kw',0,-10,20),('heating_lag_hours',1,0,12),
@@ -438,8 +440,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         raise ValueError('Native DHW comfort mode is unavailable')
     if not all(5<=r<=35 for r in rooms) or not 10<=water<=80:
         raise ValueError('Room or tank reading is outside the physical model range')
-    if not m['room_min_c']<=m['room_target_c']<=m['room_max_c']:
+    if not all(m['room_min_c'] <= m[key] <= m['room_max_c'] for key in ('room_target_c', 'room2_target_c')):
         raise ValueError('Configured comfort bounds are inconsistent')
+    setpoint_difference = m['room2_target_c'] - m['room_target_c']
+    mean_room_target = (m['room_target_c'] + m['room2_target_c']) / 2.
     requested_tank_target=m['tank_target_c']
     native_goal_limited=requested_tank_target>m['tank_max_c'] or m['tank_min_c']>m['tank_max_c']
     m['tank_target_c']=min(requested_tank_target,m['tank_max_c'])
@@ -505,8 +509,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     def room_pair(r, delta, warmth):
         return (r + baseline_rooms[0] - room + delta + warmth[0],
                 r + baseline_rooms[1] - room - delta + warmth[1])
-    def cold_room(n):
-        return min(room_pair(n.room, n.room_delta, n.temporary_warmth))
+    def cold_room(n, preference_difference=0.):
+        primary, secondary = room_pair(n.room, n.room_delta, n.temporary_warmth)
+        return min(primary, secondary - preference_difference)
     profile=m.get('dhw_profile',[m['dhw_draw_kw']]*24)
     if len(profile)!=24 or any(not math.isfinite(v) or v<0 for v in profile):raise ValueError('Invalid hourly DHW profile')
     zone=ZoneInfo(m.get('timezone','Europe/Stockholm'))
@@ -611,8 +616,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             if limited and not holding:
                 cheap=chunks[0]['price']<=median([s['price'] for s in slots[slot_index:]])
                 preferred=m['room_target_c'] if cheap else m['room_min_c']+uncertainty+.3
+                relative_room = cold_room(previous, setpoint_difference if cheap else 0.)
                 load=heat_loss(chunks[0],preferred)-m.get('internal_gain_kw',0.)
-                need=max(0.,min(first_cap,(load+(preferred-cold_room(previous))*m['thermal_capacity_kwh_per_k']/2)/first_ratio))
+                need=max(0.,min(first_cap,(load+(preferred-relative_room)*m['thermal_capacity_kwh_per_k']/2)/first_ratio))
                 desired_supply=indoor_mean+need/conductance+1.5
                 wanted=sample['offset']+(desired_supply-sample['required']+1.2*(chunks[0]['outdoor']-sample['outside']))/gain
                 offsets=[min(levels,key=lambda v:abs(v-wanted))]
@@ -630,9 +636,12 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 target=floor+(m['room_target_c']-floor)*value
                 cheap=value>=.5
                 delay=max(.5,m.get('heating_lag_hours',1.))
-                load=max(0.,heat_loss(chunks[0],cold_room(previous))-m.get('internal_gain_kw',0.))
-                projected=cold_room(previous)+(previous.stored-load)*delay/m['thermal_capacity_kwh_per_k']
-                need=max(0.,min(first_cap,(load+(target-projected)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
+                measured_cold = cold_room(previous)
+                load=max(0.,heat_loss(chunks[0],measured_cold)-m.get('internal_gain_kw',0.))
+                stored_delta = (previous.stored-load)*delay/m['thermal_capacity_kwh_per_k']
+                projected = measured_cold + stored_delta
+                projected_for_target = cold_room(previous, value * setpoint_difference) + stored_delta
+                need=max(0.,min(first_cap,(load+(target-projected_for_target)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
                 desired=indoor_mean+need/conductance
                 wanted=sample['offset']+(desired-sample['required']+1.2*(chunks[0]['outdoor']-sample['outside']))/gain
                 if not cheap and isinstance(strategy,(int,float)) and projected>m['room_min_c']+uncertainty:
@@ -642,8 +651,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     # Before the cheaper window, either coast strictly or
                     # supply only a modelled comfort bridge. They are separate
                     # complete alternatives; neither bypasses actual limits.
-                    target=m['room_target_c'] if cursor>=strategy.until else min(m['room_target_c'],m['room_min_c']+uncertainty+.1)
-                    need=max(0.,min(first_cap,(load+(target-projected)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
+                    past_defer = cursor >= strategy.until
+                    target=m['room_target_c'] if past_defer else min(m['room_target_c'],m['room_min_c']+uncertainty+.1)
+                    projected_for_target = cold_room(previous, setpoint_difference) + stored_delta if past_defer else projected
+                    need=max(0.,min(first_cap,(load+(target-projected_for_target)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
                     desired=indoor_mean+need/conductance
                     wanted=sample['offset']+(desired-sample['required']+1.2*(chunks[0]['outdoor']-sample['outside']))/gain
                     offsets=[min(levels,key=lambda v:abs(v-wanted))] if cursor>=strategy.until or strategy.bridge else [levels[0]]
@@ -857,7 +868,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                 worst = max(worst, end_deficit)
                                 last_deficit = (activity_end - now) / 3600
                             penalty+=h*(1200*(below*below+above*above)+150*tank_below*tank_below
-                                        +.05*(r-m['room_target_c'])**2+40*(extra+water_aux))
+                                        +.05*(r-mean_room_target)**2+40*(extra+water_aux))
                             # At saturation, do not reward requesting temperatures
                             # far beyond measured emitter capacity indefinitely.
                             if compressor>=chunk_cap*.95:

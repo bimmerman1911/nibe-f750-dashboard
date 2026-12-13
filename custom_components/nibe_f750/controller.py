@@ -15,7 +15,7 @@ from .accounting import Accounting
 from .degree_recovery import DegreeMinuteRecovery
 from .predictive import DEFAULTS, active_compressor_heat
 from .supervisor import request as adaptive_request
-from .engine import (restore_dhw, calculate, fresh, number, primary_target_settling,
+from .engine import (restore_dhw, calculate, fresh, number, primary_target_settling, room_setpoints,
                      C1, C2, SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY)
 from .inline import CAP_ENTITY, START_GRACE, WRITE_INTERVAL, power_option, supports_window
 from .plan_journal import PlanJournal
@@ -386,7 +386,8 @@ class Controller:
             if (preview_start is not None and self._write_window_open(now)
                     and self.forecast.get('generated_at', now) < preview_start <= now):
                 self.predictor.last_refresh = None
-        bounds = {k: options.get(k, DEFAULTS[k]) for k in ('room_min_c', 'room_target_c', 'room_max_c')}
+        bounds = {k: options.get(k, DEFAULTS[k]) for k in ('room_min_c', 'room_max_c')}
+        bounds['room_target_c'], bounds['room2_target_c'] = room_setpoints(options)
         if self.degree_recovery.observe(states, now, self.data['enabled'], self.control.get('action'), bounds['room_max_c']):
             self.data['degree_minute_recovery'] = self.degree_recovery.event
             await self.store.async_save(dict(self.data))

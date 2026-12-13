@@ -152,6 +152,15 @@ def thermostat_offset(current, cold_room, target):
     return current
 
 
+def room_setpoints(options):
+    """Resolve the preferred temperatures, inheriting C1 for older entries."""
+    primary = number(options.get('room_target_c'))
+    secondary = number(options.get('room2_target_c'))
+    primary = primary if primary is not None and 5 <= primary <= 35 else 20.
+    secondary = secondary if secondary is not None and 5 <= secondary <= 35 else primary
+    return primary, secondary
+
+
 def calculate(states, now, hour, persistent_shortfall=False, control=None, options=None,
               response=None, compressor_heat_kw=4.2, recovery_offset=None, temporary_heat=NO_HEAT,
               target_settling=False, compressor_only=False):
@@ -166,8 +175,8 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
         return number(state.state) if state else None
     # Fallback is an ordinary stable thermostat, using the configured preference.
     # A lower comfort minimum is a planning constraint, not a price switch.
-    preferred=number((options or {}).get('room_target_c',20.))
-    target1=preferred if preferred is not None and 5<=preferred<=35 else 20.
+    target1, preferred2 = room_setpoints(options or {})
+    setpoint_difference = preferred2 - target1
     if control is not None:
         target1 = float(control['target_c'])
     if control is not None and 'offset_c1' in control:
@@ -177,7 +186,7 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
             control.get('protect_heating_capacity') or min(r1,r2)<control.get('room_min_c',19.)
             or max(r1,r2)>control.get('room_max_c',20.5))
     else:
-        next1 = thermostat_offset(current1, min(r1, r2), target1)
+        next1 = thermostat_offset(current1, min(r1, r2 - setpoint_difference), target1)
     maximum=number((options or {}).get('room_max_c',max(20.5,target1)))
     if control is None and maximum is not None and max(r1,r2)>maximum:
         next1=min(next1,current1-1)
@@ -224,13 +233,19 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
                 floor = live_capacity_floor(states, now, current1, response or {}, compressor_heat_kw, compressor_only)
                 next1 = max(next1, current1 if floor is None else floor)
     shortfall = bool(heating and water_valid and value(SUPPLY) < value(REQUIRED)-2)
-    # C2 follows the measured primary room so that the floor circuit does not
-    # draw more heat when it is already warmer than the radiator circuit.
-    secondary_error = r1 - r2
+    # C2 follows the measured primary room at the configured temperature
+    # difference. Suspend a positive C2 preference when primary heat is scarce.
+    target2 = r1 + setpoint_difference
+    if setpoint_difference > 0.:
+        upstairs_cold = minimum is not None and r1 < minimum
+        if upstairs_cold or balance or (persistent_shortfall and shortfall):
+            target2 = r1
+        elif maximum is not None:
+            target2 = min(target2, maximum)
+    secondary_error = target2 - r2
     secondary=states.get(C2_REQUIRED)
     secondary_target=number(secondary.state) if fresh(secondary,now) else None
-    # Freeze upward shunt integration at primary supply saturation. This never
-    # reduces the secondary offset merely because that room is colder.
+    # Freeze upward shunt integration at primary supply saturation.
     saturated=bool(balance or (water_valid and secondary_target is not None and secondary_target>=value(SUPPLY)-1.))
     if secondary_error < -.3 or (persistent_shortfall and shortfall and secondary_error < 0.):
         next2 = current2 - 1
@@ -254,7 +269,7 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
             lo, hi = (number(state.attributes.get(k)) for k in ('min', 'max'))
             if lo is not None and hi is not None and lo <= proposed <= hi and abs(number(state.state)-proposed) > .01:
                 writes.append((entity, proposed))
-    return {'targets': [target1, r1], 'writes': writes, 'shortfall': shortfall,
+    return {'targets': [target1, target2], 'writes': writes, 'shortfall': shortfall,
             'capacity_balance': balance, 'offset_c1': next1, 'temporary_heat_trim': temporary_heat_trim,
             'primary_capacity_protected': next1 != before_protection}
 

@@ -32,6 +32,17 @@ class RuntimeQualityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c1['value'],4)
         await controller.async_stop()
 
+    async def test_distinct_room_setpoints_change_the_downstairs_following_target(self):
+        predictor = Predictor({'room_min_c': 18., 'room_target_c': 21., 'room2_target_c': 19.5, 'room_max_c': 22.})
+        self.hass.states.values.update({engine.ROOM1: '20', engine.ROOM2: '19.1'})
+        controller = runtime.Controller(self.hass, clock=lambda: self.hass.time, predictor=predictor)
+        await controller.async_start()
+        self.assertEqual(controller.targets, [21., 18.5])
+        self.assertEqual(controller.control['room2_target_c'], 19.5)
+        writes = [data for _, _, _, data in self.hass.calls if data['entity_id'] == engine.C2]
+        self.assertEqual(writes, [{'entity_id': engine.C2, 'value': -1.}])
+        await controller.async_stop()
+
     async def test_no_op_cycle_does_not_block_a_new_necessary_command(self):
         self.hass.states.values.update({engine.ROOM1:'20',engine.ROOM2:'20',engine.DHW:'Normal'})
         controller=runtime.Controller(self.hass,clock=lambda:self.hass.time,predictor=Predictor())

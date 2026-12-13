@@ -100,6 +100,18 @@ class JointScenarios(unittest.TestCase):
         self.assertGreaterEqual(min(s['room1'] for s in flexible['steps']),18.)
         self.assertGreaterEqual(min(s['room1'] for s in tighter['steps']),19.)
 
+    def test_downstairs_setpoint_guides_the_price_aware_heating_preference(self):
+        states = readings(room=19.9, tank=52.)
+        states[engine.ROOM2].state = '19.6'
+        slots = timeline(count=8, outdoor=6., price=lambda i: 1. if i < 2 else 4.)
+        model = {**MODEL, 'room_max_c': 21.}
+        shared = joint._search(slots, states, NOW, model, width=1, strategy='flex')
+        cooler = joint._search(slots, states, NOW, {**model, 'room2_target_c': 19.},
+                               width=1, strategy='flex')
+        self.assertEqual(shared['model']['room2_target_c'], shared['model']['room_target_c'])
+        self.assertLess(cooler['commands'][0]['offset'], shared['commands'][0]['offset'])
+        self.assertGreaterEqual(cooler['heat_balance']['coldest_room_c'], model['room_min_c'])
+
     def test_saturated_reported_state_uses_observed_emitter_capacity(self):
         states=readings(room=19.265,q=4.2*87/88)
         for entity,value in {engine.C1:9,engine.SUPPLY:34.6,engine.REQUIRED:48.9,

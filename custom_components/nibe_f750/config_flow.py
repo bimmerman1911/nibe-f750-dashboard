@@ -37,8 +37,11 @@ class OptionsFlow(config_entries.OptionsFlow):
         if user_input is not None:
             errors = {key: 'invalid_weather_parameter' for key, default in DEFAULT_CORRECTION.items()
                       if not isfinite(user_input.get(key, default))}
-            values={**DEFAULTS, **user_input}
-            if not (values['room_min_c']<=values['room_target_c']<=values['room_max_c'] and values['tank_min_c']<=values['tank_target_c']<=values['tank_max_c']):
+            values = {**DEFAULTS, **user_input}
+            target2 = values.get('room2_target_c', values['room_target_c'])
+            if not (all(values['room_min_c'] <= target <= values['room_max_c']
+                        for target in (values['room_target_c'], target2))
+                    and values['tank_min_c'] <= values['tank_target_c'] <= values['tank_max_c']):
                 return self.async_abort(reason='invalid_bounds')
             if not errors:
                 options = dict(user_input)
@@ -64,8 +67,11 @@ class OptionsFlow(config_entries.OptionsFlow):
             vol.Coerce(float), vol.Range(min=1, max=10))
         limits={'heat_loss_kw_per_k':(.01,1), 'thermal_capacity_kwh_per_k':(2,100),
                 'dhw_heat_kw':(1,10),'compressor_max_supply_diff_c':(1,25),
-                'room_min_c':(16,23),'inline_room_min_c':(16,23),'room_target_c':(17,24),'room_max_c':(18,25),
+                'room_min_c':(16,23),'room_target_c':(17,24),'room2_target_c':(17,24),'room_max_c':(18,25),
+                'inline_room_min_c':(16,23),
                 'tank_min_c':(35,50),'tank_target_c':(40,55),'tank_max_c':(46,60)}
+        defaults = {**DEFAULTS, **self._entry.options}
+        defaults.setdefault('room2_target_c', defaults['room_target_c'])
         for key,(low,high) in limits.items():
-            fields[vol.Optional(key,default=self._entry.options.get(key,DEFAULTS[key]))]=vol.All(vol.Coerce(float),vol.Range(min=low,max=high))
+            fields[vol.Optional(key,default=defaults[key])]=vol.All(vol.Coerce(float),vol.Range(min=low,max=high))
         return self.async_show_form(step_id='init', data_schema=vol.Schema(fields), errors=errors)

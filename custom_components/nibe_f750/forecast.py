@@ -133,6 +133,7 @@ class Predictor:
             minimum=states.get('sensor.vp_min_compressor_frequency')
             min_hz=number(minimum.state) if minimum and fresh(minimum,now) else 20.
             model={**DEFAULTS, **{k:v for k,v in self.options.items() if k in DEFAULTS}, **self.adaptive_model}
+            model['room2_target_c'] = self.options.get('room2_target_c', model['room_target_c'])
             model['timezone']=zone.key
             for slot in slots:
                 slot['local_hour']=datetime.fromtimestamp(slot['start'],zone).hour

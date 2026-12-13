@@ -181,6 +181,16 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await predictor.async_update(states, BASE + 899), updated)
         self.assertEqual(len(calls), 2)
 
+    async def test_independent_room_setpoints_reach_the_live_forecast(self):
+        hass, states, _ = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home',
+                                      'room_target_c': 20.3, 'room2_target_c': 19.2})
+        plan = await predictor.async_update(states, BASE)
+        self.assertEqual(plan['status'], 'Adaptive schedule')
+        self.assertEqual(plan['model']['room_target_c'], 20.3)
+        self.assertEqual(plan['model']['room2_target_c'], 19.2)
+
     async def test_reference_timeout_leaves_the_selected_forecast_available(self):
         hass, states, _ = self.make()
         states[engine.PRICE].attributes['raw_today'] = rows(hours=2)

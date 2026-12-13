@@ -61,9 +61,9 @@ The planner compares steady space heating, early part-load followed by recovery,
 
 The heat dispatch model now estimates condenser temperature separately at each compressor load. Both the dispatch and native replay use the same heat and power estimates. Complete cycles account for defrost, while stable 30-minute periods help learn active output between speed changes. The integration imports qualifying older observations from Home Assistant Recorder when available. Diagnostics report part-load minutes, starts and the speed ranges supported by the observations.
 
-## Secondary room temperature balancing — v0.43.1
+## Upstairs and downstairs room set points — v0.53.5
 
-C2 now follows the measured C1 room temperature. The controller raises the mixing-valve offset when downstairs is cooler and supply is available. It trims the offset when downstairs is warmer so the underfloor circuit leaves heat available for the radiators.
+Set the **C1 upstairs room set point** and **C2 downstairs room set point** under **NIBE F750 Smart Control → Configure**. Existing entries inherit the old set point for both rooms. C2 follows the measured upstairs temperature with the difference between the set points applied. For example, with 20°C upstairs and 19°C downstairs, C2 aims for one degree below the measured upstairs temperature. Extra downstairs demand yields to upstairs when it falls below the room minimum or primary supply is persistently short.
 
 ## Full-horizon heat optimisation — v0.43.0
 

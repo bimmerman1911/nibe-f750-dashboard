@@ -126,6 +126,19 @@ class CoordinationTests(unittest.TestCase):
         s[engine.SUPPLY].state='48'
         self.assertEqual(dict(engine.calculate(s,h.time,12)['writes'])[engine.C2],10)
 
+    def test_warmer_downstairs_preference_yields_to_cold_upstairs(self):
+        states = readings(room=19.2)
+        states[engine.ROOM1].state, states[engine.ROOM2].state = '18.7', '19.3'
+        options = {'room_min_c': 19., 'room_target_c': 20., 'room2_target_c': 21., 'room_max_c': 22.}
+        control = {'target_c': 20., 'offset_c1': 3., 'dhw': 'Economy'}
+        result = engine.calculate(states, NOW, 12, options=options, control=control)
+        self.assertEqual(result['targets'], [20., 18.7])
+        self.assertEqual(dict(result['writes'])[engine.C2], -1.)
+        states[engine.ROOM1].state = '19.5'
+        result = engine.calculate(states, NOW, 12, options=options, control=control)
+        self.assertEqual(result['targets'], [20., 20.5])
+        self.assertEqual(dict(result['writes'])[engine.C2], 1.)
+
     def test_missing_room_releases_negative_coast_without_guessing_room_temperature(self):
         h=Fixture();h.states.values.update({engine.C1:'-10',engine.ROOM2:'unavailable'})
         s={v.entity_id:v for v in h.states.async_all()};r=engine.calculate(s,h.time,12)
