@@ -164,13 +164,20 @@ def room_setpoints(options):
 
 def calculate(states, now, hour, persistent_shortfall=False, control=None, options=None,
               response=None, compressor_heat_kw=4.2, recovery_offset=None, temporary_heat=NO_HEAT,
-              target_settling=False, compressor_only=False):
+              target_settling=False, compressor_only=False, resuming=False):
     """Return bounded setting requests; release negative coasting if inputs fail."""
     if not all(fresh(states.get(e), now) and number(states[e].state) is not None for e in REQUIRED_READINGS):
         return release_coast(states,now)
     r1, r2, current1, current2 = (number(states[e].state) for e in REQUIRED_READINGS)
     if not 5 <= r1 <= 35 or not 5 <= r2 <= 35:
         return release_coast(states,now)
+    if resuming:
+        # Restart the thermostat and shunt from the native curve after an
+        # intentional shutdown. Keep the actual readings for write comparison.
+        current1, current2 = (
+            min(offset_levels(states[entity]) or [current], key=abs) if current == HEATING_OFF_OFFSET else current
+            for entity, current in ((C1, current1), (C2, current2))
+        )
     def value(entity):
         state = states.get(entity)
         return number(state.state) if state else None
@@ -259,11 +266,11 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
     comfort = control['dhw'] if control is not None else 'Normal'
     writes = setting_writes(states, [(C1, next1), (C2, next2), (DHW, comfort)])
     return {'targets': [target1, target2], 'writes': writes, 'shortfall': shortfall,
-            'capacity_balance': balance, 'offset_c1': next1, 'temporary_heat_trim': temporary_heat_trim,
+            'capacity_balance': balance, 'offset_c1': next1, 'offset_c2': next2, 'temporary_heat_trim': temporary_heat_trim,
             'primary_capacity_protected': next1 != before_protection}
 
 
-def setting_writes(states, candidates):
+def setting_writes(states, candidates, *, force_offsets=False):
     writes = []
     for entity, proposed in candidates:
         state = states.get(entity)
@@ -275,9 +282,29 @@ def setting_writes(states, candidates):
         else:
             lo, hi = (number(state.attributes.get(k)) for k in ('min', 'max'))
             current = number(state.state)
-            if lo is not None and hi is not None and current is not None and lo <= proposed <= hi and abs(current-proposed) > .01:
+            if (lo is not None and hi is not None and current is not None and lo <= proposed <= hi
+                    and (force_offsets or abs(current-proposed) > .01)):
                 writes.append((entity, proposed))
     return writes
+
+
+def heating_switch_writes(states, now, enabled, *, result=None, force=False):
+    """Resolve both curve offsets against the live native actuator grids."""
+    candidates = []
+    for entity, key in ((C1, 'offset_c1'), (C2, 'offset_c2')):
+        state = states.get(entity)
+        if not fresh(state, now):
+            continue
+        levels = offset_levels(state)
+        if not levels:
+            continue
+        if enabled:
+            neutral = min(levels, key=abs)
+            desired = (result or {}).get(key, neutral)
+            candidates.append((entity, min(levels, key=lambda offset: abs(desired - offset))))
+        elif HEATING_OFF_OFFSET in levels:
+            candidates.append((entity, HEATING_OFF_OFFSET))
+    return setting_writes(states, candidates, force_offsets=force)
 
 
 def restore_dhw(states):

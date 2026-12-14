@@ -67,27 +67,50 @@ class RuntimeQualityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(controller.data['space_heating_enabled'])
         await controller.async_enable_space_heating(False)
         self.assertFalse(Store.saved['space_heating_enabled'])
-        self.assertFalse(self.hass.calls)
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': engine.C1, 'value': -10}, {'entity_id': engine.C2, 'value': -10}])
+        self.assertLess(self.hass.calls[0][0], recent_write + 902)
         await controller.async_stop()
 
-        self.hass.time = recent_write + 960
+        self.hass.calls.clear()
+        state.update({engine.C1: '-10', engine.C2: '-10'})
+        self.hass.time += 60
         controller = runtime.Controller(self.hass, clock=lambda: self.hass.time, predictor=Predictor())
         await controller.async_start()
-        self.assertEqual([data for _, _, _, data in self.hass.calls],
-                         [{'entity_id': engine.C1, 'value': -10}, {'entity_id': engine.C2, 'value': -10},
-                          {'entity_id': engine.DHW, 'option': 'Normal'}])
+        self.assertFalse(self.hass.calls)
         self.assertFalse(controller.predictor.space_heating_enabled)
         self.assertFalse(controller.degree_recovery.active)
-        self.hass.calls.clear()
         self.hass.time += 960
-        state.update({engine.C1: '-10', engine.C2: '-10', engine.DHW: 'Normal',
-                      engine.ROOM1: '17', engine.ROOM2: '17'})
         await controller.async_tick()
-        self.assertFalse(self.hass.calls)
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': engine.DHW, 'option': 'Normal'}])
+        self.hass.calls.clear()
+        state.update({engine.DHW: 'Normal', engine.ROOM1: '19', engine.ROOM2: '17', engine.PRIORITY: 'Off'})
         await controller.async_enable_space_heating(True)
         self.assertTrue(controller.predictor.space_heating_enabled)
-        self.assertTrue(any(data['entity_id'] == engine.C1 and data['value'] > -10
-                            for _, _, _, data in self.hass.calls))
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': engine.C1, 'value': 4}, {'entity_id': engine.C2, 'value': 0}])
+        await controller.async_stop()
+
+    async def test_only_a_space_heating_transition_bypasses_the_write_gate(self):
+        state = self.hass.states.values
+        state.update({engine.C1: '0', engine.C2: '0', engine.ROOM1: '20', engine.ROOM2: '20'})
+        Store.saved = {'last_cycle': self.hass.time - 20, 'last_attempt': self.hass.time - 20}
+        controller = runtime.Controller(self.hass, clock=lambda: self.hass.time, predictor=Predictor())
+        await controller.async_start()
+        await controller.async_enable_space_heating(False)
+        # A quick reversal still writes both offsets when myUplink has not
+        # reported the previous switch-off yet.
+        await controller.async_enable_space_heating(True)
+        await controller.async_enable_space_heating(True)
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': engine.C1, 'value': -10}, {'entity_id': engine.C2, 'value': -10},
+                          {'entity_id': engine.C1, 'value': 0}, {'entity_id': engine.C2, 'value': 0}])
+        # A paused controller may store the preference without sending offsets.
+        await controller.async_enable(False)
+        await controller.async_enable_space_heating(False)
+        self.assertFalse(Store.saved['space_heating_enabled'])
+        self.assertEqual(len(self.hass.calls), 4)
         await controller.async_stop()
 
     async def test_existing_persisted_gate_is_supplied_to_planner_and_honoured(self):

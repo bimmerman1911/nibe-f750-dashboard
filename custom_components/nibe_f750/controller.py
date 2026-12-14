@@ -16,7 +16,7 @@ from .accounting import Accounting
 from .degree_recovery import DegreeMinuteRecovery
 from .predictive import DEFAULTS, active_compressor_heat
 from .supervisor import dhw_request, request as adaptive_request
-from .engine import (restore_dhw, calculate, fresh, number, offset_levels, primary_target_settling,
+from .engine import (restore_dhw, calculate, fresh, heating_switch_writes, number, primary_target_settling,
                      room_setpoints, setting_writes, C1, C2, DHW, HEATING_OFF_OFFSET,
                      SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY)
 from .inline import CAP_ENTITY, START_GRACE, WRITE_INTERVAL, power_option, supports_window
@@ -287,12 +287,12 @@ class Controller:
     async def async_enable_space_heating(self, enabled):
         async with self.lock:
             if self.data['space_heating_enabled'] != enabled:
-                data = {**self.data, 'space_heating_enabled': enabled, 'c1_direction': 0., 'c1_changed': 0.}
+                changes = {'space_heating_enabled': enabled, 'c1_direction': 0., 'c1_changed': 0.}
                 recovery = copy(self.degree_recovery)
                 if not enabled and recovery.finish('Space heating off', self.clock()):
-                    data['degree_minute_recovery'] = recovery.event
-                await self.store.async_save(data)
-                self.data.update(data)
+                    changes['degree_minute_recovery'] = recovery.event
+                await self.store.async_save({**self.data, **changes})
+                self.data.update(changes)
                 self.degree_recovery = recovery
                 self.short_since = None
                 if not enabled:
@@ -301,6 +301,23 @@ class Controller:
                 if self.predictor:
                     self.predictor.result = {}
                     self.predictor.last_refresh = None
+                if (self.data['enabled'] and not self.stopping
+                        and not self.hass.services.has_service('script', 'nibe_smart_control_cycle')):
+                    now, states = self._capture_readings()
+                    result = None
+                    if enabled:
+                        result = calculate(states, now, dt_util.now().hour,
+                            options=getattr(self.predictor, 'options', {}), response=self.offset_learner.parameters(),
+                            compressor_heat_kw=self.native_heat_kw, temporary_heat=self.learner.temporary_heat.profile(now),
+                            resuming=True)
+                    # Send the selected offsets even if myUplink is still
+                    # reporting values from before the previous toggle.
+                    writes = heating_switch_writes(states, now, enabled, result=result, force=True)
+                    if writes:
+                        self.control.update(space_heating_enabled=enabled,
+                                            reason='Space heating switched on' if enabled else 'Space heating switched off',
+                                            pending_writes=[{'entity': e, 'requested': v} for e, v in writes])
+                        await self._write_settings(now, states, writes)
                 self.notify()
         await self.async_tick()
 
@@ -537,8 +554,7 @@ class Controller:
             if chosen and chosen['dhw_morning_override'] != self.data['dhw_morning_pending']:
                 self.data['dhw_morning_pending'] = chosen['dhw_morning_override']
                 await self.store.async_save(dict(self.data))
-            offsets = [(entity, HEATING_OFF_OFFSET) for entity in (C1, C2)
-                       if fresh(states.get(entity), now) and HEATING_OFF_OFFSET in offset_levels(states[entity])]
+            offsets = heating_switch_writes(states, now, False)
             water_writes = (setting_writes(states, [(DHW, chosen['dhw'])]) if chosen and chosen['mode'] == 'Adaptive'
                             else restore_dhw(states))
             self.status = 'Write failed' if self.write_failed else 'Running'
@@ -546,7 +562,7 @@ class Controller:
             self.control = {'mode': 'Hot-water fallback', **(chosen or {}),
                             'reason': 'Space heating off',
                             'offset_c1': HEATING_OFF_OFFSET, 'offset_c2': HEATING_OFF_OFFSET}
-            result = {'targets': [], 'writes': setting_writes(states, offsets) + water_writes}
+            result = {'targets': [], 'writes': offsets + water_writes}
         else:
             chosen = adaptive_request(self.forecast,states,now,{**self.forecast.get('model',{}),'dhw_morning_pending':self.data['dhw_morning_pending'],'dhw_morning_completed':self._morning_completed(now)}) if self.forecast.get('steps') else None
             if chosen is not None and chosen['dhw_morning_override']!=self.data['dhw_morning_pending']:
@@ -664,11 +680,16 @@ class Controller:
             return
         if not self._write_window_open(now):
             return
+        await self._write_settings(now, states, result['writes'], device=device, fan_choice=fan_choice,
+                                   recovery_offset=recovery_offset)
+
+    async def _write_settings(self, now, states, writes, *, device=None, fan_choice=None, recovery_offset=None):
+        """Dispatch a serialized batch and reserve it durably before calling myUplink."""
         self.data['last_cycle'] = now
         await self.store.async_save(dict(self.data))
         failed = False
         attempts = []
-        for entity, value in result['writes']:
+        for entity, value in writes:
             if self.stopping:
                 break
             release = (entity == 'select.vp_comfort_mode' and value == 'Normal'
@@ -698,7 +719,7 @@ class Controller:
                         'set_value' if domain == 'number' else 'select_option',
                         {'entity_id': entity, 'value' if domain == 'number' else 'option': value}, blocking=True)
                 attempts[-1]['success'] = True
-                if entity == C1 and heating:
+                if entity == C1 and self.data['space_heating_enabled']:
                     before=number(states[entity].state)
                     if before is not None and abs(value-before)>.01:
                         if recovery_offset is None:

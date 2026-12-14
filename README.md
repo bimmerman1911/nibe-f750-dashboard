@@ -153,9 +153,9 @@ The forecast now models the F750 resetting degree minutes and stopping space hea
 
 The planner now continues updating degree minutes from C1 supply and its target during hot-water charging. It carries that balance into the forecast for when the compressor can resume space heating.
 
-## Dashboard space heating toggle — v0.54.0
+## Dashboard space heating toggle — v0.54.1
 
-The **Space heating** switch beside **Inline heater** starts on and remembers its setting. Switching it off sets both curve adjustments to −10 at the next permitted myUplink write. Smart Control schedules hot water from electricity prices and tank readings, including the 06:00 reserve. Switching space heating back on resumes room-temperature planning and adjustment. **Pause control** still pauses Smart Control as a whole.
+The **Space heating** switch beside **Inline heater** starts on and remembers its setting. While Smart Control is running, switching space heating off sends −10 to both curves immediately. Switching it back on sends the initial offsets calculated from the current room readings and resumes planning. Only the two curve offsets can bypass the current write interval. Automatic control waits for the next interval after these writes. Smart Control continues to schedule hot water from electricity prices and tank readings, including the 06:00 reserve. **Pause control** pauses Smart Control as a whole.
 
 The daily **Smart Control** estimate includes recorded consumption and the remaining hot-water plan. The **Default** heating-cost comparison is paused while space heating is off.
 
