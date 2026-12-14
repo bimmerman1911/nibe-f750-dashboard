@@ -69,8 +69,8 @@ class JournalFacts(unittest.TestCase):
         text, focus = built_in_story(story)
         self.assertEqual(focus, 'coast')
         self.assertEqual(window_price(sample['steps'], START, START + 3600.), 4.5)
-        self.assertRegex(text, r'power gets cheaper|cheaper electricity')
-        self.assertIn('Milder weather this afternoon', text)
+        self.assertRegex(text, r'power gets cheaper|power is cheaper')
+        self.assertIn('Milder weather is expected this afternoon', text)
         self.assert_general_timing(text)
         self.assertNotIn('hot water', text)
         self.assertTrue(all(route[0] == 'greeting' for route in story['routes']))
@@ -111,7 +111,7 @@ class JournalFacts(unittest.TestCase):
         story = narrative(sample)
         text, focus = built_in_story(story)
         self.assertEqual(focus, 'rest')
-        self.assertIn('heating again', text)
+        self.assertRegex(text, r'heating again this afternoon|get back to heating this afternoon')
         self.assert_general_timing(text)
         self.assertNotRegex(str(story).lower(), r'hot.water|tank|top.up|backup heat|full speed')
 
@@ -160,11 +160,36 @@ class JournalFacts(unittest.TestCase):
                           planning={'selected_strategy': 'price-aware steady'})
         steady_text, focus = built_in_story(narrative(steady))
         self.assertEqual(focus, 'steady')
-        self.assertRegex(steady_text, r'loses warmth to the outdoors|hold the rooms steady')
+        self.assertRegex(steady_text, r'steadier heating run this afternoon|heating ticking over this afternoon')
         cold = schedule(('heat', 120, 4, {'room1': 18.2, 'room2': 19}), model={'room_min_c': 19})
         story = narrative(cold)
         self.assertEqual(built_in_story(story)[1], 'comfort')
         self.assertEqual(built_in_story(story)[0].count('18.2 °C'), 1)
+
+    def test_evening_plan_names_the_actual_overnight_run_and_room_trend(self):
+        evening = datetime(2026, 12, 14, 22, 30, tzinfo=ZONE).timestamp()
+        sample = schedule(('dhw', 40, 3.23, {}),
+                          ('heat', 110, 3., {'space_heating_minutes': 110., 'space_high_minutes': 0.,
+                                             'room1': 19.9, 'room2': 20.1}),
+                          ('heat', 245, 2.5, {'space_heating_minutes': 245., 'space_high_minutes': 0.,
+                                              'room1': 19.5, 'room2': 19.7}),
+                          start=evening, planning={'selected_strategy': 'price-aware steady'},
+                          journal_context={'current_price': 3.23, 'priority': 'Hot water'})
+        text, focus = built_in_story(narrative(sample))
+        self.assertEqual(focus, 'steady')
+        self.assertRegex(text, r'steadier heating run overnight|heating ticking over overnight')
+        self.assertIn('drop to about 19.5 °C', text)
+        self.assertIn('3.2 kr/kWh', text)
+        self.assertNotRegex(text, r'hot water|loses warmth|rooms steady')
+        self.assert_general_timing(text)
+
+    def test_steady_strategy_label_cannot_promise_a_gentle_run(self):
+        sample = schedule(('heat', 120, 2., {'space_heating_minutes': 120., 'space_high_minutes': 120.}),
+                          planning={'selected_strategy': 'price-aware steady'})
+        story = narrative(sample)
+        self.assertEqual(built_in_story(story)[1], 'maintain')
+        self.assertTrue(all('this afternoon' in line for line in story['topics']['maintain']))
+        self.assertNotRegex(str(story), r'ticking over|lower output|steadier')
 
     def test_repeated_local_hour_still_reads_as_overnight(self):
         first = datetime(2026, 10, 25, 2, 0, tzinfo=ZONE, fold=0).timestamp()
@@ -190,7 +215,7 @@ class JournalFacts(unittest.TestCase):
         self.assertRegex(text, r'^(Good morning!|Morning!|Hey, good morning!)')
         self.assertEqual(focus, 'shift')
         for expected in ('full speed right now', 'about half speed', 'this afternoon', 'cheaper',
-                         '3 kr/kWh', 'house can hold enough warmth'):
+                         '3 kr/kWh', 'stay at or above 19 °C'):
             self.assertIn(expected, text)
         self.assertRegex(text, r'Tomorrow’s electricity looks cheaper|power looks cheaper tomorrow')
         self.assertTrue(all(route[:2] == ('greeting', 'shift') for route in story['routes']))
@@ -214,7 +239,7 @@ class JournalFacts(unittest.TestCase):
         text, focus = built_in_story(narrative(sample))
         self.assertEqual(focus, 'shift')
         self.assertIn('let the house coast', text)
-        self.assertIn('hold enough warmth', text)
+        self.assertIn('stay at or above 19 °C', text)
         self.assertIn('pick up again this evening when power is cheaper', text)
         self.assert_general_timing(text)
 

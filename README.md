@@ -37,9 +37,9 @@ The simulation starts from the midnight readings and uses the same electricity p
 
 When both simulations have complete forecasts through midnight, the comparison adjusts **Default** to finish with the same stored heat as Smart Control. The adjustment values the difference in building heat, heat still reaching the rooms and hot-water reserve using the model's recovery efficiencies and today's average electricity price. When Smart Control finishes with less stored heat, the adjustment lowers Default. When Smart Control finishes with more, the adjustment raises Default. A gap in recorded usage leaves the Smart Control total marked **Partial** while the midnight heat adjustment still applies.
 
-## Plan journal — v0.53.0
+## Plan journal — v0.54.2
 
-The Smart Control card shows and saves the current update from your heat pump. The pump opens with a greeting and explains its strategy for heating the house. It can describe doing more of the heating while electricity is cheaper, keeping a gentler pace to hold indoor warmth, or continuing through an expensive period because a tested alternative would let the house cool too far. Coasting refers to a sustained off period in the same activity used by the schedule chart.
+The Smart Control card shows and saves the current update from your heat pump. The pump opens with a greeting and names when the next part of the plan applies, for example a gentler run overnight or a pause this afternoon. It can describe doing more of the heating while electricity is cheaper, or continuing through an expensive period because a tested alternative would let the house cool too far. A meaningful predicted change in the cooler room's temperature can accompany the plan. Coasting refers to a sustained off period in the same activity used by the schedule chart.
 
 When price information is available, the journal gives an approximate current rate. It uses the full published day to say whether prices are steady or moving and where the current rate sits in that day's range. The journal speaks in broad parts of the day and can add weather, current operation or tomorrow's published outlook where relevant.
 

@@ -73,6 +73,16 @@ def period(timestamp, now, zone):
     return f'{"tomorrow" if days else "this"} {part}'
 
 
+def run_period(run, now, zone):
+    """Describe a forecast span in local time, including runs across midnight."""
+    start, end, _ = run
+    first = datetime.fromtimestamp(start, zone)
+    last = datetime.fromtimestamp(end, zone)
+    if first.date() == datetime.fromtimestamp(now, zone).date() and first.hour >= 21:
+        return 'overnight' if last.date() > first.date() and last.hour >= 1 else 'tonight'
+    return period(start, now, zone)
+
+
 def greetings(now, zone, last_text):
     hour = datetime.fromtimestamp(now, zone).hour
     if 5 <= hour < 12:
@@ -169,6 +179,17 @@ def coldest_room(steps, start, end):
     return min(temperatures) if temperatures and cursor >= end - 1. else None
 
 
+def room_trend(steps, start, end):
+    """Mention a meaningful forecasted change during the described run."""
+    if coldest_room(steps, start, end) is None:
+        return ''
+    temperatures = [min(row['room1'], row['room2']) for row in steps if start < row['end'] <= end + 1e-3]
+    if len(temperatures) < 2 or abs(temperatures[-1] - temperatures[0]) < .25:
+        return ''
+    direction = 'drop' if temperatures[-1] < temperatures[0] else 'rise'
+    return f' I expect the cooler room to {direction} to about {temperatures[-1]:.1f} °C.'
+
+
 def mean_space_output(steps, start, end):
     energy = covered = 0.
     for row in steps:
@@ -201,16 +222,16 @@ def cheaper_heating(steps, runs, phases, now, zone, room_min):
                 continue
         low = coldest_room(steps, peak[0], peak[1])
         comfort = (finite_number(room_min) and finite_number(low) and low >= room_min)
-        reserve = ' The forecast says the house can hold enough warmth through that stretch.' if comfort else ''
+        reserve = f' The cooler room should stay at or above {room_min:g} °C.' if comfort else ''
         resume = ''
         if peak[2] == 'off':
             later = next((r for r in runs if r[2] == 'heat' and r[0] >= peak[1] - 1. and r[1] - r[0] >= 600.), None)
             if later:
                 next_price = window_price(steps, later[0], min(later[1], later[0] + 3600.))
                 if notably_different(during, next_price) and during > next_price:
-                    resume = f' I’ll pick up again {period(later[0], now, zone)} when power is cheaper.'
+                    resume = f' I’ll pick up again {run_period(later, now, zone)} when power is cheaper.'
         ease = {'off': 'let the house coast', 'half': 'ease back to about half speed', 'gentle': 'ease off'}[peak[2]]
-        window = period(peak[0], now, zone)
+        window = run_period(peak, now, zone)
         return (
             f'I’m doing more of the heating while power is cheaper so I can {ease} during the pricier stretch {window}.{reserve}{resume}',
             f'I’m moving more of my heating into the cheaper stretch before prices rise {window}. That gives me room to {ease} when power costs more.{reserve}{resume}',
@@ -235,7 +256,8 @@ def space_strategy(forecast, steps, runs, now, zone):
         current = window_price(steps, first[0], min(first[1], now + 3600.))
         later = window_price(steps, now + 3600., min(now + 10800., runs[-1][1]))
         pricier = priced and first[1] >= now + 2700. and notably_different(current, later) and current > later
-        lead = 'I’ll keep heating through the pricier stretch.' if pricier else 'I’ll keep the heat going for now.'
+        when = run_period(first, now, zone)
+        lead = f'I’ll keep heating through the pricier stretch {when}.' if pricier else f'I’ll keep the heat going {when}.'
         caveat = ' The house may still run cooler than I’d like.' if selected_low < room_min - .15 else ''
         return 'tradeoff', (
             f'{lead} I tried waiting in the forecast, and that would have let the cooler room get too cold.{caveat}',
@@ -247,10 +269,10 @@ def space_strategy(forecast, steps, runs, now, zone):
         if forecast.get('message') == 'Forecast heating capacity falls short of the room minimum':
             aim = 'The house needs more warmth than I expect to supply in this weather.'
         elif heat:
-            when = 'for now' if heat[0] < now + 1800. else period(heat[0], now, zone)
+            when = run_period(heat, now, zone)
             aim = f'I’ll use the heating {when} to help the cooler room.'
         else:
-            aim = 'The house will have to rely on the warmth already indoors for this stretch.'
+            aim = f'The plan has little space heating scheduled {run_period(first, now, zone)}.'
         return 'comfort', (
             f'{aim} Keeping things comfy looks tight. The cooler room could dip to about {low:.1f} °C.',
             f'The cooler room may reach around {low:.1f} °C, below what we’re aiming for. {aim}',
@@ -269,35 +291,59 @@ def space_strategy(forecast, steps, runs, now, zone):
             resting = window_price(steps, pause[0], pause[1])
             heating = window_price(steps, resume[0], min(resume[1], resume[0] + 3600.))
             if notably_different(resting, heating) and resting > heating:
-                window = 'for now' if pause[0] < now + 1800. else period(pause[0], now, zone)
-                restart = period(resume[0], now, zone)
+                window = run_period(pause, now, zone)
+                restart = run_period(resume, now, zone)
                 return 'coast', (
                     f'I’m letting the house coast through the pricier stretch {window}. I’ll get back to heating {restart} once power gets cheaper.',
-                    f'I’ll save some heating for cheaper electricity {restart}. For the pricier stretch, the plan is to coast on the warmth already in the house.',
+                    f'I’ll skip the pricier stretch {window} and get back to heating when power is cheaper {restart}.',
                 )
 
-    gentle = phases and phases[0][2] in ('half', 'gentle') and phases[0][0] < now + 1800.
-    if gentle or planning.get('selected_strategy') in ('price-aware steady', 'Early part-load heating'):
+    phase = phases[0] if phases and phases[0][0] < now + 12 * 3600. else None
+    if phase and phase[2] in ('half', 'gentle'):
+        when = run_period(phase, now, zone)
+        trend = room_trend(steps, phase[0], phase[1])
+        if phase[2] == 'half':
+            return 'steady', (
+                f'I’ll keep the heating going at about half speed {when}.{trend}',
+                f'I’m planning a steadier run at about half speed {when}.{trend}',
+            )
         return 'steady', (
-            'I’m aiming for a gentler, steadier run for this stretch so the house gets a bit of heat as it loses warmth to the outdoors.',
-            'I’ll keep a little heat going for a while to hold the rooms steady. That’s the idea behind this gentler plan.',
+            f'I’ll settle into a gentler, steadier heating run {when}.{trend}',
+            f'I’ll keep the heating ticking over {when}.{trend}',
         )
     if first[2] != 'heat':
-        resume = f' I’ll start heating again {period(heat[0], now, zone)}.' if heat else ''
+        if heat:
+            when = run_period(heat, now, zone)
+            return 'rest', (
+                f'I’ll start heating again {when}.',
+                f'I’m planning to get back to heating {when}.',
+            )
+        when = run_period(first, now, zone)
         return 'rest', (
-            f'I’ll let the house use the warmth it already has for now.{resume}',
-            f'The plan is to give the house a break from heating and let it hold on to its warmth.{resume}',
+            f'I only expect a little space heating {when}.',
+            f'Space heating is mostly on standby {when}.',
         )
     pause = next((r for r in runs[1:] if r[2] == 'off' and r[1] - r[0] >= 1800.), None)
+    when = run_period(first, now, zone)
     if pause:
-        later = period(pause[0], now, zone)
+        later = run_period(pause, now, zone)
+        break_note = f'I’ll start with some heat {when}, then take a break' if when == later else (
+            f'I’ll heat {when}, then take a break {later}')
         return 'maintain', (
-            f'I’ll heat the house for a while, then let it coast {later}. The idea is to let the warmth carry over once I ease off.',
-            f'I’m putting heat into the house first. Then I’ll give it room to coast {later} on the warmth already indoors.',
+            f'I’ll heat the house first, then let it coast {later}.',
+            f'{break_note}.',
         )
+    if phase and phase[2] == 'high':
+        when = run_period(phase, now, zone)
+        trend = room_trend(steps, phase[0], phase[1])
+        return 'maintain', (
+            f'I’ll do some of the heating near full speed {when}.{trend}',
+            f'I’m planning a stronger heating run {when}.{trend}',
+        )
+    trend = room_trend(steps, first[0], first[1])
     return 'maintain', (
-        'I’m keeping some heat going to make up for the warmth the house loses to the outdoors. The plan is to hold the temperature steady.',
-        'I’ll keep topping up the warmth as the house cools. For this plan, keeping the rooms comfortable is where my effort is going.',
+        f'I’ll keep the heating going {when}.{trend}',
+        f'I’m planning to run the heating {when}.{trend}',
     )
 
 
@@ -328,8 +374,7 @@ def plan_story(forecast, runs, zone, active, inline_allowed, previous=None, last
 
     live = live_note(context) if active else ''
     if live and not (runs[0][2] == 'off' and context.get('compressor_hz') == 0.):
-        cold = finite_number(context.get('outside_c')) and context['outside_c'] <= 4.
-        supporting.insert(0, ('current', (f'It’s chilly outside, and {live}', live) if cold else (live,)))
+        supporting.insert(0, ('current', (live,)))
 
     if previous and previous[1] and focus in ('rest', 'maintain') and 0 < now - previous[0] <= 2700.:
         def next_heat(timeline):
@@ -356,8 +401,7 @@ def plan_story(forecast, runs, zone, active, inline_allowed, previous=None, last
             change = later - weather[0][1]
             if abs(change) >= 4. and (focus == 'comfort') == (change < 0.):
                 when = period(later_at, now, zone)
-                note = (f'Milder weather {when} should help the house hold its warmth.' if change > 0 else
-                        f'Colder weather {when} will make it harder to keep the warmth indoors.')
+                note = f'Milder weather is expected {when}.' if change > 0 else f'It looks colder {when}.'
                 supporting.append(('weather', (note,)))
 
     prefix = ('greeting',) if active else ('greeting', 'preview')
