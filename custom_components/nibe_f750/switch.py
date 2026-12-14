@@ -1,4 +1,4 @@
-"""Switches for Smart Control and inline heater permission."""
+"""Switches for Smart Control, inline heater permission and space heating."""
 from homeassistant.components.switch import SwitchEntity
 from .controller import DOMAIN
 from .entity import ControllerEntity
@@ -6,7 +6,7 @@ from .entity import ControllerEntity
 
 async def async_setup_entry(hass, entry, async_add_entities):
     controller = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([ControlSwitch(controller), InlineHeatSwitch(controller)])
+    async_add_entities([ControlSwitch(controller), InlineHeatSwitch(controller), SpaceHeatingSwitch(controller)])
 
 
 class ControlSwitch(ControllerEntity, SwitchEntity):
@@ -50,3 +50,24 @@ class InlineHeatSwitch(ControllerEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs):
         await self.controller.async_enable_inline_heat(False)
+
+
+class SpaceHeatingSwitch(ControllerEntity, SwitchEntity):
+    _attr_icon = 'mdi:home-thermometer-outline'
+
+    def __init__(self, controller):
+        super().__init__(controller, 'space_heating', 'NIBE Space Heating')
+
+    @property
+    def is_on(self):
+        return self.controller.data['space_heating_enabled']
+
+    @property
+    def extra_state_attributes(self):
+        return {'nibe_space_heating': True}
+
+    async def async_turn_on(self, **kwargs):
+        await self.controller.async_enable_space_heating(True)
+
+    async def async_turn_off(self, **kwargs):
+        await self.controller.async_enable_space_heating(False)

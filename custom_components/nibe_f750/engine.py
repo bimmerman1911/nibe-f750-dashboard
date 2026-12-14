@@ -16,6 +16,7 @@ C2_REQUIRED = 'sensor.vp_calculated_supply_climate_system_2'
 PRIORITY = 'sensor.vp_priority'
 PRICE = 'sensor.nordpool_kwh_se3_sek_3_10_025'
 DHW = 'select.vp_comfort_mode'
+HEATING_OFF_OFFSET = -10.
 REQUIRED_READINGS = (ROOM1, ROOM2, C1, C2)
 TELEMETRY = (*REQUIRED_READINGS, SUPPLY, REQUIRED, PRIORITY, PRICE, DHW,
  'sensor.vp_return_line_bt62', 'sensor.vp_supply_line_ep21_bt2', 'sensor.vp_return_line_ep21_bt3',
@@ -256,7 +257,13 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
     # Economy is an intentional DHW deferral preset, not a lower reserve.
     # Only a valid forecast supervisor may defer; fallback restores Normal.
     comfort = control['dhw'] if control is not None else 'Normal'
-    candidates = [(C1, next1), (C2, next2), (DHW, comfort)]
+    writes = setting_writes(states, [(C1, next1), (C2, next2), (DHW, comfort)])
+    return {'targets': [target1, target2], 'writes': writes, 'shortfall': shortfall,
+            'capacity_balance': balance, 'offset_c1': next1, 'temporary_heat_trim': temporary_heat_trim,
+            'primary_capacity_protected': next1 != before_protection}
+
+
+def setting_writes(states, candidates):
     writes = []
     for entity, proposed in candidates:
         state = states.get(entity)
@@ -267,11 +274,10 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
                 writes.append((entity, proposed))
         else:
             lo, hi = (number(state.attributes.get(k)) for k in ('min', 'max'))
-            if lo is not None and hi is not None and lo <= proposed <= hi and abs(number(state.state)-proposed) > .01:
+            current = number(state.state)
+            if lo is not None and hi is not None and current is not None and lo <= proposed <= hi and abs(current-proposed) > .01:
                 writes.append((entity, proposed))
-    return {'targets': [target1, target2], 'writes': writes, 'shortfall': shortfall,
-            'capacity_balance': balance, 'offset_c1': next1, 'temporary_heat_trim': temporary_heat_trim,
-            'primary_capacity_protected': next1 != before_protection}
+    return writes
 
 
 def restore_dhw(states):

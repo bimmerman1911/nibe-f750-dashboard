@@ -305,6 +305,9 @@ def plan_story(forecast, runs, zone, active, inline_allowed, previous=None, last
     """Put the plan's space-heating strategy first in every version of the story."""
     now = forecast['generated_at']
     hello = greetings(now, zone, last_text)
+    if forecast.get('space_heating_enabled') is False:
+        note = 'Space heating is off. I’m looking after your hot water.' if active else 'Space heating is off.'
+        return {'topics': {'greeting': hello, 'hot water': (note,)}, 'routes': [('greeting', 'hot water')]}
     if not runs:
         text = _WAITING.get(forecast.get('message'), 'I’m waiting on enough information to make a plan for the house.')
         return {'topics': {'greeting': hello, 'waiting': (text,)}, 'routes': [('greeting', 'waiting')]}

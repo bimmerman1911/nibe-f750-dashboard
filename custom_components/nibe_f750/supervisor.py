@@ -1,6 +1,6 @@
 """Translate the current planned interval into native, bounded control targets."""
 from .engine import C1, ROOM1, ROOM2, fresh, number, offset_levels
-from .dhw import policy
+from .dhw import charging_now, policy, tank_temperature
 
 
 def recovery_on_track(forecast, rooms, now, minimum):
@@ -66,13 +66,29 @@ def request(forecast, states, now, model):
     offset=min(levels,key=lambda v:abs(v-offset))
     desired=target
     reason=current.get('reason') or forecast.get('message') or 'Optimising heating offset from prices, weather and delayed heat response'
-    charging=states.get('sensor.vp_priority')
-    frequency=states.get('sensor.vp_current_compressor_frequency')
-    charging_now=bool(fresh(charging,now) and charging.state=='Hot water' and fresh(frequency,now) and (number(frequency.state) or 0)>0)
-    decision=policy(tank,charging_now,current.get('dhw_mode')=='Normal' if 'dhw_mode' in current else current['action']=='dhw',now,model,allow_pause=bool(forecast.get('planner')=='joint' and current.get('economic_pause')))
+    decision=policy(tank,charging_now(states,now),current.get('dhw_mode')=='Normal' if 'dhw_mode' in current else current['action']=='dhw',now,model,allow_pause=bool(forecast.get('planner')=='joint' and current.get('economic_pause')))
     if decision['dhw']=='Normal':
         reason=decision['dhw_reason']
     return {'offset_c1':offset,'target_c':round(desired,2),**decision,'action':current['action'],
             'reason':reason,'mode':'Adaptive','generated_at':now,
             'protect_heating_capacity':bool(current.get('protect_heating_capacity') and max(rooms)<=hi),
             'confirm_capacity_balance':bool(current.get('capacity_balance'))}
+
+
+def dhw_request(forecast, states, now, model):
+    """Recheck the tank reserve without requiring room or heating telemetry."""
+    water = tank_temperature(states, now)
+    if water is None:
+        return None
+    stamp = forecast.get('generated_at')
+    current = None
+    if forecast.get('planner') == 'dhw' and stamp is not None and 0 <= now - stamp <= 1200:
+        current = next((command for command in forecast['commands'] if command['start'] <= now < command['end']), None)
+    if current and current.get('locked'):
+        return {'dhw': current['dhw_mode'], 'dhw_reason': 'Holding hot-water mode until the planned write window',
+                'dhw_action': 'Held', 'dhw_morning_override': model.get('dhw_morning_pending', False),
+                'action': current['action'], 'mode': 'Adaptive', 'locked': True, 'hold_until': current['end']}
+    decision = policy(water, charging_now(states, now), current is None or current['dhw_mode'] == 'Normal',
+                      now, model, allow_pause=bool(current and current['economic_pause']))
+    return {**decision, 'action': current['action'] if current else 'dhw',
+            'mode': 'Adaptive' if current else 'Hot-water fallback'}

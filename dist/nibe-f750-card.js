@@ -626,7 +626,19 @@ function backendControl(states={}) {
   const id=entry?.[0]||(states['switch.nibe_smart_control']?'switch.nibe_smart_control':'input_boolean.nibe_smart_control_enabled');
   const state=states[id];
   const inline=Object.entries(states).find(([key,s])=>key.startsWith('switch.')&&s.attributes?.nibe_inline_requests===true);
-  return {id,state,inline,status:id.startsWith('switch.')?state?.attributes?.status:states['sensor.nibe_smart_control_status']?.state};
+  const heating=Object.entries(states).find(([key,s])=>key.startsWith('switch.')&&s.attributes?.nibe_space_heating===true);
+  return {id,state,inline,heating,status:id.startsWith('switch.')?state?.attributes?.status:states['sensor.nibe_smart_control_status']?.state};
+}
+
+function settingToggle(id,label,entity,onLabel,offLabel) {
+  if(!entity)return '';
+  const mode=entity[1].state,available=['on','off'].includes(mode);
+  return `<button id="${id}" class="setting-toggle" type="button" role="switch"
+    aria-label="${label}" aria-checked="${mode==='on'}" ${available?'':'disabled'}>
+    <span class="setting-track" aria-hidden="true"></span>
+    <span class="setting-text"><span>${label}</span>
+    <strong class="setting-status">${available?(mode==='on'?onLabel:offLabel):'Unavailable'}</strong></span>
+  </button>`;
 }
 const journalLogo=new URL('./plan-journal-logo.jpg',import.meta.url).href;
 const style=`
@@ -637,16 +649,21 @@ const style=`
 .cost-fact dd small{display:block;color:#526674;font-size:10px;font-weight:400}
 .controls{display:flex;flex-wrap:wrap;justify-content:center;align-items:stretch;gap:8px;margin-top:18px}
 .controls>button{flex:1 1 70px;max-width:132px;min-height:44px;padding:7px;line-height:1.2;font-size:12px}
-#inline-heater{display:inline-flex;flex-basis:102px;max-width:150px;align-items:center;justify-content:center;gap:6px;text-align:left;color:#233747;background:#fff;border-color:#cbd9df}
-#inline-heater:focus-visible{outline:2px solid #286e59;outline-offset:2px}
-#inline-heater:disabled{opacity:.65;cursor:default}
-.inline-heater-text{display:grid;gap:2px}
-.inline-heater-status{font-size:11px;color:#526674}
-.inline-heater-track{flex:0 0 26px;height:16px;border-radius:10px;background:#667885;position:relative}
-.inline-heater-track::after{content:'';position:absolute;top:3px;left:3px;width:10px;height:10px;border-radius:50%;background:#fff}
-#inline-heater[aria-checked="true"] .inline-heater-track{background:#286e59}
-#inline-heater[aria-checked="true"] .inline-heater-track::after{transform:translateX(10px)}
-#inline-heater[aria-checked="true"] .inline-heater-status{color:#286e59}
+.controls>.setting-toggle{display:inline-flex;flex-basis:108px;max-width:150px;align-items:center;justify-content:center;gap:6px;text-align:left;color:#233747;background:#fff;border-color:#cbd9df}
+.setting-toggle:focus-visible{outline:2px solid #286e59;outline-offset:2px}
+.setting-toggle:disabled{opacity:.65;cursor:default}
+.setting-text{display:grid;gap:2px}
+.setting-status{font-size:11px;color:#526674}
+.setting-track{flex:0 0 26px;height:16px;border-radius:10px;background:#667885;position:relative}
+.setting-track::after{content:'';position:absolute;top:3px;left:3px;width:10px;height:10px;border-radius:50%;background:#fff}
+.setting-toggle[aria-checked="true"] .setting-track{background:#286e59}
+.setting-toggle[aria-checked="true"] .setting-track::after{transform:translateX(10px)}
+.setting-toggle[aria-checked="true"] .setting-status{color:#286e59}
+@container(max-width:430px){
+  .controls:has(#inline-heater):has(#space-heating){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"inline heating" "control refresh"}
+  .controls:has(#space-heating)>button{max-width:none}
+  #inline-heater{grid-area:inline}#space-heating{grid-area:heating}#control{grid-area:control}#refresh{grid-area:refresh}
+}
 .plan-journal{margin-bottom:18px}.plan-journal p{overflow-wrap:anywhere}
 .journal-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
 .journal-heading h2{margin-bottom:5px}
@@ -664,7 +681,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const currentJournal=plan_journal?.[0];
       const journalRevision=currentJournal?`${currentJournal.time}:${currentJournal.narrated}`:'';
       const electricity=this.electricityData(),daily=electricity?.daily;
-      const signature=[b.id,b.state?.state,b.status,b.inline?.[0],b.inline?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,electricity?.updated_at,daily?.start,daily?.smart_sek,daily?.default_sek,daily?.smart_partial,daily?.default_partial].join('/');
+      const signature=[b.id,b.state?.state,b.status,b.inline?.[0],b.inline?.[1]?.state,b.heating?.[0],b.heating?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,electricity?.updated_at,daily?.start,daily?.smart_sek,daily?.default_sek,daily?.smart_partial,daily?.default_partial].join('/');
       if(signature!==this._controlSignature){this._controlSignature=signature;this.render();}
     }
     connectedCallback(){this._timer=setInterval(()=>{this.refresh();this.refreshIndoorHistory();this.render();},60000);this._resize=new ResizeObserver(entries=>{const width=Math.round(entries[0].contentRect.width);if(width!==this._width){this._width=width;this.render();}});this._resize.observe(this);}
@@ -763,7 +780,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
         if(c.schedule!==false){
           const activity=chartActivity(row.activity,row.start,row.end);
           if(row.inactive)values.push('Schedule inactive');
-          else if(activity){for(const mode of ['dhw','heat','off']){const seconds=activity.filter(s=>s.action===mode).reduce((n,s)=>n+(s.end-s.start)/1000,0);if(seconds>0)values.push(`${mode==='dhw'?'DHW':mode==='heat'?'Heating':'Coast'} ${seconds<60?round(seconds,1)+' s':round(seconds/60,1)+' min'}`);}}
+          else if(activity){for(const mode of ['dhw','heat','off']){const seconds=activity.filter(s=>s.action===mode).reduce((n,s)=>n+(s.end-s.start)/1000,0);if(seconds>0)values.push(`${mode==='dhw'?'DHW':mode==='heat'?'Heating':row.spaceHeatingOff?'Idle':'Coast'} ${seconds<60?round(seconds,1)+' s':round(seconds/60,1)+' min'}`);}}
           else if(row.action)values.push(row.action==='off'?'Coast':row.action==='dhw'?'DHW':'Heating');
         }
       } else if(kind==='indoor'){for(const key of ['c1','c2'])if(c[key]!==false&&Number.isFinite(row[key]))values.push(`${key.toUpperCase()} ${round(row[key],2)} °C`);values.push(row.start>Date.now()?'Plan prediction':'Recorded');
@@ -864,6 +881,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
           duration:archived.reduce((sum,part)=>sum+part.end-part.start,0)};
         if(row.end>now){
           row.inactive=!scheduleActive;
+          row.spaceHeatingOff=forecast?.space_heating_enabled===false;
           row.inline_estimate=scheduleActive?forecast?.inline_plan?.activity:null;
           if(scheduleActive){
             const current=live.get(t);
@@ -929,7 +947,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const now=Date.now(),[start,end]=this.chartBounds('indoor',now-43200000,now+43200000),state=this.chartState('indoor');
       const ids=['sensor.ovanvaning_temperature','sensor.nedervaning_temperature'];
       const forecast=Object.values(this._hass?.states||{}).find(s=>s.attributes?.controller_domain==='nibe_f750'&&s.attributes?.forecast)?.attributes.forecast;
-      const active=this.planIsActive(forecast),rows=this.config.demo?this._plan?.steps:active?forecast?.steps:[];
+      const active=this.planIsActive(forecast),rows=this.config.demo?this._plan?.steps:active&&forecast?.space_heating_enabled!==false?forecast?.steps:[];
       const times=new Set([now]);for(const id of ids)for(const r of this._indoorHistory?.[id]||[])if(r.time<=now)times.add(Math.max(now-43200000,r.time));
       for(const r of rows||[]){const t=r.end*(this.config.demo?1:1000);if(t>now&&t<=now+43200000)times.add(t);}
       const points=[...times].sort((a,b)=>a-b).map((time,i,all)=>{
@@ -952,10 +970,10 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
     }
     weatherChart(){
       const prediction=this.forecastAttributes().forecast;
-      const suggested=!this.config.demo&&prediction?.steps?.length&&prediction.steps.every(s=>Number.isFinite(s.start))?prediction.steps.map(s=>({
+      const suggested=!this.config.demo&&prediction?.steps?.filter(s=>Number.isFinite(s.start)&&Number.isFinite(s.outdoor)).map(s=>({
         ...s,start:s.start*1000,end:s.end*1000,sampleTime:Number.isFinite(s.outdoor_at)?s.outdoor_at*1000:undefined,
-      })):null;
-      const rows=suggested||this._slots||[];if(!rows.length)return '<h2>Outdoor forecast</h2><p>No continuous forecast interval is available.</p>';
+      }));
+      const rows=suggested?.length?suggested:this._slots||[];if(!rows.length)return '<h2>Outdoor forecast</h2><p>No continuous forecast interval is available.</p>';
       const tz=this._market?.tz||this._hass?.config?.time_zone||'Europe/Stockholm';
       const [start,end]=this.chartBounds('weather',rows[0].start,rows.at(-1).end);
       const samples=[];
@@ -1040,16 +1058,9 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
     render(){
       if(!this.config)return;
       const backend=backendControl(this._hass?.states),controller=!this.config.demo&&backend.state,active=controller?.state==='on';
-      const inlineHeater=controller&&backend.inline;
-      const inlineHeaterOn=inlineHeater?.[1]?.state==='on';
-      const inlineHeaterAvailable=['on','off'].includes(inlineHeater?.[1]?.state);
-      const inlineHeaterStatus=inlineHeaterAvailable?(inlineHeaterOn?'Allowed':'Blocked'):'Unavailable';
-      const inlineHeaterToggle=inlineHeater?`<button id="inline-heater" type="button" role="switch"
-        aria-label="Inline heater" aria-checked="${inlineHeaterOn}" ${inlineHeaterAvailable?'':'disabled'}>
-        <span class="inline-heater-track" aria-hidden="true"></span>
-        <span class="inline-heater-text"><span>Inline heater</span>
-        <strong class="inline-heater-status">${inlineHeaterStatus}</strong></span>
-      </button>`:'';
+      const inlineHeater=controller&&backend.inline,heating=controller&&backend.heating;
+      const settings=settingToggle('inline-heater','Inline heater',inlineHeater,'Allowed','Blocked')
+        +settingToggle('space-heating','Space heating',heating,'On','Off');
       const {plan_journal}=this.forecastAttributes();
       const market=this._market,steps=this._plan?.steps||[],model=this.config.model;
       const backendState=backend.status;
@@ -1060,11 +1071,11 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
         ${this.roomCards(steps)}</div>
         ${this.planJournal(plan_journal)}
         <div class="plots"><section class="plot">${this.pricePowerChart()}</section>${this.indoorChart()}<section class="plot">${this.weatherChart()}</section></div>
-        ${steps.length?`<p class="water-reserve">Hot water ${round(this._initial?.water)} °C · lowest modeled ${round(Math.min(...steps.map(s=>s.water)))} °C · model minimum ${round(model.dhw.min_c)} °C</p>`:''}${steps.length?`<details><summary>Schedule · ${groups.length} blocks</summary><table class="schedule"><thead><tr><th>From</th><th>Until</th><th>Action</th><th>Inline</th></tr></thead><tbody>${groups.map(g=>`<tr><td>${clock(g.start,market.tz)}</td><td>${clock(g.end,market.tz)}</td><td>${g.action==='off'?'Coast':g.action==='dhw'?'DHW':'Heat'}${g.hz?` · ${g.hz} Hz`:''}</td><td>${g.inline_kw?`${g.inline_kw} kW`:'—'}</td></tr>`).join('')}</tbody></table></details>`:''}${!this.config.demo&&!controller?'<p>Install the NIBE F750 integration through HACS, then add it under Devices & services.</p>':''}<div class="controls">${controller?`<button id="control">${active?'Pause control':'Resume control'}</button>`:''}${inlineHeaterToggle}<button id="refresh" ${this._busy?'disabled':''}>Refresh</button></div></div></ha-card>`;
+        ${steps.length?`<p class="water-reserve">Hot water ${round(this._initial?.water)} °C · lowest modeled ${round(Math.min(...steps.map(s=>s.water)))} °C · model minimum ${round(model.dhw.min_c)} °C</p>`:''}${steps.length?`<details><summary>Schedule · ${groups.length} blocks</summary><table class="schedule"><thead><tr><th>From</th><th>Until</th><th>Action</th><th>Inline</th></tr></thead><tbody>${groups.map(g=>`<tr><td>${clock(g.start,market.tz)}</td><td>${clock(g.end,market.tz)}</td><td>${g.action==='off'?'Coast':g.action==='dhw'?'DHW':'Heat'}${g.hz?` · ${g.hz} Hz`:''}</td><td>${g.inline_kw?`${g.inline_kw} kW`:'—'}</td></tr>`).join('')}</tbody></table></details>`:''}${!this.config.demo&&!controller?'<p>Install the NIBE F750 integration through HACS, then add it under Devices & services.</p>':''}<div class="controls">${controller?`<button id="control">${active?'Pause control':'Resume control'}</button>`:''}${settings}<button id="refresh" ${this._busy?'disabled':''}>Refresh</button></div></div></ha-card>`;
       this.bindCharts();
       this.shadowRoot.getElementById('control')?.addEventListener('click',async()=>{try{await this._hass.callService(backend.id.split('.')[0],active?'turn_off':'turn_on',{entity_id:backend.id});}catch(e){this._error=e.message;this.render();}});
-      this.shadowRoot.getElementById('inline-heater')?.addEventListener('click',async()=>{
-        try{await this._hass.callService('switch',inlineHeaterOn?'turn_off':'turn_on',{entity_id:inlineHeater[0]});}
+      for(const [id,entity] of [['inline-heater',inlineHeater],['space-heating',heating]]) this.shadowRoot.getElementById(id)?.addEventListener('click',async()=>{
+        try{await this._hass.callService('switch',entity[1].state==='on'?'turn_off':'turn_on',{entity_id:entity[0]});}
         catch(e){this._error=e.message;this.render();}
       });
       this.shadowRoot.getElementById('refresh')?.addEventListener('click',()=>{this.refresh(true);this.refreshIndoorHistory(true);});

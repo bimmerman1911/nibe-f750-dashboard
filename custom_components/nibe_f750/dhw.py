@@ -2,6 +2,27 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .engine import PRIORITY, fresh, number
+
+TANK_SENSORS = ('sensor.vp_hot_water_top_bt7', 'sensor.vp_hot_water_charging_bt6')
+
+
+def tank_temperature(states, now):
+    sensors = [states.get(entity) for entity in TANK_SENSORS]
+    readings = [number(sensor.state) if fresh(sensor, now) else None for sensor in sensors]
+    return sum(readings) / 2 if all(value is not None and 10 <= value <= 80 for value in readings) else None
+
+
+def charging_now(states, now):
+    priority = states.get(PRIORITY)
+    frequency = states.get('sensor.vp_current_compressor_frequency')
+    return (fresh(priority, now) and priority.state == 'Hot water'
+            and fresh(frequency, now) and (number(frequency.state) or 0.) > 0.)
+
+
+def tank_step(tank, elapsed, heat, model, draw):
+    return tank + (heat - draw - .0015 * (tank - 20)) * elapsed / model['tank_capacity_kwh_per_k']
+
 
 def next_deadline(now, zone):
     local=datetime.fromtimestamp(now,ZoneInfo(zone))

@@ -1,5 +1,6 @@
 """Persistent, serialized controller using HA's built-in myUplink setters."""
 import asyncio
+from copy import copy
 from datetime import datetime, timedelta
 import logging
 import time
@@ -14,9 +15,10 @@ from .offset import OffsetLearner
 from .accounting import Accounting
 from .degree_recovery import DegreeMinuteRecovery
 from .predictive import DEFAULTS, active_compressor_heat
-from .supervisor import request as adaptive_request
-from .engine import (restore_dhw, calculate, fresh, number, primary_target_settling, room_setpoints,
-                     C1, C2, SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY)
+from .supervisor import dhw_request, request as adaptive_request
+from .engine import (restore_dhw, calculate, fresh, number, offset_levels, primary_target_settling,
+                     room_setpoints, setting_writes, C1, C2, DHW, HEATING_OFF_OFFSET,
+                     SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY)
 from .inline import CAP_ENTITY, START_GRACE, WRITE_INTERVAL, power_option, supports_window
 from .plan_journal import PlanJournal
 from .plan_costs import day_bounds
@@ -81,6 +83,7 @@ class Controller:
         self.data['inline_zero_requested'] = None
         self.data['inline_used_until'] = 0.
         self.data['inline_heat_allowed'] = False
+        self.data['space_heating_enabled'] = True
         self.degree_recovery = DegreeMinuteRecovery()
         self.data['degree_minute_recovery'] = None
         self.data['ventilation_lease'] = {}
@@ -111,6 +114,7 @@ class Controller:
             had_inline_switch = bool(getattr(self.predictor, 'options', {}).get('inline_notify_service'))
             self.data['inline_heat_allowed'] = had_inline_switch and restored.get('inline_requests_enabled') is True
         self.data['inline_heat_allowed'] = self.data['inline_heat_allowed'] is True
+        self.data['space_heating_enabled'] = self.data['space_heating_enabled'] is not False
         self.data['inline_used_until'] = number(self.data['inline_used_until']) or 0.
         if not isinstance(self.data['ventilation_lease'], dict):
             self.data['ventilation_lease'] = {}
@@ -280,6 +284,26 @@ class Controller:
             self.notify()
         await self.async_tick()
 
+    async def async_enable_space_heating(self, enabled):
+        async with self.lock:
+            if self.data['space_heating_enabled'] != enabled:
+                data = {**self.data, 'space_heating_enabled': enabled, 'c1_direction': 0., 'c1_changed': 0.}
+                recovery = copy(self.degree_recovery)
+                if not enabled and recovery.finish('Space heating off', self.clock()):
+                    data['degree_minute_recovery'] = recovery.event
+                await self.store.async_save(data)
+                self.data.update(data)
+                self.degree_recovery = recovery
+                self.short_since = None
+                if not enabled:
+                    self.inline_active_until = None
+                self.forecast = {}
+                if self.predictor:
+                    self.predictor.result = {}
+                    self.predictor.last_refresh = None
+                self.notify()
+        await self.async_tick()
+
     async def async_reset_learning(self):
         async with self.lock:
             self.learner = ThermalLearner(self.thermal_options)
@@ -367,7 +391,8 @@ class Controller:
         except Exception:
             _LOGGER.exception('Could not prepare daily reference history')
         options = getattr(self.predictor, 'options', {}) if self.predictor else {}
-        ventilation_enabled = bool(self.predictor and options.get('ventilation_enabled', False))
+        heating = self.data['space_heating_enabled']
+        ventilation_enabled = bool(heating and self.predictor and options.get('ventilation_enabled', False))
         lease = self.data['ventilation_lease']
         device = self._ventilation_device() if self.predictor or lease else None
         if lease and lease.get('device') != device and device:
@@ -388,7 +413,7 @@ class Controller:
                 self.predictor.last_refresh = None
         bounds = {k: options.get(k, DEFAULTS[k]) for k in ('room_min_c', 'room_max_c')}
         bounds['room_target_c'], bounds['room2_target_c'] = room_setpoints(options)
-        if self.degree_recovery.observe(states, now, self.data['enabled'], self.control.get('action'), bounds['room_max_c']):
+        if heating and self.degree_recovery.observe(states, now, self.data['enabled'], self.control.get('action'), bounds['room_max_c']):
             self.data['degree_minute_recovery'] = self.degree_recovery.event
             await self.store.async_save(dict(self.data))
             if self.predictor and not self.degree_recovery.active:
@@ -438,6 +463,7 @@ class Controller:
                 next_inline = self._next_inline_window(now)
                 self.predictor.inline_used_until = self.data['inline_used_until']
                 self.predictor.inline_heat_allowed = self.inline_heat_allowed
+                self.predictor.space_heating_enabled = heating
                 self.predictor.day_reference = day_reference
                 if next_inline and now >= next_inline['start'] and self.forecast.get('generated_at', 0) < next_inline['start']:
                     self.predictor.last_refresh = None
@@ -460,7 +486,8 @@ class Controller:
                     await self.forecast_store.async_save({'records':self.prediction_log,'decisions':self.decision_log})
             except Exception:
                 # Forecast/storage problems must not interrupt the running thermostat.
-                self.forecast={'status':'Forecast unavailable','message':'See integration logs.','steps':[]}
+                self.forecast={'status':'Forecast unavailable','message':'See integration logs.','steps':[],
+                               'space_heating_enabled': heating}
                 self.predictor.result = self.forecast
                 self.predictor.retry_after = 120
                 _LOGGER.exception('NIBE forecast evaluation failed')
@@ -483,7 +510,7 @@ class Controller:
             return
         if hold_inline_writes or await self._inline_tick(states, now):
             return
-        water = all(fresh(states.get(e), now) for e in (SUPPLY, REQUIRED, PRIORITY))
+        water = heating and all(fresh(states.get(e), now) for e in (SUPPLY, REQUIRED, PRIORITY))
         short = water and states[PRIORITY].state == 'Heating' and number(states[SUPPLY].state) is not None and number(states[REQUIRED].state) is not None and float(states[SUPPLY].state) < float(states[REQUIRED].state)-2
         if short:
             if self.short_since is None:
@@ -500,6 +527,26 @@ class Controller:
             self.control = {'mode':'Paused','dhw':'Normal','dhw_action':'Restoring Normal' if self.data['release_dhw'] and restore_dhw(states) else 'Native/manual',
                             'reason':'Restoring Normal hot-water operation.' if self.data['release_dhw'] else 'Paused; hot water is under native/manual control.'}
             result = {'targets':self.targets, 'writes':restore_dhw(states) if self.data['release_dhw'] else []}
+        elif not heating:
+            model = {**DEFAULTS, **{k: v for k, v in options.items() if k in DEFAULTS},
+                     **self.learner.parameters(), **self.forecast.get('model', {}),
+                     'timezone': str(self.accounting.zone),
+                     'dhw_morning_pending': self.data['dhw_morning_pending'],
+                     'dhw_morning_completed': self._morning_completed(now)}
+            chosen = dhw_request(self.forecast, states, now, model)
+            if chosen and chosen['dhw_morning_override'] != self.data['dhw_morning_pending']:
+                self.data['dhw_morning_pending'] = chosen['dhw_morning_override']
+                await self.store.async_save(dict(self.data))
+            offsets = [(entity, HEATING_OFF_OFFSET) for entity in (C1, C2)
+                       if fresh(states.get(entity), now) and HEATING_OFF_OFFSET in offset_levels(states[entity])]
+            water_writes = (setting_writes(states, [(DHW, chosen['dhw'])]) if chosen and chosen['mode'] == 'Adaptive'
+                            else restore_dhw(states))
+            self.status = 'Write failed' if self.write_failed else 'Running'
+            self.targets = []
+            self.control = {'mode': 'Hot-water fallback', **(chosen or {}),
+                            'reason': 'Space heating off',
+                            'offset_c1': HEATING_OFF_OFFSET, 'offset_c2': HEATING_OFF_OFFSET}
+            result = {'targets': [], 'writes': setting_writes(states, offsets) + water_writes}
         else:
             chosen = adaptive_request(self.forecast,states,now,{**self.forecast.get('model',{}),'dhw_morning_pending':self.data['dhw_morning_pending'],'dhw_morning_completed':self._morning_completed(now)}) if self.forecast.get('steps') else None
             if chosen is not None and chosen['dhw_morning_override']!=self.data['dhw_morning_pending']:
@@ -551,6 +598,7 @@ class Controller:
                 self.control['reason'] = 'Rechecking the primary supply and compressor before balancing'
             self.control['fallback_release']=result.get('fallback_release',False)
             self.control['c1_commitment_until']=self.data['c1_changed']+2880. if self.data['c1_direction'] else None
+        self.control['space_heating_enabled'] = heating
         self.control['command_not_before']=max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)
         self.control['inline_heat'] = self._inline_status()
         fan_choice = None
@@ -650,7 +698,7 @@ class Controller:
                         'set_value' if domain == 'number' else 'select_option',
                         {'entity_id': entity, 'value' if domain == 'number' else 'option': value}, blocking=True)
                 attempts[-1]['success'] = True
-                if entity == C1:
+                if entity == C1 and heating:
                     before=number(states[entity].state)
                     if before is not None and abs(value-before)>.01:
                         if recovery_offset is None:
@@ -679,7 +727,7 @@ class Controller:
         return now >= max(float(self.data['last_cycle']), float(self.data['last_attempt'])) + WRITE_INTERVAL
 
     def _latest_inline_plan(self, now):
-        if 0 <= now - self.forecast.get('generated_at', 0) <= 1200:
+        if self.data['space_heating_enabled'] and 0 <= now - self.forecast.get('generated_at', 0) <= 1200:
             return self.forecast.get('inline_plan')
         return None
 

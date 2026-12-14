@@ -55,6 +55,41 @@ class RuntimeQualityTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(data['entity_id']==engine.C1 for _,_,_,data in self.hass.calls))
         await controller.async_stop()
 
+    async def test_space_heating_off_holds_both_offsets_through_reload_and_keeps_hot_water(self):
+        state = self.hass.states.values
+        state.update({engine.ROOM1: 'unavailable', engine.ROOM2: 'unavailable',
+                      engine.C1: '8', engine.C2: '3', 'sensor.vp_hot_water_top_bt7': '42',
+                      'sensor.vp_hot_water_charging_bt6': '41'})
+        recent_write = self.hass.time - 30
+        Store.saved = {'last_cycle': recent_write, 'last_attempt': recent_write}
+        controller = runtime.Controller(self.hass, clock=lambda: self.hass.time, predictor=Predictor())
+        await controller.async_start()
+        self.assertTrue(controller.data['space_heating_enabled'])
+        await controller.async_enable_space_heating(False)
+        self.assertFalse(Store.saved['space_heating_enabled'])
+        self.assertFalse(self.hass.calls)
+        await controller.async_stop()
+
+        self.hass.time = recent_write + 960
+        controller = runtime.Controller(self.hass, clock=lambda: self.hass.time, predictor=Predictor())
+        await controller.async_start()
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': engine.C1, 'value': -10}, {'entity_id': engine.C2, 'value': -10},
+                          {'entity_id': engine.DHW, 'option': 'Normal'}])
+        self.assertFalse(controller.predictor.space_heating_enabled)
+        self.assertFalse(controller.degree_recovery.active)
+        self.hass.calls.clear()
+        self.hass.time += 960
+        state.update({engine.C1: '-10', engine.C2: '-10', engine.DHW: 'Normal',
+                      engine.ROOM1: '17', engine.ROOM2: '17'})
+        await controller.async_tick()
+        self.assertFalse(self.hass.calls)
+        await controller.async_enable_space_heating(True)
+        self.assertTrue(controller.predictor.space_heating_enabled)
+        self.assertTrue(any(data['entity_id'] == engine.C1 and data['value'] > -10
+                            for _, _, _, data in self.hass.calls))
+        await controller.async_stop()
+
     async def test_existing_persisted_gate_is_supplied_to_planner_and_honoured(self):
         old=self.hass.time-100
         Store.saved={'enabled':True,'last_cycle':old,'last_attempt':old+2,'release_dhw':False,'dhw_morning_pending':False}

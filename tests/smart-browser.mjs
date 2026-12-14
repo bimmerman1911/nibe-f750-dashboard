@@ -138,6 +138,7 @@ try {
   assert.equal(await page.evaluate(()=>window.controlCalls[1][1]),'turn_off');
   await page.evaluate(()=>{
     window.smartHass.states['switch.renamed_nibe_inline_requests']={state:'on',attributes:{nibe_inline_requests:true}};
+    window.smartHass.states['switch.renamed_nibe_space_heating']={state:'on',attributes:{nibe_space_heating:true}};
     window.smartHass.states['switch.nibe_smart_control']={entity_id:'switch.nibe_smart_control',state:'on',attributes:{controller_domain:'nibe_f750',status:'Running'}};
     document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
@@ -147,11 +148,12 @@ try {
   const inlineToggle=card.getByRole('switch',{name:'Inline heater'});
   const footer=card.locator('.controls');
   assert.equal(await footer.getByText(/Known horizon to|Waiting for forecast data/).count(),0);
+  await page.setViewportSize({width:1280,height:1200});
   const controls=await footer.locator('button').evaluateAll(buttons=>buttons.map(button=>{
     const bounds=button.getBoundingClientRect();
     return {id:button.id,x:bounds.x,y:bounds.y,right:bounds.right,height:bounds.height};
   }));
-  assert.deepEqual(controls.map(control=>control.id),['control','inline-heater','refresh']);
+  assert.deepEqual(controls.map(control=>control.id),['control','inline-heater','space-heating','refresh']);
   assert.ok(controls.every(control=>Math.abs(control.y-controls[0].y)<1&&Math.abs(control.height-controls[0].height)<1));
   assert.ok(Math.abs((controls[1].x-controls[0].right)-(controls[2].x-controls[1].right))<1);
   assert.ok(controls[1].x>controls[0].right&&controls[2].x>controls[1].right);
@@ -167,6 +169,21 @@ try {
   assert.equal(await inlineToggle.getAttribute('aria-checked'),'false');
   await inlineToggle.click();
   assert.deepEqual(await page.evaluate(()=>window.controlCalls.at(-1)),['switch','turn_on',{entity_id:'switch.renamed_nibe_inline_requests'}]);
+  const heatingToggle=card.getByRole('switch',{name:'Space heating'});
+  assert.equal(await heatingToggle.getAttribute('aria-checked'),'true');
+  await heatingToggle.click();
+  assert.deepEqual(await page.evaluate(()=>window.controlCalls.at(-1)),['switch','turn_off',{entity_id:'switch.renamed_nibe_space_heating'}]);
+  await page.evaluate(()=>{
+    window.smartHass.states['switch.renamed_nibe_space_heating'].state='off';
+    document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
+  });
+  assert.equal(await heatingToggle.getAttribute('aria-checked'),'false');
+  await page.setViewportSize({width:390,height:844});
+  const heaterBounds=await inlineToggle.boundingBox(),heatingBounds=await heatingToggle.boundingBox();
+  assert.equal(heaterBounds.y,heatingBounds.y);
+  assert.ok(heaterBounds.x+heaterBounds.width<heatingBounds.x);
+  await heatingToggle.click();
+  assert.deepEqual(await page.evaluate(()=>window.controlCalls.at(-1)),['switch','turn_on',{entity_id:'switch.renamed_nibe_space_heating'}]);
   await page.evaluate(()=>{window.smartHass.states['switch.nibe_smart_control'].attributes.status='Legacy backend detected';document.querySelector('nibe-f750-smart-card').hass=window.smartHass;});
   assert.equal(await card.locator('.badge').textContent(),'Legacy backend detected');
   await page.evaluate(()=>{

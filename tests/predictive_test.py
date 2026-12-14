@@ -201,6 +201,26 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['commands'])
         self.assertIsNone(result.get('daily_default_cost'))
 
+    async def test_space_heating_off_plans_hot_water_with_no_weather_or_room_readings(self):
+        hass, states, _ = self.make()
+        for entity in (engine.ROOM1, engine.ROOM2, engine.REQUIRED, engine.SUPPLY, engine.C1, engine.C2,
+                       'sensor.vp_degree_minutes_2', 'weather.home'):
+            states.pop(entity)
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        predictor.space_heating_enabled = False
+        predictor.command_not_before = BASE + 300
+        plan = await predictor.async_update(states, BASE)
+        self.assertEqual(plan['status'], 'Adaptive schedule', plan.get('message'))
+        self.assertEqual(plan['planner'], 'dhw')
+        self.assertTrue(plan['commands'][0]['locked'])
+        self.assertEqual(plan['commands'][0]['end'], BASE + 300)
+        self.assertTrue(any(step['action'] == 'dhw' for step in plan['steps']))
+        self.assertTrue(all(step['action'] != 'heat' and step['offset'] == -10 and step['room'] is None
+                            and step['inline_kw'] == 0 for step in plan['steps']))
+        self.assertEqual(plan['dhw_deadline_shortfall_c'], 0)
+        self.assertIsNone(plan.get('daily_default_cost'))
+        self.assertIsNone(plan.get('inline_plan'))
+
     async def test_daily_default_uses_midnight_readings_and_stops_at_next_midnight(self):
         hass, states, _ = self.make()
         zone = ZoneInfo('Europe/Stockholm')

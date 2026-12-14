@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 import math
 from dataclasses import dataclass
-from .dhw import charge
+from .dhw import charge, tank_step
 
 DEFAULTS = {'heat_loss_kw_per_k': .10, 'thermal_capacity_kwh_per_k': 9.,
             'compressor_heat_kw': 4.2, 'dhw_heat_kw': 3.6, 'compressor_max_supply_diff_c': 10.,
@@ -84,11 +84,13 @@ def timeline(price_rows, weather, now, unit='°C'):
 
 
 def timeline_from_points(price_rows, forecast, now, *, end_at=None, max_weather_gap=10800):
-    if not forecast:
+    if forecast is not None and not forecast:
         return []
     slots=[]
     cursor=now
-    limit=min(now+MARKET_HORIZON_SECONDS, price_rows[-1]['end'] if price_rows else now, forecast[-1][0] if forecast else now)
+    limit=min(now+MARKET_HORIZON_SECONDS, price_rows[-1]['end'] if price_rows else now)
+    if forecast is not None:
+        limit = min(limit, forecast[-1][0])
     if end_at is not None:
         limit = min(limit, end_at)
     while cursor < limit:
@@ -96,6 +98,10 @@ def timeline_from_points(price_rows, forecast, now, *, end_at=None, max_weather_
         if row is None:
             break
         end=min(limit,row['end'],(math.floor(cursor/900)+1)*900)
+        if forecast is None:
+            slots.append({'start': cursor, 'end': end, 'dt': (end-cursor)/3600, 'price': row['price']})
+            cursor = end
+            continue
         mid=(cursor+end)/2
         pair=next(((a,b) for a,b in zip(forecast,forecast[1:]) if a[0] <= mid < b[0]),None)
         if pair is None or pair[1][0]-pair[0][0] > max_weather_gap:
@@ -117,8 +123,7 @@ def thermal_step(room, tank, outdoor, dt, heat, water_heat, model, draw=None,
     decay=math.exp(-h/c*dt)
     room=outdoor+(room-outdoor)*decay+(heat+model.get('internal_gain_kw',0))/h*(1-decay)
     demand=model['dhw_draw_kw'] if draw is None else draw
-    tank += (water_heat-demand-.0015*(tank-20))*dt/model['tank_capacity_kwh_per_k']
-    return room,tank
+    return room,tank_step(tank,dt,water_heat,model,demand)
 
 
 @dataclass(slots=True)

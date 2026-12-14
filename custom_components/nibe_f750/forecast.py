@@ -1,4 +1,5 @@
 """Read forecasts/prices through HA integrations; no credentials or pump setters."""
+import asyncio
 from dataclasses import asdict
 from datetime import datetime, timedelta
 import logging
@@ -13,7 +14,8 @@ from .plan_costs import DailyReference, day_bounds, reserve_at, restore_readings
 from .offset import inputs
 from .native_curve import DEFAULT_OFFSET, curve_reading, fit_curve
 from .native_supply import fit_supply_response
-from .dhw import next_deadline
+from .dhw import TANK_SENSORS, next_deadline, tank_temperature
+from .dhw_plan import plan as plan_dhw
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
 from .air_limit import airflow
@@ -41,11 +43,14 @@ class Predictor:
         self.command_not_before=0.
         self.inline_used_until=0.
         self.inline_heat_allowed = False
+        self.space_heating_enabled = True
         self.ventilation = None
         self.day_reference = None
         self.result={'status':'Waiting for forecast','message':'Loading prices and hourly weather.', 'steps':[]}
 
     def _primary_target_drifted(self, states, now):
+        if not self.space_heating_enabled:
+            return False
         baseline = self.result.get('planning', {}).get('initial_state', {})
         target, offset = (number(states[e].state) if fresh(states.get(e), now) else None
                           for e in (REQUIRED, C1))
@@ -56,6 +61,25 @@ class Predictor:
         expected = old_target + gain * (offset - old_offset)
         return abs(target - expected) >= 1.
 
+    async def _weather(self, states, now):
+        candidates = [s for e, s in states.items() if e.startswith('weather.') and s.state not in ('unknown', 'unavailable')]
+        weather_id = self.options.get('weather_entity')
+        if not weather_id:
+            from homeassistant.helpers import entity_registry as er
+            registry = er.async_get(self.hass)
+            smhi = [s for s in candidates if (entry := registry.async_get(s.entity_id)) and entry.platform == 'smhi']
+            chosen = smhi if smhi else candidates
+            if len(chosen) != 1:
+                raise ValueError('Select one hourly weather entity in integration options')
+            weather_id = chosen[0].entity_id
+        weather = states.get(weather_id)
+        if weather is None:
+            raise ValueError('Hourly weather entity unavailable')
+        response = await self.hass.services.async_call('weather', 'get_forecasts',
+            {'entity_id': weather_id, 'type': 'hourly'}, blocking=True, return_response=True)
+        points = weather_points(response[weather_id]['forecast'], weather.attributes.get('temperature_unit'))
+        return weather_id, anchor_smhi(points, states, weather, now)
+
     async def async_update(self, states, now):
         zone = ZoneInfo(getattr(getattr(self.hass, 'config', None), 'time_zone', 'Europe/Stockholm'))
         day_start, day_end = day_bounds(now, zone)
@@ -65,25 +89,15 @@ class Predictor:
         self.last_refresh=now
         self.retry_after=900
         budget=PlanningBudget(seconds=24.)
+        heating = self.space_heating_enabled
         try:
-            candidates=[s for e,s in states.items() if e.startswith('weather.') and s.state not in ('unknown','unavailable')]
-            weather_id=self.options.get('weather_entity')
-            if not weather_id:
-                from homeassistant.helpers import entity_registry as er
-                registry=er.async_get(self.hass)
-                smhi=[s for s in candidates if (entry:=registry.async_get(s.entity_id)) and entry.platform=='smhi']
-                chosen=smhi if smhi else candidates
-                if len(chosen)!=1:
-                    raise ValueError('Select one hourly weather entity in integration options')
-                weather_id=chosen[0].entity_id
-            weather=states.get(weather_id)
-            if weather is None:
-                raise ValueError('Hourly weather entity unavailable')
-            response=await self.hass.services.async_call('weather','get_forecasts',
-                {'entity_id':weather_id,'type':'hourly'},blocking=True,return_response=True)
-            unit=weather.attributes.get('temperature_unit')
-            points = weather_points(response[weather_id]['forecast'], unit)
-            points = anchor_smhi(points, states, weather, now)
+            try:
+                weather_id, points = (await self._weather(states, now) if heating
+                                      else await asyncio.wait_for(self._weather(states, now), timeout=5.))
+            except Exception:
+                if heating:
+                    raise
+                weather_id, points = None, []
             entity=states.get(PRICE)
             attrs=entity.attributes if entity else {}
             unpublished=False
@@ -113,19 +127,28 @@ class Predictor:
                 except Exception:
                     tomorrow=[];unpublished=True
                 market=prices(today+tomorrow,'SEK/MWh')
-            slots=timeline_from_points(market,points,now)
+            weather_slots = timeline_from_points(market, points, now)
+            local_weather = correct_outdoor(weather_slots, self.options) if weather_slots else {}
+            slots = weather_slots
+            if not heating:
+                weather_by_start = {slot['start']: slot for slot in weather_slots}
+                slots = timeline_from_points(market, None, now)
+                for slot in slots:
+                    weather_sample = weather_by_start.get(slot['start'])
+                    if weather_sample:
+                        slot.update({key: weather_sample[key] for key in ('outdoor_at', 'outdoor')})
             if not slots:
-                raise ValueError('No continuous known-price and weather interval is available')
-            local_weather = correct_outdoor(slots, self.options)
+                raise ValueError('No continuous known-price and weather interval is available' if heating
+                                 else 'No continuous electricity price interval is available')
             bt1 = states.get(BT1)
             measured = number(bt1.state) if fresh(bt1, now) else None
             if measured is not None and not -55 <= measured <= 50:
                 measured = None
-            required=(ROOM1,ROOM2,'sensor.vp_hot_water_top_bt7','sensor.vp_hot_water_charging_bt6')
-            if not all(fresh(states.get(e),now) and number(states[e].state) is not None for e in required):
+            required = (ROOM1, ROOM2, *TANK_SENSORS)
+            if heating and not all(fresh(states.get(e),now) and number(states[e].state) is not None for e in required):
                 raise ValueError('Fresh room and tank readings are needed for predictions')
-            room=(float(states[ROOM1].state)+float(states[ROOM2].state))/2
-            tank=sum(float(states[e].state) for e in required[2:])/2
+            room = (float(states[ROOM1].state) + float(states[ROOM2].state)) / 2 if heating else None
+            tank = (sum(float(states[e].state) for e in TANK_SENSORS) / 2 if heating else tank_temperature(states, now))
             frequency=states.get('sensor.vp_max_compressor_frequency')
             max_hz=number(frequency.state) if frequency and fresh(frequency,now) else None
             if max_hz is None:
@@ -152,7 +175,7 @@ class Predictor:
             # Keep the thermal proxy on its reported-frequency basis. Reducing
             # attainable speed must not pretend full nominal heat is available.
             model['frequency_reference_hz']=max_hz
-            if self.air_limit is not None:
+            if heating and self.air_limit is not None:
                 model['air_limit']=self.air_limit.estimate(states,now,max_hz,min_hz)
                 max_hz=model['air_limit']['effective_max_hz']
                 if max_hz is None:raise ValueError('Qualified compressor capacity unavailable; collecting operating history')
@@ -184,8 +207,8 @@ class Predictor:
                     if reference_flow is not None:
                         effective = volume if volume is not None and 50 <= volume <= 500 else reference_flow
                         slot['ventilation_loss_delta'] = AIR_HEAT * (effective - reference_flow)
-            prepare_capacity(slots, flow, max_hz)
-            if slots:
+            if heating:
+                prepare_capacity(slots, flow, max_hz)
                 building['sustained_heat_kw'] = slots[0]['sustained_heat_kw']
                 building['defrost_minutes_per_hour'] = slots[0]['defrost_minutes_per_hour']
                 building['capacity_source'] = slots[0]['capacity_source']
@@ -283,6 +306,8 @@ class Predictor:
                         'supply_response': asdict(supply_response)}
 
             def evaluate():
+                if not heating:
+                    return plan_dhw(slots, states, now, model, self.command_not_before, budget)
                 planned_slots, upper_hz = slots, max_hz
                 ventilation = None
                 minimum_slots = {}
@@ -412,5 +437,6 @@ class Predictor:
         except Exception as err:
             self.retry_after=120
             # Clear previous recommendations on any source/model failure.
-            self.result={'status':'Waiting for forecast','message':str(err),'steps':[], 'generated_at':now}
+            self.result={'status':'Waiting for forecast','message':str(err),'steps':[], 'generated_at':now,
+                         'space_heating_enabled': heating}
         return self.result
