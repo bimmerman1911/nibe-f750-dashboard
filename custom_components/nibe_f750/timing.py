@@ -1,18 +1,16 @@
 """Full-trajectory command timing improvements; never moves chart data alone."""
+from .dispatch import heating_energy
+
+
 def _windows(result, slots):
     commands=result['commands'];windows=[]
     for width in (2,4,8):
         for i in range(0,len(commands),max(1,width//2)):
             rows=commands[i:i+width]
             if not rows or any(c.get('locked') for c in rows):continue
-            start,end=rows[0]['start'],rows[-1]['end']
-            overlaps=[(s,max(0,min(end,s['end'])-max(start,s['start']))) for s in result['steps']]
-            duration=sum(dt for _,dt in overlaps)
-            if duration<=0:continue
-            price=sum(s['price']*dt for s,dt in overlaps)/duration
-            # Space heating only: DHW has its own native/reserve policy.
-            heat=sum(s['compressor_kw']*dt/3600 for s,dt in overlaps if s['action']=='heat')
-            windows.append((i,i+len(rows),price,heat))
+            energy = heating_energy(s for group in result['_command_slices'][i:i+width] for s in group)
+            if energy.available_seconds:
+                windows.append((i, i+len(rows), energy))
     return windows
 
 
@@ -26,8 +24,11 @@ def transfers(result, slots, levels):
     pairs=[]
     for a in windows:
         for b in windows:
-            if a[3]<=.01 or a[2]-b[2]<.05 or not (a[1]<=b[0] or b[1]<=a[0]):continue
-            opportunity=(a[2]-b[2])*a[3]/max(1,a[1]-a[0])
+            source, destination = a[2], b[2]
+            if source.electricity_kwh <= .01 or not (a[1]<=b[0] or b[1]<=a[0]):continue
+            difference = source.cost/source.electricity_kwh - destination.price_seconds/destination.available_seconds
+            if difference < .05:continue
+            opportunity=difference*source.electricity_kwh/max(1,a[1]-a[0])
             pairs.append((opportunity,a,b))
     pairs.sort(key=lambda p:p[0],reverse=True)
     # Round-robin among opportunities: one long window must not consume the

@@ -2,12 +2,12 @@
 from dataclasses import dataclass
 from datetime import datetime
 from math import ceil, isfinite
-from statistics import median
 from zoneinfo import ZoneInfo
 
 from .coordination import COMMAND_SECONDS
 from .dhw import charge, charging_now, next_deadline, policy, tank_step, tank_temperature
 from .engine import DHW, HEATING_OFF_OFFSET, fresh
+from .market import Market, simulation_slots
 from .space_heat import compressor_kw
 
 
@@ -44,7 +44,9 @@ def plan(slots, states, now, model, command_not_before, budget):
         raise ValueError('Invalid compressor frequency limit')
     supply = model.get('dhw_supply_c', 55.)
     cop = max(1., model['dhw_heat_kw'] / compressor_kw(hz, supply))
-    tail_price = max(0., median(s['price'] for s in slots[-24:])) / cop
+    market = Market(slots)
+    slots = simulation_slots(slots)
+    tail_price = market.terminal_price / cop
     today = datetime.fromtimestamp(now, zone).date().isoformat()
     initial = TankState(water, native.state, charging_now(states, now),
                         model.get('dhw_morning_pending', False),
@@ -128,4 +130,6 @@ def plan(slots, states, now, model, command_not_before, budget):
             'message': 'Space heating off. Optimising hot water.', 'model': model, 'horizon_end': end,
             'steps': list(reversed(steps)), 'commands': list(reversed(commands)),
             'initial_room': None, 'initial_water': water, 'model_cost': selected.cost,
+            'planning': {'terminal_market_price': market.terminal_price,
+                         'terminal_water_heat_value_sek_per_kwh': tail_price},
             'inline_kwh': 0., 'compressor_only': True, 'dhw_deadline_shortfall_c': selected.morning_shortfall}

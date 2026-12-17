@@ -152,6 +152,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'][0]['sustained_heat_kw'], 2.)
         self.assertEqual(result['planning']['available_building_heat_kw'], 2.)
         self.assertIn('dispatch', result['planning'])
+        self.assertNotIn('_command_slices', result)
+        self.assertNotIn('_market', result['model'])
         estimate=result['daily_default_cost']
         self.assertEqual(estimate['seconds'], 15 * 3600)
         self.assertEqual(calls,[('weather','get_forecasts')])

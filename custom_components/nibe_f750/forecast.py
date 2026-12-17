@@ -16,6 +16,7 @@ from .native_curve import DEFAULT_OFFSET, curve_reading, fit_curve
 from .native_supply import fit_supply_response
 from .dhw import TANK_SENSORS, next_deadline, tank_temperature
 from .dhw_plan import plan as plan_dhw
+from .market import Market
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
 from .air_limit import airflow
@@ -344,6 +345,9 @@ class Predictor:
                 except Exception:
                     daily_estimate = None
                     _LOGGER.debug('Daily Default cost unavailable', exc_info=True)
+                # All fan, inline and native-command alternatives share the
+                # same unsplit market and post-horizon recovery conditions.
+                model['_market'] = Market(slots, max_hz)
                 if ventilation_context:
                     upper = model['frequency_reference_hz']
                     def compare(rows, comparison_budget):
@@ -402,6 +406,7 @@ class Predictor:
                     result['inline_plan'] = imminent or compare_windows(
                         planned_slots, baseline, now, earliest, requested_kw, replay, budget)
                 result['daily_default_cost'] = daily_estimate
+                result.pop('_command_slices', None)
                 return result
             try:
                 result=await self.hass.async_add_executor_job(evaluate)

@@ -65,9 +65,13 @@ The heat dispatch model now estimates condenser temperature separately at each c
 
 Set the **C1 upstairs room set point** and **C2 downstairs room set point** under **NIBE F750 Smart Control → Configure**. Existing entries inherit the old set point for both rooms. C2 follows the measured upstairs temperature with the difference between the set points applied. For example, with 20°C upstairs and 19°C downstairs, C2 aims for one degree below the measured upstairs temperature. Extra downstairs demand yields to upstairs when it falls below the room minimum or primary supply is persistently short.
 
-## Full-horizon heat optimisation — v0.43.0
+## Full-horizon heat optimisation — v0.54.4
 
 The planner uses HiGHS to optimise heat production across the overlap of published prices and weather, including tomorrow's prices when available. It models building heat storage, compressor load and startup, the write gate, COP, and the compressor time reserved by a candidate hot-water schedule. Home Assistant installs the solver as an integration dependency.
+
+The solver uses the simulated heat and electricity for each command, split at tariff, ventilation and activity changes. Heat produced after a write restriction ends stays in the later interval. A period spent entirely heating water has zero space-heating production. The dashboard can still show quarter-hour averages.
+
+The planner weights price percentiles by elapsed time. It values missing heat at the end of the plan using the median price over the final six hours of available prices, or the whole horizon if shorter. The rate has a floor of zero. Competing plans share the same recovery conditions, so changing the final fan setting cannot change the value of an identical heat deficit.
 
 The controller starts with a native-replayed schedule. It translates solver proposals into C1 offsets, checks them with the detailed degree-minute model, and reuses the actual predicted response in a second solve. It also checks paired changes that heat earlier and reduce expensive recovery. A replacement must score better in the native model, leave comparable warmth and hot-water reserve, and hold up when the forecast is 0.5°C colder and space-heating output is 5% lower.
 
