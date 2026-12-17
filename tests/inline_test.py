@@ -159,6 +159,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         Store.saved, Store.other = None, {}
         self.hass = Fixture()
         self.hass.time = NOW
+        self.hass.states.values.clear()
         self.cap = '0.0 kw'
         self.cap_writes = []
         self.reject_cap = False
@@ -170,6 +171,8 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.publish(NOW)
 
         async def call(domain, service, data, blocking):
+            if data['entity_id'] != inline.CAP_ENTITY:
+                return await self.hass.call(domain, service, data, blocking)
             self.assertEqual((domain, service, data['entity_id']), ('select', 'select_option', inline.CAP_ENTITY))
             self.assertTrue(Store.saved['inline_restore'])
             self.assertEqual(Store.saved['last_attempt'], self.hass.time)
@@ -179,21 +182,24 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
             self.cap = data['option']
 
         self.hass.services.async_call = call
-        self.hass.states.async_all = lambda: [SimpleNamespace(entity_id=key, **vars(state))
-                                               for key, state in self.states().items()]
+        settings = self.hass.states.async_all
+        self.hass.states.async_all = lambda: settings() + [
+            SimpleNamespace(entity_id=key, **vars(state)) for key, state in self.states().items()]
 
     def states(self):
         reported = datetime.fromtimestamp(self.hass.time, timezone.utc)
         def state(value, **attributes):
             return SimpleNamespace(state=value, attributes=attributes, last_reported=reported)
-        return {
-            inline.CAP_ENTITY: state(self.cap, options=['0.0 kw', '6.50 kw']),
+        states = {
             inline.STATUS_ENTITY: state('Blocked' if self.cap == '0.0 kw' else 'Active'),
             engine.PRIORITY: state('Heating'),
             engine.ROOM1: state('19.1'),
             engine.ROOM2: state('18.9'),
             'sensor.vp_degree_minutes_2': state('-800'),
         }
+        if self.cap is not None:
+            states[inline.CAP_ENTITY] = state(self.cap, options=['0.0 kw', '6.50 kw'])
+        return states
 
     async def tick(self, at, *, allow_start=True):
         self.hass.time = at
@@ -237,6 +243,184 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         await self.tick(self.window['start']+901)
         self.assertEqual(self.cap_writes, ['6.50 kw'])
         await self.tick(self.window['start']+902)
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
+
+    async def test_manual_offsets_do_not_postpone_cap_closure(self):
+        start = self.window['start']
+        self.controller.data['inline_heat_allowed'] = True
+        await self.tick(start)
+        self.hass.states.values.update({engine.C1: '6', engine.C2: '4'})
+        self.hass.time = start + 840
+        await self.controller.async_enable_space_heating(False)
+        self.assertEqual([data for _, _, _, data in self.hass.calls], [
+            {'entity_id': engine.C1, 'value': -10}, {'entity_id': engine.C2, 'value': -10}])
+        self.hass.time = start + 901
+        await self.controller.async_tick()
+        self.assertEqual(self.cap_writes, ['6.50 kw'])
+        self.hass.time = start + 902
+        await self.controller.async_tick()
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
+        self.assertTrue(Store.saved['inline_restore'])
+
+        # A cached zero from before the command cannot acknowledge it.
+        stale = self.states()
+        stale[inline.CAP_ENTITY].last_reported = datetime.fromtimestamp(start + 901, timezone.utc)
+        self.hass.time += 60
+        with patch.object(self, 'states', return_value=stale):
+            await self.controller.async_tick()
+        self.assertTrue(Store.saved['inline_restore'])
+        self.hass.time += 60
+        await self.controller.async_tick()
+        self.assertFalse(Store.saved['inline_restore'])
+        self.assertEqual(len(self.hass.calls), 2)
+
+    async def test_missing_cap_after_restart_keeps_forecasting_and_reserves_writes(self):
+        start = self.window['start']
+        self.controller.data['inline_heat_allowed'] = True
+        await self.tick(start)
+        await self.controller.async_stop()
+        self.cap = None
+        self.hass.states.values.update({engine.C1: '0', engine.C2: '0', engine.DHW: 'Economy'})
+        predictor = Predictor()
+        self.controller = runtime.Controller(self.hass, clock=self.clock, predictor=predictor)
+        self.hass.time = start + 60
+        await self.controller.async_start()
+        self.hass.time = start + 1800
+        await self.controller.async_tick()
+        self.assertTrue(Store.saved['inline_restore'])
+        self.assertFalse(self.hass.calls)
+        self.assertEqual(self.cap_writes, ['6.50 kw'])
+        self.assertIn(self.hass.time, [time for time, _ in predictor.seen])
+        detail = self.controller.control['inline_heat']
+        self.assertTrue(detail['restore_pending'])
+        self.assertFalse(detail['cap_available'])
+        self.assertEqual(detail['close_not_before'], start + inline.WRITE_INTERVAL)
+        self.assertIsNone(detail['zero_requested_at'])
+
+        # HA may retain the options even while myUplink is unavailable.
+        self.cap = 'unavailable'
+        self.hass.time += 60
+        await self.controller.async_tick()
+        self.assertEqual(self.cap_writes, ['6.50 kw'])
+
+        self.cap = '6.50 kw'
+        self.hass.time += 60
+        await self.controller.async_tick()
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
+        self.assertTrue(Store.saved['inline_restore'])
+        self.assertEqual(self.controller.control['inline_heat']['zero_requested_at'], self.hass.time)
+        self.hass.time += 60
+        await self.controller.async_tick()
+        self.assertFalse(Store.saved['inline_restore'])
+        self.assertFalse(self.hass.calls)
+        self.hass.time += inline.WRITE_INTERVAL
+        await self.controller.async_tick()
+        self.assertIn({'entity_id': engine.DHW, 'option': 'Normal'},
+                      [data for _, _, _, data in self.hass.calls])
+
+    async def test_timeout_after_pump_closed_needs_a_later_live_report_across_restart(self):
+        self.controller.data['inline_heat_allowed'] = True
+        await self.tick(self.window['start'])
+        close = self.window['end']
+        original = self.hass.services.async_call
+
+        async def lost_response(*args, **kwargs):
+            await original(*args, **kwargs)
+            raise TimeoutError('No response')
+
+        with patch.object(self.hass.services, 'async_call', lost_response), self.assertLogs(runtime._LOGGER, level='ERROR'):
+            await self.tick(close)
+        await self.controller.async_stop()
+        self.controller = runtime.Controller(self.hass, clock=self.clock, predictor=Predictor())
+        await self.controller.async_start()
+        self.assertTrue(Store.saved['inline_restore'])  # same timestamp
+        self.hass.time += 60
+        cached = self.states()
+        cached[inline.CAP_ENTITY].attributes['restored'] = True
+        with patch.object(self, 'states', return_value=cached):
+            await self.controller.async_tick()
+        self.assertTrue(Store.saved['inline_restore'])
+        self.hass.time += 60
+        await self.controller.async_tick()
+        self.assertFalse(Store.saved['inline_restore'])
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
+
+    async def test_upgrade_with_pending_cap_preserves_old_gate_through_manual_toggle_and_restart(self):
+        Store.saved = {'inline_restore': True, 'last_cycle': NOW, 'last_attempt': NOW + 2}
+        self.cap = '6.50 kw'
+        self.hass.time = NOW + 840
+        self.hass.states.values.update({engine.C1: '6', engine.C2: '4'})
+        await self.controller.async_start()
+        await self.controller.async_enable_space_heating(False)
+        await self.controller.async_stop()
+        self.controller = runtime.Controller(self.hass, clock=self.clock, predictor=Predictor())
+        self.hass.time = NOW + 903
+        await self.controller.async_start()
+        self.assertFalse(self.cap_writes)
+        self.hass.time += 1
+        await self.controller.async_tick()
+        self.assertEqual(self.cap_writes, ['0.0 kw'])
+        self.assertTrue(Store.saved['inline_restore'])
+        self.assertEqual(Store.saved['inline_close_not_before'], NOW + 904 + inline.WRITE_INTERVAL)
+
+    async def test_rejected_close_keeps_its_retry_interval(self):
+        self.controller.data['inline_heat_allowed'] = True
+        await self.tick(self.window['start'])
+        close = self.window['end']
+        self.reject_cap = True
+        with self.assertLogs(runtime._LOGGER, level='ERROR'):
+            await self.tick(close)
+        self.assertTrue(Store.saved['inline_restore'])
+        self.reject_cap = False
+        await self.tick(close + 901)
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
+        await self.tick(close + 902)
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw', '0.0 kw'])
+        self.assertTrue(Store.saved['inline_restore'])
+        await self.tick(close + 962)
+        self.assertFalse(Store.saved['inline_restore'])
+
+    async def test_storage_failure_does_not_consume_a_close_that_was_never_sent(self):
+        self.controller.data['inline_heat_allowed'] = True
+        await self.tick(self.window['start'])
+        self.controller.store.fail = True
+        with self.assertRaises(OSError):
+            await self.tick(self.window['end'])
+        self.assertEqual(self.cap_writes, ['6.50 kw'])
+        self.controller.store.fail = False
+        await self.tick(self.window['end'] + 60)
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
+
+    async def test_closure_due_during_forecast_is_rechecked_before_ordinary_writes(self):
+        self.controller.data['inline_heat_allowed'] = True
+        start = self.window['start']
+        await self.tick(start)
+        self.hass.time = start + 895
+        self.hass.states.values[engine.DHW] = 'Economy'
+
+        async def predict(states, now):
+            self.hass.time += 20
+            return {'steps': [], 'generated_at': now}
+
+        self.controller.predictor.async_update = predict
+        await self.controller.async_tick()
+        self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
+        self.assertEqual(Store.saved['inline_zero_requested'], start + 915)
+        self.assertFalse(self.hass.calls)
+
+    async def test_grouped_window_forecasts_without_reopening_or_closing_between_quarters(self):
+        self.controller.data['inline_heat_allowed'] = True
+        start = self.window['start']
+        self.window['end'] = start + 3 * inline.PRICE_QUARTER + 60
+        await self.tick(start)
+        self.hass.time = start + 1800
+        await self.controller.async_tick()
+        self.assertEqual(self.cap_writes, ['6.50 kw'])
+        self.assertTrue(self.controller.predictor.seen)
+        self.assertGreaterEqual(self.controller.predictor.command_not_before,
+                                self.window['end'] - 60 + inline.WRITE_INTERVAL)
+        self.hass.time = self.window['end']
+        await self.controller.async_tick()
         self.assertEqual(self.cap_writes, ['6.50 kw', '0.0 kw'])
 
     async def test_stale_or_no_longer_needed_plan_cannot_open_cap(self):

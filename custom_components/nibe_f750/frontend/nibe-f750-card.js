@@ -681,7 +681,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const currentJournal=plan_journal?.[0];
       const journalRevision=currentJournal?`${currentJournal.time}:${currentJournal.narrated}`:'';
       const electricity=this.electricityData(),daily=electricity?.daily;
-      const signature=[b.id,b.state?.state,b.status,b.inline?.[0],b.inline?.[1]?.state,b.heating?.[0],b.heating?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,electricity?.updated_at,daily?.start,daily?.smart_sek,daily?.default_sek,daily?.smart_partial,daily?.default_partial].join('/');
+      const signature=[b.id,b.state?.state,b.status,b.state?.attributes?.control?.inline_heat?.state,b.inline?.[0],b.inline?.[1]?.state,b.heating?.[0],b.heating?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,electricity?.updated_at,daily?.start,daily?.smart_sek,daily?.default_sek,daily?.smart_partial,daily?.default_partial].join('/');
       if(signature!==this._controlSignature){this._controlSignature=signature;this.render();}
     }
     connectedCallback(){this._timer=setInterval(()=>{this.refresh();this.refreshIndoorHistory();this.render();},60000);this._resize=new ResizeObserver(entries=>{const width=Math.round(entries[0].contentRect.width);if(width!==this._width){this._width=width;this.render();}});this._resize.observe(this);}
@@ -1059,6 +1059,11 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       if(!this.config)return;
       const backend=backendControl(this._hass?.states),controller=!this.config.demo&&backend.state,active=controller?.state==='on';
       const inlineHeater=controller&&backend.inline,heating=controller&&backend.heating;
+      const cap=controller?.attributes?.control?.inline_heat;
+      const capWarning=cap?.restore_pending
+        ? (cap.cap_available===false?'Inline heater limit unavailable. The F750 may still allow extra heat.'
+                                   :'Waiting for the F750 to confirm the 0 kW inline heater limit.')
+        : '';
       const settings=settingToggle('inline-heater','Inline heater',inlineHeater,'Allowed','Blocked')
         +settingToggle('space-heating','Space heating',heating,'On','Off');
       const {plan_journal}=this.forecastAttributes();
@@ -1067,6 +1072,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const status=!controller?'Not running':!['on','off'].includes(controller.state)?'Controller unavailable':!active?'Paused':backendState&&!['unknown','unavailable'].includes(backendState)?backendState:'Backend update required';
       const groups=[];for(const s of steps){const p=groups.at(-1);if(p&&p.action===s.action&&p.hz===s.hz&&p.inline_kw===s.inline_kw)p.end=s.end;else groups.push({...s});}
       this.shadowRoot.innerHTML=`<style>${style}</style><ha-card><header><div><div class="eyebrow">NIBE / SMART CONTROL</div><h1>Heat ahead</h1></div><span class="badge">${this.config.demo?'Demo · planning preview':escapeHTML(status)}</span></header><div class="body">${this._error?`<div class="error">${escapeHTML(this._error)}</div>`:''}<div class="facts">
+        ${capWarning?`<p class="error" role="status">${capWarning}</p>`:''}
         ${this.costCard()}
         ${this.roomCards(steps)}</div>
         ${this.planJournal(plan_journal)}

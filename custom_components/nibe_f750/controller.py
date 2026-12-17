@@ -17,7 +17,7 @@ from .degree_recovery import DegreeMinuteRecovery
 from .predictive import DEFAULTS, active_compressor_heat
 from .supervisor import dhw_request, request as adaptive_request
 from .engine import (restore_dhw, calculate, fresh, heating_switch_writes, number, primary_target_settling,
-                     room_setpoints, setting_writes, C1, C2, DHW, HEATING_OFF_OFFSET,
+                     offset_levels, room_setpoints, setting_writes, C1, C2, DHW, HEATING_OFF_OFFSET,
                      SUPPLY, REQUIRED, PRIORITY, ROOM1, ROOM2, TELEMETRY)
 from .inline import CAP_ENTITY, START_GRACE, WRITE_INTERVAL, power_option, supports_window
 from .plan_journal import PlanJournal
@@ -29,6 +29,12 @@ from .ventilation import (FAN_SPEED, MINIMUM_MODE, MODE_DATAPOINT, NATIVE_PERIOD
 _LOGGER = logging.getLogger(__name__)
 DOMAIN = 'nibe_f750'
 VENTILATION_ACTION = 'myuplink.set_datapoint'
+
+
+def _reported_after(state, requested, now):
+    """Compare at the microsecond resolution of Home Assistant datetimes."""
+    return (fresh(state, now)
+            and round(requested, 6) < state.last_reported.timestamp() <= round(now, 6))
 
 
 class Controller:
@@ -79,11 +85,14 @@ class Controller:
         self.offset_store = Store(hass,1,DOMAIN+'.offset_response')
         self.control = {'mode':'Thermostat fallback','reason':'Waiting for prices and weather.'}
         self.inline_active_until = None
+        self.inline_cap_available = False
         self.data['inline_restore'] = False
+        self.data['inline_close_not_before'] = None
         self.data['inline_zero_requested'] = None
         self.data['inline_used_until'] = 0.
         self.data['inline_heat_allowed'] = False
         self.data['space_heating_enabled'] = True
+        self.data['heating_resume'] = {}
         self.degree_recovery = DegreeMinuteRecovery()
         self.data['degree_minute_recovery'] = None
         self.data['ventilation_lease'] = {}
@@ -115,6 +124,19 @@ class Controller:
             self.data['inline_heat_allowed'] = had_inline_switch and restored.get('inline_requests_enabled') is True
         self.data['inline_heat_allowed'] = self.data['inline_heat_allowed'] is True
         self.data['space_heating_enabled'] = self.data['space_heating_enabled'] is not False
+        pending = self.data['heating_resume']
+        self.data['heating_resume'] = {
+            entity: number(pending[entity]) for entity in (C1, C2)
+            if self.data['space_heating_enabled'] and isinstance(pending, dict)
+            and number(pending.get(entity)) is not None
+        }
+        # Older stores only had the shared gate. Snapshot it before any
+        # manual offsets can move it, without reviving an active window.
+        if self.data['inline_restore']:
+            reserved = number(self.data['inline_close_not_before'])
+            self.data['inline_close_not_before'] = reserved if reserved and reserved > 0 else self._batch_not_before()
+            requested = number(self.data['inline_zero_requested'])
+            self.data['inline_zero_requested'] = requested if requested and 0 < requested <= float(self.data['last_attempt']) else None
         self.data['inline_used_until'] = number(self.data['inline_used_until']) or 0.
         if not isinstance(self.data['ventilation_lease'], dict):
             self.data['ventilation_lease'] = {}
@@ -287,7 +309,10 @@ class Controller:
     async def async_enable_space_heating(self, enabled):
         async with self.lock:
             if self.data['space_heating_enabled'] != enabled:
-                changes = {'space_heating_enabled': enabled, 'c1_direction': 0., 'c1_changed': 0.}
+                # Save both intents before looking up entities or attempting
+                # either write. Turning heating off supersedes any retry.
+                changes = {'space_heating_enabled': enabled, 'c1_direction': 0., 'c1_changed': 0.,
+                           'heating_resume': dict.fromkeys((C1, C2), self.clock()) if enabled else {}}
                 recovery = copy(self.degree_recovery)
                 if not enabled and recovery.finish('Space heating off', self.clock()):
                     changes['degree_minute_recovery'] = recovery.event
@@ -309,7 +334,7 @@ class Controller:
                         result = calculate(states, now, dt_util.now().hour,
                             options=getattr(self.predictor, 'options', {}), response=self.offset_learner.parameters(),
                             compressor_heat_kw=self.native_heat_kw, temporary_heat=self.learner.temporary_heat.profile(now),
-                            resuming=True)
+                            resuming=self.data['heating_resume'])
                     # Send the selected offsets even if myUplink is still
                     # reporting values from before the previous toggle.
                     writes = heating_switch_writes(states, now, enabled, result=result, force=True)
@@ -320,6 +345,23 @@ class Controller:
                         await self._write_settings(now, states, writes)
                 self.notify()
         await self.async_tick()
+
+    async def _confirm_heating_resume(self, states, now):
+        """Retire each shutdown override only on a later live curve reading."""
+        pending = self.data['heating_resume']
+        if not pending:
+            return
+        remaining = dict(pending)
+        for entity, requested in pending.items():
+            state = states.get(entity)
+            if not _reported_after(state, requested, now):
+                continue
+            value = number(state.state)
+            if value != HEATING_OFF_OFFSET and value in offset_levels(state):
+                del remaining[entity]
+        if remaining != pending:
+            await self.store.async_save({**self.data, 'heating_resume': remaining})
+            self.data['heating_resume'] = remaining
 
     async def async_reset_learning(self):
         async with self.lock:
@@ -469,7 +511,7 @@ class Controller:
         except Exception:
             _LOGGER.exception('Adaptive learning update failed; retaining the last working model')
         await self._observe_morning_completion(states,now)
-        if self.predictor and not hold_inline_writes:
+        if self.predictor:
             try:
                 learned = self.learner.parameters()
                 building = self.building.estimate(now)
@@ -484,7 +526,7 @@ class Controller:
                 self.predictor.day_reference = day_reference
                 if next_inline and now >= next_inline['start'] and self.forecast.get('generated_at', 0) < next_inline['start']:
                     self.predictor.last_refresh = None
-                self.predictor.command_not_before = max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)
+                self.predictor.command_not_before = self._command_not_before(now)
                 self.predictor.ventilation = {'runs': tuple(self.ventilation.runs), 'active_mode': fan_mode,
                     'until': fan_until if held else 0., 'native_expires_at': native_expiry(lease, now),
                     'options': options} if ventilation_enabled and self.data['enabled'] and device and fan_managed else None
@@ -525,7 +567,9 @@ class Controller:
         if self.hass.services.has_service('script', 'nibe_smart_control_cycle'):
             self.status = 'Legacy backend detected'
             return
-        if hold_inline_writes or await self._inline_tick(states, now):
+        # Planning can straddle a close deadline or a myUplink report.
+        # Recheck closure first, never open a new window on a recovery tick.
+        if await self._inline_tick(states, now, allow_start=not hold_inline_writes):
             return
         water = heating and all(fresh(states.get(e), now) for e in (SUPPLY, REQUIRED, PRIORITY))
         short = water and states[PRIORITY].state == 'Heating' and number(states[SUPPLY].state) is not None and number(states[REQUIRED].state) is not None and float(states[SUPPLY].state) < float(states[REQUIRED].state)-2
@@ -564,6 +608,8 @@ class Controller:
                             'offset_c1': HEATING_OFF_OFFSET, 'offset_c2': HEATING_OFF_OFFSET}
             result = {'targets': [], 'writes': offsets + water_writes}
         else:
+            await self._confirm_heating_resume(states, now)
+            resuming = self.data['heating_resume']
             chosen = adaptive_request(self.forecast,states,now,{**self.forecast.get('model',{}),'dhw_morning_pending':self.data['dhw_morning_pending'],'dhw_morning_completed':self._morning_completed(now)}) if self.forecast.get('steps') else None
             if chosen is not None and chosen['dhw_morning_override']!=self.data['dhw_morning_pending']:
                 self.data['dhw_morning_pending']=chosen['dhw_morning_override']
@@ -584,7 +630,7 @@ class Controller:
                 self.short_since is not None and now-self.short_since >= 900, control=chosen,options=options,
                 response=response, compressor_heat_kw=self.native_heat_kw,
                 recovery_offset=recovery_offset, temporary_heat=self.learner.temporary_heat.profile(now),
-                target_settling=target_settling, compressor_only=compressor_only)
+                target_settling=target_settling, compressor_only=compressor_only, resuming=resuming)
             if result is None:
                 result = {'targets':[], 'writes':restore_dhw(states)}
                 self.status = 'Waiting for readings'
@@ -615,7 +661,7 @@ class Controller:
             self.control['fallback_release']=result.get('fallback_release',False)
             self.control['c1_commitment_until']=self.data['c1_changed']+2880. if self.data['c1_direction'] else None
         self.control['space_heating_enabled'] = heating
-        self.control['command_not_before']=max(now,float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)
+        self.control['command_not_before'] = self._command_not_before(now)
         self.control['inline_heat'] = self._inline_status()
         fan_choice = None
         if device:
@@ -625,7 +671,7 @@ class Controller:
             fan_choice = hourly_choice(actual, now, lease, self.forecast, ventilation_enabled and forecast_ready)
             fan_request = requested_mode(actual, now, lease, fan_choice)
             if (fan_request == MINIMUM_MODE and fan_choice and fan_choice.get('coast_override')
-                    and len(result['writes']) >= 3):
+                    and len(result['writes']) >= 3 and C2 not in self.data['heating_resume']):
                 # The mandatory hourly fan change takes the secondary shunt's
                 # place in this batch. C1 and hot-water writes are preserved.
                 result['writes'] = [write for write in result['writes'] if write[0] != C2]
@@ -697,6 +743,8 @@ class Controller:
             if not self.data['enabled'] and not release:
                 continue
             self.data['last_attempt'] = self.clock()
+            if entity in self.data['heating_resume']:
+                self.data['heating_resume'] = {**self.data['heating_resume'], entity: self.data['last_attempt']}
             # A failed durable reservation must prevent the cloud call.
             await self.store.async_save(dict(self.data))
             if self.stopping:
@@ -736,7 +784,7 @@ class Controller:
                 await self.store.async_save(dict(self.data))
 
         self.write_failed = failed
-        self.control['command_not_before']=max(self.clock(),float(self.data['last_cycle'])+902,float(self.data['last_attempt'])+902)
+        self.control['command_not_before'] = self._command_not_before(self.clock())
         self._record_decision(now,attempts,states)
         if self.predictor:
             try:
@@ -744,8 +792,19 @@ class Controller:
             except Exception:
                 _LOGGER.exception('Could not save adaptive decision history')
 
+    def _batch_not_before(self):
+        return max(float(self.data['last_cycle']), float(self.data['last_attempt'])) + WRITE_INTERVAL
+
     def _write_window_open(self, now):
-        return now >= max(float(self.data['last_cycle']), float(self.data['last_attempt'])) + WRITE_INTERVAL
+        return now >= self._batch_not_before()
+
+    def _command_not_before(self, now):
+        """Earliest ordinary batch, accounting for an outstanding cap write."""
+        earliest = max(now, self._batch_not_before())
+        if self.data['inline_restore'] and self.data['inline_zero_requested'] is None:
+            close = max(now, self.data['inline_close_not_before'] or 0., (self.inline_active_until or 0.) - 60)
+            earliest = max(earliest, close + WRITE_INTERVAL)
+        return earliest
 
     def _latest_inline_plan(self, now):
         if self.data['space_heating_enabled'] and 0 <= now - self.forecast.get('generated_at', 0) <= 1200:
@@ -764,8 +823,19 @@ class Controller:
         now = self.clock()
         if self.data['inline_restore']:
             active = self.inline_heat_allowed and self.inline_active_until is not None and now < self.inline_active_until
-            return {'state': 'Permitted during planned window' if active else 'Returning to 0 kW',
-                    'end': self.inline_active_until}
+            requested = self.data['inline_zero_requested']
+            if active:
+                state = 'Permitted during planned window'
+            elif not self.inline_cap_available:
+                state = '0 kW unconfirmed · cap unavailable'
+            elif requested is not None:
+                state = 'Awaiting 0 kW confirmation'
+            else:
+                state = 'Returning to 0 kW'
+            return {'state': state, 'end': self.inline_active_until, 'restore_pending': not active,
+                    'cap_available': self.inline_cap_available,
+                    'close_not_before': self.data['inline_close_not_before'],
+                    'zero_requested_at': requested}
         if not self.data['inline_heat_allowed']:
             return {'state': 'Blocked'}
         if not self.inline_heat_allowed:
@@ -777,27 +847,33 @@ class Controller:
     async def _set_inline_cap(self, option, window=None):
         """Use a dedicated batch and reserve it before touching the cloud."""
         now = self.clock()
-        if not self._write_window_open(now) or self.stopping:
+        # While restoration is pending the only competing writes are manual
+        # curve switches. Those may never move the reserved automatic slot.
+        reserved = self.data['inline_close_not_before'] if self.data['inline_restore'] and not window else None
+        if self.stopping or now < (reserved or self._batch_not_before()):
             return False
         if window and (not self.inline_heat_allowed or now >= window['start'] + START_GRACE):
             return False
+        # Persist consumption and restoration together. If persistence fails,
+        # no call was made and the close slot is still due on the next tick.
+        reservation = {'last_cycle': now, 'last_attempt': now, 'inline_restore': True,
+                       'inline_close_not_before': now + WRITE_INTERVAL, 'inline_zero_requested': None}
         if window:
-            # Persist consumption and restoration together before the cloud call.
-            self.data['inline_used_until'] = window['end']
-        self.data['last_cycle'] = self.data['last_attempt'] = now
-        # Restorability must survive a crash or ambiguous response to the write.
-        self.data['inline_restore'] = True
-        self.data['inline_zero_requested'] = None
-        await self.store.async_save(dict(self.data))
+            reservation['inline_used_until'] = window['end']
+        await self.store.async_save({**self.data, **reservation})
+        self.data.update(reservation)
         try:
             if self.stopping or (window and (not self.inline_heat_allowed
                     or self.clock() >= window['start'] + START_GRACE)):
                 return False
+            # A timeout may still have reached the pump. Only a later
+            # reported zero can resolve it. A crash before saving this time
+            # leaves the durable obligation to send zero again.
+            if window is None:
+                self.data['inline_zero_requested'] = self.clock()
             await self.hass.services.async_call(
                 'select', 'select_option', {'entity_id': CAP_ENTITY, 'option': option}, blocking=True)
             self.inline_active_until = window['end'] if window else None
-            if window is None:
-                self.data['inline_zero_requested'] = now
             return True
         except Exception:
             self.inline_active_until = None
@@ -805,26 +881,44 @@ class Controller:
             return False
         finally:
             self.data['last_attempt'] = self.clock()
+            self.data['inline_close_not_before'] = self._batch_not_before()
             await self.store.async_save(dict(self.data))
+
+    def _close_option(self, cap):
+        # Unavailable/restored entities can retain their old list of options.
+        # Do not spend the reserved batch on an unavailable service target.
+        off = power_option(cap, 0)
+        self.inline_cap_available = bool(off and cap.state not in ('unknown', 'unavailable')
+                                         and not cap.attributes.get('restored'))
+        return off if self.inline_cap_available else None
+
+    def _report_inline_hold(self):
+        detail = self._inline_status()
+        if detail.get('restore_pending'):
+            self.status = 'Restoring 0 kW' if self.data['enabled'] else 'Paused'
+            self.control = {'mode': self.status, 'reason': detail['state'],
+                            'space_heating_enabled': self.data['space_heating_enabled']}
+        self.control.update(inline_heat=detail, command_not_before=self._command_not_before(self.clock()),
+                            pending_writes=[])
 
     async def _inline_tick(self, states, now, *, allow_start=True):
         """Return True while heater operation reserves the cloud write batch."""
         cap = states.get(CAP_ENTITY)
-        off = power_option(cap, 0)
+        off = self._close_option(cap)
         if self.data['inline_restore'] and await self._confirmed_inline_off(cap, off, now):
             return False
+        # An external positive cap also needs a durable reservation, even
+        # when this tick is too early to issue the close command.
+        if not self.data['inline_restore'] and off and fresh(cap, now) and cap.state != off:
+            self.data.update(inline_restore=True, inline_close_not_before=self._batch_not_before(),
+                             inline_zero_requested=None)
+            await self.store.async_save(dict(self.data))
         if self.data['inline_restore']:
             if self.inline_active_until is None or not self.inline_heat_allowed or now >= self.inline_active_until - 60:
+                self.inline_active_until = None
                 if off:
                     await self._set_inline_cap(off)
-                self.control['inline_heat'] = self._inline_status()
-                return True
-            self.control['inline_heat'] = self._inline_status()
-            return True
-        # Outside a planned window, return any positive cap to 0 kW.
-        if off and fresh(cap, now) and cap.state != off:
-            await self._set_inline_cap(off)
-            self.control['inline_heat'] = {'state': 'Returning to 0 kW'}
+            self._report_inline_hold()
             return True
         window = self._next_inline_window(now)
         if not allow_start or not window or now < window['start']:
@@ -839,19 +933,19 @@ class Controller:
                 and all(v is not None and 5 <= v < upper for v in temperatures)
                 and deficit is not None and deficit <= self.offset_learner.aux_dm):
             await self._set_inline_cap(power_option(cap, window['kw']), window)
-        self.control['inline_heat'] = self._inline_status()
+        self._report_inline_hold()
         return True
 
     async def _confirmed_inline_off(self, cap, off, now):
         requested = number(self.data['inline_zero_requested'])
-        if requested is None or not off or not fresh(cap, now) or cap.state != off:
+        if requested is None or not off or not _reported_after(cap, requested, now) or cap.state != off:
             return False
-        if cap.last_reported.timestamp() < requested:
-            return False
-        self.data['inline_restore'] = False
-        self.data['inline_zero_requested'] = None
+        cleared = {'inline_restore': False, 'inline_zero_requested': None, 'inline_close_not_before': None}
+        await self.store.async_save({**self.data, **cleared})
+        self.data.update(cleared)
         self.inline_active_until = None
-        await self.store.async_save(dict(self.data))
+        if self.predictor:
+            self.predictor.last_refresh = None
         return True
 
     async def async_prepare_unload(self):
@@ -860,7 +954,7 @@ class Controller:
                 return True
             self.inline_active_until = None
             cap = self.hass.states.get(CAP_ENTITY)
-            off = power_option(cap, 0)
+            off = self._close_option(cap)
             if await self._confirmed_inline_off(cap, off, self.clock()):
                 return True
             if off:

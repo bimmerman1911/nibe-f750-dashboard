@@ -167,6 +167,17 @@ try {
   });
   assert.match(await inlineToggle.textContent(),/Blocked/);
   assert.equal(await inlineToggle.getAttribute('aria-checked'),'false');
+  // Permission is off, but a missing myUplink reading cannot prove closure.
+  const reportCap=cap=>page.evaluate(value=>{
+    window.smartHass.states['switch.nibe_smart_control'].attributes.control={inline_heat:value};
+    document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
+  },cap);
+  await reportCap({state:'Unavailable',restore_pending:true,cap_available:false});
+  assert.equal(await card.getByText(/may still allow extra heat/).count(),1);
+  await reportCap({state:'Awaiting 0 kW confirmation',restore_pending:true,cap_available:true});
+  assert.equal(await card.getByText(/confirm the 0 kW inline heater limit/).count(),1);
+  await reportCap({state:'Blocked'});
+  assert.equal(await card.getByText(/0 kW inline heater limit|may still allow extra heat/).count(),0);
   await inlineToggle.click();
   assert.deepEqual(await page.evaluate(()=>window.controlCalls.at(-1)),['switch','turn_on',{entity_id:'switch.renamed_nibe_inline_requests'}]);
   const heatingToggle=card.getByRole('switch',{name:'Space heating'});

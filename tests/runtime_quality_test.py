@@ -113,6 +113,122 @@ class RuntimeQualityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.hass.calls), 4)
         await controller.async_stop()
 
+    async def start_with_heating_off(self):
+        state = self.hass.states.values
+        state.update({engine.ROOM1: '20', engine.ROOM2: '20', engine.DHW: 'Normal'})
+        controller = runtime.Controller(self.hass, clock=lambda: self.hass.time, predictor=Predictor())
+        await controller.async_start()
+        await controller.async_enable_space_heating(False)
+        state.update({engine.C1: '-10', engine.C2: '-10'})
+        self.hass.calls.clear()
+        return controller
+
+    async def check_resume_after_restart(self, missing, available):
+        controller = await self.start_with_heating_off()
+        state = self.hass.states.values
+        del state[missing]
+        await controller.async_enable_space_heating(True)
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': available, 'value': 0}])
+        state[available] = '0'
+        await controller.async_stop()
+
+        self.hass.calls.clear()
+        self.hass.time += 60
+        state[missing] = '-10'
+        controller = runtime.Controller(self.hass, clock=lambda: self.hass.time, predictor=Predictor())
+        await controller.async_start()
+        self.assertEqual(self.hass.calls, [])
+        self.hass.time += 900
+        await controller.async_tick()
+        self.assertEqual(controller.control['mode'], 'Thermostat fallback')
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': missing, 'value': 0}])
+        await controller.async_stop()
+
+    async def test_missing_c1_resumes_after_restart_without_rewriting_c2(self):
+        await self.check_resume_after_restart(engine.C1, engine.C2)
+
+    async def test_missing_c2_resumes_after_restart_without_rewriting_c1(self):
+        await self.check_resume_after_restart(engine.C2, engine.C1)
+
+    async def test_both_missing_resume_independently_on_return_with_no_room_readings(self):
+        controller = await self.start_with_heating_off()
+        state = self.hass.states.values
+        state.update({engine.C1: 'unknown', engine.C2: 'unavailable', engine.ROOM1: 'unavailable'})
+        await controller.async_enable_space_heating(True)
+        self.assertFalse(self.hass.calls)
+        await controller.async_stop()
+        self.hass.time += 960
+        state[engine.C2] = '-10'
+        controller = runtime.Controller(self.hass, clock=lambda: self.hass.time, predictor=Predictor())
+        await controller.async_start()
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': engine.C2, 'value': 0}])
+        state.update({engine.C1: '-10', engine.C2: '0'})
+        self.hass.time += 902
+        await controller.async_tick()
+        self.assertEqual(self.hass.calls[-1][-1], {'entity_id': engine.C1, 'value': 0})
+        self.assertEqual(len(self.hass.calls), 2)
+        self.assertEqual(list(Store.saved['heating_resume']), [engine.C1])
+        state[engine.C1] = '0'
+        self.hass.time += 60
+        await controller.async_tick()
+        self.assertFalse(Store.saved['heating_resume'])
+        await controller.async_stop()
+
+    async def test_rejected_resume_recomputes_from_live_rooms_after_restart(self):
+        controller = await self.start_with_heating_off()
+        self.hass.fail = True
+        with self.assertLogs(runtime._LOGGER, level='ERROR'):
+            await controller.async_enable_space_heating(True)
+        await controller.async_stop()
+        self.hass.fail = False
+        self.hass.calls.clear()
+        self.hass.states.values.update({engine.ROOM1: '18', engine.ROOM2: '18'})
+        self.hass.time += 901
+        controller = runtime.Controller(self.hass, clock=lambda: self.hass.time, predictor=Predictor())
+        await controller.async_start()
+        self.assertFalse(self.hass.calls)
+        self.hass.time += 1
+        await controller.async_tick()
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': engine.C1, 'value': 4}, {'entity_id': engine.C2, 'value': 0}])
+        await controller.async_stop()
+
+    async def test_unconfirmed_resume_retries_only_the_still_off_offset_after_the_gate(self):
+        controller = await self.start_with_heating_off()
+        await controller.async_enable_space_heating(True)
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': engine.C1, 'value': 0}, {'entity_id': engine.C2, 'value': 0}])
+        # Both cloud calls succeeded, but only C1 changed on the pump.
+        self.hass.states.values[engine.C1] = '0'
+        self.hass.calls.clear()
+        self.hass.time += 901
+        await controller.async_tick()
+        self.assertEqual(self.hass.calls, [])
+        self.hass.time += 1
+        await controller.async_tick()
+        self.assertEqual([data for _, _, _, data in self.hass.calls],
+                         [{'entity_id': engine.C2, 'value': 0}])
+        self.hass.states.values[engine.C2] = '0'
+        self.hass.time += 960
+        await controller.async_tick()
+        self.assertEqual(len(self.hass.calls), 1)
+        await controller.async_stop()
+
+    async def test_switching_off_cancels_pending_resume_when_offsets_return(self):
+        controller = await self.start_with_heating_off()
+        state = self.hass.states.values
+        state.update({engine.C1: 'unavailable', engine.C2: 'unavailable'})
+        await controller.async_enable_space_heating(True)
+        await controller.async_enable_space_heating(False)
+        state.update({engine.C1: '-10', engine.C2: '-10'})
+        self.hass.time += 960
+        await controller.async_tick()
+        self.assertEqual(self.hass.calls, [])
+        await controller.async_stop()
+
     async def test_existing_persisted_gate_is_supplied_to_planner_and_honoured(self):
         old=self.hass.time-100
         Store.saved={'enabled':True,'last_cycle':old,'last_attempt':old+2,'release_dhw':False,'dhw_morning_pending':False}

@@ -164,18 +164,21 @@ def room_setpoints(options):
 
 def calculate(states, now, hour, persistent_shortfall=False, control=None, options=None,
               response=None, compressor_heat_kw=4.2, recovery_offset=None, temporary_heat=NO_HEAT,
-              target_settling=False, compressor_only=False, resuming=False):
+              target_settling=False, compressor_only=False, resuming=()):
     """Return bounded setting requests; release negative coasting if inputs fail."""
+    if resuming is True:
+        resuming = (C1, C2)
     if not all(fresh(states.get(e), now) and number(states[e].state) is not None for e in REQUIRED_READINGS):
-        return release_coast(states,now)
+        return release_coast(states, now, resuming)
     r1, r2, current1, current2 = (number(states[e].state) for e in REQUIRED_READINGS)
     if not 5 <= r1 <= 35 or not 5 <= r2 <= 35:
-        return release_coast(states,now)
+        return release_coast(states, now, resuming)
     if resuming:
         # Restart the thermostat and shunt from the native curve after an
         # intentional shutdown. Keep the actual readings for write comparison.
         current1, current2 = (
-            min(offset_levels(states[entity]) or [current], key=abs) if current == HEATING_OFF_OFFSET else current
+            min(offset_levels(states[entity]) or [current], key=abs)
+            if entity in resuming and current == HEATING_OFF_OFFSET else current
             for entity, current in ((C1, current1), (C2, current2))
         )
     def value(entity):
@@ -315,7 +318,7 @@ def restore_dhw(states):
     return []
 
 
-def release_coast(states,now):
+def release_coast(states, now, resuming=()):
     # Release deliberate negative offsets even when a room sensor is lost.
     # Use the configured native curve (offset zero), never a stale room value.
     primary=states.get(C1);writes=restore_dhw(states)
@@ -323,4 +326,11 @@ def release_coast(states,now):
         lower=number(primary.attributes.get('min'));upper=number(primary.attributes.get('max'))
         if lower is not None and upper is not None and lower<=0<=upper and float(primary.state)<0:
             writes.insert(0,(C1,0.))
+    # One circuit can return long before the other or the room sensors.
+    # Only release the shutdown value on circuits still awaiting resume.
+    if resuming:
+        for entity, value in heating_switch_writes(states, now, True):
+            if entity in resuming and number(states[entity].state) == HEATING_OFF_OFFSET:
+                writes = [(e, v) for e, v in writes if e != entity]
+                writes.append((entity, value))
     return {'targets':[], 'writes':writes,'shortfall':False,'fallback_release':True}

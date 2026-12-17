@@ -43,7 +43,7 @@ class InlineHeatSwitch(ControllerEntity, SwitchEntity):
 
     @property
     def extra_state_attributes(self):
-        return {'nibe_inline_requests': True}
+        return {'nibe_inline_requests': True, 'cap': self.controller.control.get('inline_heat')}
 
     async def async_turn_on(self, **kwargs):
         await self.controller.async_enable_inline_heat(True)
@@ -64,7 +64,7 @@ class SpaceHeatingSwitch(ControllerEntity, SwitchEntity):
 
     @property
     def extra_state_attributes(self):
-        return {'nibe_space_heating': True}
+        return {'nibe_space_heating': True, 'resume_pending': list(self.controller.data['heating_resume'])}
 
     async def async_turn_on(self, **kwargs):
         await self.controller.async_enable_space_heating(True)

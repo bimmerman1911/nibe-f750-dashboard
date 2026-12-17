@@ -153,9 +153,11 @@ The forecast now models the F750 resetting degree minutes and stopping space hea
 
 The planner now continues updating degree minutes from C1 supply and its target during hot-water charging. It carries that balance into the forecast for when the compressor can resume space heating.
 
-## Dashboard space heating toggle — v0.54.1
+## Dashboard space heating toggle — v0.54.3
 
-The **Space heating** switch beside **Inline heater** starts on and remembers its setting. While Smart Control is running, switching space heating off sends −10 to both curves immediately. Switching it back on sends the initial offsets calculated from the current room readings and resumes planning. Only the two curve offsets can bypass the current write interval. Automatic control waits for the next interval after these writes. Smart Control continues to schedule hot water from electricity prices and tank readings, including the 06:00 reserve. **Pause control** pauses Smart Control as a whole.
+The **Space heating** switch beside **Inline heater** starts on and remembers its setting. While Smart Control is running, switching space heating off sends −10 to both curves immediately. Switching it back on calculates new offsets from the current room readings and resumes planning. Only the two manual curve changes can bypass the current write interval. **Pause control** pauses Smart Control as a whole.
+
+If either circuit is unavailable or still reports −10, Smart Control remembers that circuit across restarts. It retries using current readings at the next permitted opportunity. If room readings are missing, a returning circuit can leave shutdown using its neutral curve setting. Switching heating off again cancels outstanding resume requests. The **Space heating** switch lists outstanding circuits in its `resume_pending` attribute.
 
 The daily **Smart Control** estimate includes recorded consumption and the remaining hot-water plan. The **Default** heating-cost comparison is paused while space heating is off.
 
@@ -166,6 +168,8 @@ The **Inline heater** toggle beside **Pause control** is the permission for plan
 Smart Control first plans with the compressor alone. When the colder room is predicted to fall below **Minimum room temperature for inline heat** (18°C by default), it can consider backup heat for the house. The normal **Minimum room temperature** guides compressor planning. Inline heat can also be considered when the tank is forecast at least 0.1°C below its minimum or at least 0.5°C short of the 06:00 charge target. The planner tests low-price windows for the next 12 hours. Set **Maximum inline power** in the integration options and allow additional heat in the F750's native settings if you want it to run during planned windows.
 
 Windows start on a price-quarter boundary. Each window is modelled over 16 minutes, with consecutive selected quarters combined into one run. The existing 902-second write separation and one-minute polling can shift the actual start and restoration. NIBE determines heater staging and demand within the cap. The controller restores 0 kW at the first permitted end-of-window write and waits for confirmation. A Home Assistant or myUplink outage can delay restoration. On restart, the controller prioritises closing the cap if a previous write might have left it open.
+
+Manual curve changes cannot postpone a reserved 0 kW request. The **Inline heater** switch shows permission. If the F750 has yet to confirm closure, the dashboard warns you even when permission is blocked. The switch's `cap` attribute shows the reservation and request times. Smart Control accepts only a fresh 0 kW report after the request. Forecasts continue while it waits. Other automatic writes, including hot-water changes, wait for confirmation and the shared write interval. Smart Control then resumes hot-water scheduling, including the 06:00 reserve.
 
 ## Indoor temperature history and plan — v0.29.0
 
