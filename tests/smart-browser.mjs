@@ -7,6 +7,12 @@ try {
   page.on('pageerror',e=>errors.push(e.message));
   await page.goto(`${process.env.PREVIEW_URL||'http://127.0.0.1:8080'}/demo/smart.html`);
   const card=page.locator('nibe-f750-smart-card');
+  // The card's ResizeObserver replaces the shadow DOM on a width change.
+  // Let that render finish before querying controls at the new viewport.
+  const resize=async(width,height)=>{
+    await page.setViewportSize({width,height});
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  };
   await page.waitForFunction(()=>document.querySelector('nibe-f750-smart-card')._plan?.status==='preview');
   assert.equal(await page.evaluate(()=>!!customElements.get('nibe-f750-card')),true);
   assert.equal(await page.evaluate(()=>performance.getEntriesByType('resource').some(r=>r.name.endsWith('/dist/nibe-f750-smart-card.js'))),false);
@@ -56,7 +62,7 @@ try {
   assert.equal(await weatherChart.locator('summary').count(),0);
   await weatherChart.getByRole('button',{name:'Reset',exact:true}).click();
   await page.screenshot({path:'docs/smart-desktop.png',fullPage:true});
-  await page.setViewportSize({width:390,height:844});
+  await resize(390,844);
   await page.waitForFunction(()=>document.querySelector('nibe-f750-smart-card').shadowRoot.querySelector('svg').viewBox.baseVal.width===320);
   // Two-finger pinch and horizontal drag on a portrait touchscreen.
   await prices.locator('svg').scrollIntoViewIfNeeded();
@@ -148,7 +154,7 @@ try {
   const inlineToggle=card.getByRole('switch',{name:'Inline heater'});
   const footer=card.locator('.controls');
   assert.equal(await footer.getByText(/Known horizon to|Waiting for forecast data/).count(),0);
-  await page.setViewportSize({width:1280,height:1200});
+  await resize(1280,1200);
   const controls=await footer.locator('button').evaluateAll(buttons=>buttons.map(button=>{
     const bounds=button.getBoundingClientRect();
     return {id:button.id,x:bounds.x,y:bounds.y,right:bounds.right,height:bounds.height};
@@ -189,8 +195,9 @@ try {
     document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
   assert.equal(await heatingToggle.getAttribute('aria-checked'),'false');
-  await page.setViewportSize({width:390,height:844});
-  const heaterBounds=await inlineToggle.boundingBox(),heatingBounds=await heatingToggle.boundingBox();
+  await resize(390,844);
+  const [heaterBounds,heatingBounds]=await footer.evaluate(element=>
+    ['inline-heater','space-heating'].map(id=>element.querySelector('#'+id).getBoundingClientRect().toJSON()));
   assert.equal(heaterBounds.y,heatingBounds.y);
   assert.ok(heaterBounds.x+heaterBounds.width<heatingBounds.x);
   await heatingToggle.click();
@@ -462,7 +469,7 @@ try {
     c.render();
   });
   await page.screenshot({path:'docs/electricity-mobile.png',fullPage:true});
-  await page.setViewportSize({width:1280,height:1200});
+  await resize(1280,1200);
   await page.screenshot({path:'docs/electricity-desktop.png',fullPage:true});
   assert.deepEqual(errors,[]);
   console.log('PASS: Smart Control desktop/portrait, live HA discovery, read-only sources, forecast failure and cleared plans.');
