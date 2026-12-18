@@ -1,5 +1,5 @@
 """Compare electricity costs at equivalent comfort and recovery."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from math import sqrt
 
 EPSILON = 1e-8
@@ -85,5 +85,20 @@ def selection_key(plan, limits=None, room_reference=None):
             plan.get('objective_components', {}).get('control_penalties', 0.))
 
 
-def plan_limits(plans, model):
-    return recovery_limits((Recovery.from_plan(plan) for plan in plans), model.get('response_uncertainty_c', .1))
+def plan_limits(plans, model, *, now=None, deadline=None):
+    """Re-evaluate comfort, carrying an earlier deadline only while reachable."""
+    candidates = [Recovery.from_plan(plan) for plan in plans]
+    limits = recovery_limits(candidates, model.get('response_uncertainty_c', .1))
+    if now is not None and deadline is not None and now < deadline < now + limits.last_deficit_hours * 3600:
+        carried = replace(limits, last_deficit_hours=(deadline - now) / 3600)
+        if any(candidate.misses(carried) == ((0., 0.), 0.) for candidate in candidates):
+            return carried
+    return limits
+
+
+def publish_recovery(plan, limits, now):
+    """Expose the current trajectory's limits to both dispatch and the next replan."""
+    planning = plan['planning']
+    planning['recovery_limits'] = asdict(limits)
+    deadline = now + limits.last_deficit_hours * 3600
+    planning['recovery_deadline'] = deadline if now < deadline <= plan['horizon_end'] else None

@@ -1,6 +1,6 @@
 {
   "name": "nibe-f750-dashboard",
-  "version": "0.54.4",
+  "version": "0.54.5",
   "private": true,
   "type": "module",
   "scripts": {

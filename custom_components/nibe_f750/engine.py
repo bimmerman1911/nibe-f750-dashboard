@@ -162,6 +162,15 @@ def room_setpoints(options):
     return primary, secondary
 
 
+def demand_temperature(primary, secondary, difference, minimum):
+    """Translate a relative preference without hiding a measured room deficit."""
+    if minimum is not None and difference < 0:
+        # Fade out the allowance for a cooler C2 within the thermostat
+        # deadband. Crossing the floor must not create a set-point-sized jump.
+        difference *= min(1., max(0., (secondary - minimum) / .3))
+    return min(primary, secondary - difference)
+
+
 def calculate(states, now, hour, persistent_shortfall=False, control=None, options=None,
               response=None, compressor_heat_kw=4.2, recovery_offset=None, temporary_heat=NO_HEAT,
               target_settling=False, compressor_only=False, resuming=()):
@@ -188,6 +197,7 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
     # A lower comfort minimum is a planning constraint, not a price switch.
     target1, preferred2 = room_setpoints(options or {})
     setpoint_difference = preferred2 - target1
+    minimum = number((control or {}).get('room_min_c', (options or {}).get('room_min_c', 19.)))
     if control is not None:
         target1 = float(control['target_c'])
     if control is not None and 'offset_c1' in control:
@@ -197,11 +207,10 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
             control.get('protect_heating_capacity') or min(r1,r2)<control.get('room_min_c',19.)
             or max(r1,r2)>control.get('room_max_c',20.5))
     else:
-        next1 = thermostat_offset(current1, min(r1, r2 - setpoint_difference), target1)
+        next1 = thermostat_offset(current1, demand_temperature(r1, r2, setpoint_difference, minimum), target1)
     maximum=number((options or {}).get('room_max_c',max(20.5,target1)))
     if control is None and maximum is not None and max(r1,r2)>maximum:
         next1=min(next1,current1-1)
-    minimum = number((control or {}).get('room_min_c', (options or {}).get('room_min_c', 19.)))
     maximum = number((control or {}).get('room_max_c', maximum))
     balance = None
     if recovery_offset is None and minimum is not None and maximum is not None:
@@ -246,24 +255,29 @@ def calculate(states, now, hour, persistent_shortfall=False, control=None, optio
     shortfall = bool(heating and water_valid and value(SUPPLY) < value(REQUIRED)-2)
     # C2 follows the measured primary room at the configured temperature
     # difference. Suspend a positive C2 preference when primary heat is scarce.
-    target2 = r1 + setpoint_difference
-    if setpoint_difference > 0.:
-        upstairs_cold = minimum is not None and r1 < minimum
-        if upstairs_cold or balance or (persistent_shortfall and shortfall):
-            target2 = r1
-        elif maximum is not None:
-            target2 = min(target2, maximum)
+    upstairs_cold = minimum is not None and r1 < minimum
+    downstairs_cold = minimum is not None and r2 < minimum
+    scarce = upstairs_cold or balance is not None or (persistent_shortfall and shortfall)
+    target2 = r1 if scarce and setpoint_difference > 0. else r1 + setpoint_difference
+    if minimum is not None:
+        target2 = max(minimum, target2)
+    if maximum is not None:
+        target2 = min(maximum, target2)
     secondary_error = target2 - r2
-    secondary=states.get(C2_REQUIRED)
-    secondary_target=number(secondary.state) if fresh(secondary,now) else None
-    # Freeze upward shunt integration at primary supply saturation.
-    saturated=bool(balance or (water_valid and secondary_target is not None and secondary_target>=value(SUPPLY)-1.))
-    if secondary_error < -.3 or (persistent_shortfall and shortfall and secondary_error < 0.):
-        next2 = current2 - 1
-    elif secondary_error > .3 and heating and water_valid and not saturated:
-        next2 = current2 + 1
-    else:
-        next2 = current2
+    # Either the requested or the delivered C2 supply can show the shunt
+    # has no headroom, including when one of the two reports is missing.
+    saturated = balance is not None or (water_valid and any(
+        fresh(states.get(entity), now) and (temperature := value(entity)) is not None
+        and temperature >= value(SUPPLY) - 1. for entity in (C2_REQUIRED, C2_SUPPLY)))
+    # Permit recovery inside the normal deadband, but never integrate past
+    # the shunt limit. Only trim for primary priority above the shared floor.
+    levels = offset_levels(states[C2])
+    next2 = current2
+    if secondary_error < -.3 or (scarce and secondary_error < 0.):
+        next2 = next((v for v in reversed(levels) if v < current2), current2)
+    elif ((downstairs_cold or secondary_error > .3) and (not upstairs_cold or r2 < r1)
+          and heating and water_valid and not saturated):
+        next2 = next((v for v in levels if v > current2), current2)
     # Economy is an intentional DHW deferral preset, not a lower reserve.
     # Only a valid forecast supervisor may defer; fallback restores Normal.
     comfort = control['dhw'] if control is not None else 'Normal'

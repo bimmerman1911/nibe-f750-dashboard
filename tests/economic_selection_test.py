@@ -47,6 +47,21 @@ class EconomicTests(unittest.TestCase):
         self.assertEqual(limits.last_deficit_hours, 4.5)
         self.assertIs(min(candidates, key=lambda plan: economics.selection_key(plan, limits)), cheap)
 
+    def test_reachable_absolute_deadline_survives_replans_and_only_slips_if_necessary(self):
+        deadline = NOW + 7200
+        for elapsed, last, expected in ((0, 1.8, deadline), (900, 1.7, deadline),
+                                        (900, 1.9, NOW + 900 + 2.4 * 3600),
+                                        (900, 0., None)):
+            now = NOW + elapsed
+            deficit = .2 if last else 0.
+            plan = {'planning': {}, 'horizon_end': NOW + 14400,
+                    'recovery': {'rms_deficit_c': deficit, 'worst_deficit_c': deficit,
+                                 'end_deficit_c': 0., 'last_deficit_hours': last, 'morning_shortfall_c': 0.}}
+            limits = economics.plan_limits([plan], MODEL, now=now, deadline=deadline)
+            economics.publish_recovery(plan, limits, now)
+            self.assertEqual(plan['planning']['recovery_deadline'], expected)
+            self.assertGreaterEqual(limits.last_deficit_hours, last)
+
     def test_actual_delayed_response_case_selects_least_economic_score_when_feasible(self):
         slots,states,model,response,emitter=scenario()
         result=joint.plan(slots,states,NOW,model,response,max_hz=89,emitter=emitter)
@@ -66,6 +81,8 @@ class EconomicTests(unittest.TestCase):
                     'planning': {'initial_state': {'rooms': [18.8, 18.8]}, 'recovery_limits': {'last_deficit_hours': 2}},
                     'steps': [{**command, 'room1': 18.8, 'room2': 18.8}]}
         self.assertEqual(supervisor.request(forecast, states, NOW, model)['offset_c1'], 0.)
+        forecast['planning']['recovery_deadline'] = NOW + 600
+        self.assertEqual(supervisor.request(forecast, states, NOW + 600, model)['offset_c1'], 3.)
         states[engine.ROOM2].state = '18.6'
         self.assertEqual(supervisor.request(forecast, states, NOW, model)['offset_c1'], 3.)
 

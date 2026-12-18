@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from copy import deepcopy
 import math
-from .engine import ROOM1, ROOM2, PRIORITY, fresh, number
+from .engine import C2, C2_REQUIRED, C2_SUPPLY, SUPPLY, ROOM1, ROOM2, PRIORITY, fresh, number
 from .predictive import DEFAULTS
 from .coordination import differential_rate
 from .temporary_heat import NO_HEAT, TemporaryHeat
@@ -12,6 +12,7 @@ MAXIMUM = 'sensor.vp_max_compressor_frequency'
 HEATER = 'sensor.vp_power_internal_add_heat'
 TANK = ('sensor.vp_hot_water_top_bt7', 'sensor.vp_hot_water_charging_bt6')
 LAGS = (0., .5, 1., 2., 4.)
+SHUNT_STATES = ('saturated', 'reduced', 'mixing')
 
 
 def bounded(value, lo, hi):
@@ -23,6 +24,46 @@ def filtered_heat(previous, command, hours, lag):
         return command, command
     decay = math.exp(-hours/lag)
     return command+(previous-command)*decay, command+(previous-command)*lag/hours*(1-decay)
+
+
+def shunt_evidence(states, now):
+    """Classify measured C2 operation, without inferring a valve position or flow."""
+    entities = (C2, SUPPLY, C2_SUPPLY, C2_REQUIRED, FREQUENCY, PRIORITY)
+    if not all(fresh(states.get(e), now) for e in entities) or states[PRIORITY].state != 'Heating':
+        return None
+    reported = [states[e].last_reported.timestamp() for e in entities]
+    if now - min(reported) > 300 or max(reported) - min(reported) > 120:
+        return None
+    for entity in ('sensor.vp_status', 'sensor.vp_status_compressor'):
+        status = states.get(entity)
+        if fresh(status, now) and any(word in status.state.lower() for word in ('defrost', 'avfrost')):
+            return None
+    offset, primary, supply, target, hz = (number(states[e].state) for e in entities[:-1])
+    if (None in (offset, primary, supply, target, hz) or not -10 <= offset <= 10
+            or not 0 < hz <= 150 or not 15 <= primary <= 60 or not 5 <= supply <= primary + 2
+            or not 5 <= target <= 80):
+        return None
+    if target >= primary - 1:
+        return ('saturated', offset) if supply >= primary - 2 else None
+    if abs(supply - target) > 2:
+        return None
+    return ('reduced' if offset < 0 else 'mixing', offset)
+
+
+def sharing_response(response, evidence, hours_ahead=0.):
+    """Blend recent shunt conditions into the general fit, fading over an hour."""
+    if not evidence:
+        return response
+    kind, _ = evidence
+    hours = response.get(kind + '_hours', 0.)
+    if not hours:
+        return response
+    weight = hours / (hours + 2.) * math.exp(-hours_ahead)
+    adjusted = dict(response)
+    for suffix in ('_rate', '_kw'):
+        key = 'heating' + suffix
+        adjusted[key] += weight * (response[kind + suffix] - response[key])
+    return adjusted
 
 
 class ThermalLearner:
@@ -39,6 +80,9 @@ class ThermalLearner:
                        'p': [[.0002, 0., 0.], [0., .04, 0.], [0., 0., .02]],
                        'score': .1, 'heat': 0.} for lag in LAGS]
         self.room_response = {"heating_kw":self.prior['compressor_heat_kw'],"heating_rate":0.,"coasting_rate":0.,"heating_hours":0.,"coasting_hours":0.}
+        for kind in SHUNT_STATES:
+            self.room_response.update({kind + '_kw': self.prior['compressor_heat_kw'],
+                                       kind + '_rate': 0., kind + '_hours': 0.})
         self.heat_timestamp = None
         self.count = 0
         self.heating_windows = 0
@@ -150,7 +194,7 @@ class ThermalLearner:
             self.projection_last_window=data.get('projection_last_window',False)
             response=data.get('room_response',{})
             for k in self.room_response:
-                v=response.get(k,saved_kw if k=='heating_kw' else 0.)
+                v=response.get(k,saved_kw if k.endswith('_kw') else 0.)
                 assert isinstance(v,(int,float)) and math.isfinite(v) and (abs(v)<=.3 if k.endswith('rate') else 0<=v<=1e6)
                 self.room_response[k]=v
             timestamp=data.get('heat_timestamp',data.get('last_learning_at'))
@@ -167,7 +211,9 @@ class ThermalLearner:
                                   for j, value in enumerate(row)] for i, row in enumerate(bank['p'])]
                     bank['heat'] = bounded(bank['heat'] * scale, 0., 30.)
                 self.heat_range = [value * scale for value in self.heat_range]
-                self.room_response['heating_kw'] *= scale
+                for key in self.room_response:
+                    if key.endswith('_kw'):
+                        self.room_response[key] *= scale
                 self.revision += 1
             return True
         except (KeyError, TypeError, ValueError, AssertionError, ZeroDivisionError):
@@ -186,11 +232,13 @@ class ThermalLearner:
             or mode.state not in ('Heating','Hot water','Off') or not 5<=r1<=35 or not 5<=r2<=35
             or not -50<=outside<=50 or not 0<=freq<=150 or not 20<=maximum<=150 or not 0<=heater<=10):
             return None
+        defrost = False
         for e in ('sensor.vp_status','sensor.vp_status_compressor'):
             if fresh(states.get(e),now) and any(word in states[e].state.lower() for word in ('defrost', 'avfrost')):
                 if observed_heat_kw is None:
                     return None
                 observed_heat_kw = 0.
+                defrost = True
                 break
         water = [value(e) for e in TANK]
         tank = sum(water)/2 if all(v is not None and 10<=v<=80 for v in water) else None
@@ -199,6 +247,8 @@ class ThermalLearner:
         comfort = states.get('select.vp_comfort_mode')
         return {'time':now,'hour':hour,'room':(r1+r2)/2,'outside':outside,
                 'rooms':(r1,r2),
+                'shunt': shunt_evidence(states, now) if heat > 0 else None,
+                'space_sample': mode_name != 'Hot water' and not defrost,
                 'room_reports':tuple(states[e].last_reported.timestamp() for e in (ROOM1, ROOM2)),
                 'heat':heat + heater if mode_name=='Heating' else 0., 'fraction':bounded(freq/maximum,0,1),
                 'heater':heater,'mode':mode_name,'running':freq>0,'tank':tank,
@@ -243,8 +293,14 @@ class ThermalLearner:
             return False
         if self.window is None:
             self.window = {'start':previous['room'], 'rooms':previous['rooms'], 'hours':0., 'heat_energy':0.,
+                           'shunt':previous['shunt'], 'space_sample':previous['space_sample'],
                            'heat_min':previous['heat'],'heat_max':previous['heat'],
                            'features':[[0.,0.,0.] for _ in self.banks]}
+        # A mixed window can still inform the house model, but cannot identify
+        # how heat was shared at a particular C2 setting.
+        if current['shunt'] != self.window['shunt']:
+            self.window['shunt'] = None
+        self.window['space_sample'] &= current['space_sample']
         gradient = ((previous['outside']-previous['room'])+(current['outside']-current['room']))/2
         heat = (previous['heat']+current['heat'])/2
         for i,bank in enumerate(self.banks):
@@ -263,7 +319,8 @@ class ThermalLearner:
         self._water(previous,current,dt)
         (loss, capacity, gain), _ = self._bounded_parameters()
         expected = (loss * gradient + delivered + gain) * dt / capacity
-        differential = differential_rate(self.room_response, delivered, self.prior['compressor_heat_kw']) * dt
+        response = sharing_response(self.room_response, current['shunt'])
+        differential = differential_rate(response, delivered, self.prior['compressor_heat_kw']) * dt
         self.temporary_heat.observe(current['rooms'], current['room_reports'],
                                     (expected + differential, expected - differential),
                                     self.banks[self.selected]['score'], now)
@@ -282,16 +339,22 @@ class ThermalLearner:
             self.projection_last_window=projected
             average_heat=self.window['heat_energy']/self.window['hours']
             mode='heating' if average_heat>=.5 else 'coasting' if average_heat<=.1 else None
-            if mode:
+            if mode and self.window['space_sample']:
                 hours=self.window['hours']
                 initial_gap=(self.window['rooms'][0]-self.window['rooms'][1])/2
                 observed_gap=(current['rooms'][0]-current['rooms'][1])/2
                 rate=bounded((observed_gap-initial_gap)/hours,-.3,.3)
-                key=mode+'_rate';coverage=mode+'_hours'
-                alpha=1. if self.room_response[coverage]==0 else 1-math.exp(-hours/2)
-                self.room_response[key]+=(rate-self.room_response[key])*alpha
-                if mode=='heating':self.room_response['heating_kw']+=(average_heat-self.room_response['heating_kw'])*alpha
-                self.room_response[coverage]+=hours
+                regimes = [mode]
+                if mode == 'heating' and self.window['shunt']:
+                    regimes.append(self.window['shunt'][0])
+                for kind in regimes:
+                    key, coverage = kind + '_rate', kind + '_hours'
+                    alpha = 1. if self.room_response[coverage] == 0 else 1 - math.exp(-hours / 2)
+                    self.room_response[key] += (rate - self.room_response[key]) * alpha
+                    if mode == 'heating':
+                        power = kind + '_kw'
+                        self.room_response[power] += (average_heat - self.room_response[power]) * alpha
+                    self.room_response[coverage] += hours
             self.heating_windows += int(average_heat>=.5)
             self.cooling_windows += int(average_heat<=.1)
             self.last_learning_at=now

@@ -9,6 +9,9 @@ def recovery_on_track(forecast, rooms, now, minimum):
     initial = planning.get('initial_state', {}).get('rooms')
     if not forecast.get('recovery_plan') or not planning.get('recovery_limits') or not initial:
         return False
+    deadline = planning.get('recovery_deadline')
+    if deadline is not None and now >= deadline and min(rooms) < minimum:
+        return False
     before = initial
     previous_time = forecast['generated_at']
     for step in forecast['steps']:

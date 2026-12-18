@@ -472,7 +472,9 @@ class Controller:
                 self.predictor.last_refresh = None
         bounds = {k: options.get(k, DEFAULTS[k]) for k in ('room_min_c', 'room_max_c')}
         bounds['room_target_c'], bounds['room2_target_c'] = room_setpoints(options)
-        if heating and self.degree_recovery.observe(states, now, self.data['enabled'], self.control.get('action'), bounds['room_max_c']):
+        if heating and self.degree_recovery.observe(
+                states, now, self.data['enabled'], self.control.get('action'), bounds['room_max_c'],
+                options.get('compressor_max_supply_diff_c', DEFAULTS['compressor_max_supply_diff_c'])):
             self.data['degree_minute_recovery'] = self.degree_recovery.event
             await self.store.async_save(dict(self.data))
             if self.predictor and not self.degree_recovery.active:

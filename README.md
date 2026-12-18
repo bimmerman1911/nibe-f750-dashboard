@@ -61,9 +61,15 @@ The planner compares steady space heating, early part-load followed by recovery,
 
 The heat dispatch model now estimates condenser temperature separately at each compressor load. Both the dispatch and native replay use the same heat and power estimates. Complete cycles account for defrost, while stable 30-minute periods help learn active output between speed changes. The integration imports qualifying older observations from Home Assistant Recorder when available. Diagnostics report part-load minutes, starts and the speed ranges supported by the observations.
 
-## Upstairs and downstairs room set points — v0.53.5
+## Room set points and recovery — v0.54.5
 
-Set the **C1 upstairs room set point** and **C2 downstairs room set point** under **NIBE F750 Smart Control → Configure**. Existing entries inherit the old set point for both rooms. C2 follows the measured upstairs temperature with the difference between the set points applied. For example, with 20°C upstairs and 19°C downstairs, C2 aims for one degree below the measured upstairs temperature. Extra downstairs demand yields to upstairs when it falls below the room minimum or primary supply is persistently short.
+Set the **C1 upstairs room set point** and **C2 downstairs room set point** under **NIBE F750 Smart Control → Configure**. Existing entries inherit the old set point for both rooms. C2 follows the measured upstairs temperature with the difference between the set points applied, within the shared minimum and maximum. With set points of 21°C and 19.5°C, a 19°C minimum and 19.4°C upstairs, the downstairs target is 19°C.
+
+If downstairs drops below the minimum, Smart Control can open the shunt another step during heating when supply is available. If both rooms are cold and upstairs is equally cold or colder, the shunt holds. C1 still drives degree minutes. The separate inline heat minimum and cloud write interval are unchanged.
+
+The controller learns how the temperature difference between the two rooms changes during steady 30-minute periods. It uses the C2 offset, the requested downstairs supply and both measured supplies to distinguish reduced mixing, ordinary mixing and supply saturation. A matching observation has more influence as coverage grows. Its influence fades over the forecast. Missing readings leave the general room model in use. These are estimates of room response without direct measurement of water flow.
+
+Each final ventilation adjustment recalculates the room and hot-water recovery limits. A reachable deadline stays in place across replans. Live temperatures falling behind the forecast or missing the deadline can still trigger extra heat.
 
 ## Full-horizon heat optimisation — v0.54.4
 
@@ -147,7 +153,7 @@ Smart Control checks each room for two successive rises beyond what its model ex
 
 While space heating is running, Smart Control checks for jumps from at least 120 degree minutes below zero to within 20 of zero that are too fast to explain from the C1 supply temperatures. It keeps the pre-jump balance as a temporary recovery target. With room to heat, it raises or holds the C1 offset at the next permitted write until the pump reports that balance again. It then refreshes the normal plan.
 
-Intentional coasts are excluded. Recovery waits during hot-water charging, defrost or a gap in live readings, and ends at the configured room ceiling or after two hours. The F750 still owns degree minutes and compressor operation. Recovery uses the existing myUplink write budget and the latest event is available in integration diagnostics.
+Intentional coasts are excluded. If a measured C1 target drop takes the supply difference past the configured compressor stop threshold, Smart Control records a `target_drop_stop` and leaves the old deficit cleared. An unexplained jump is recorded as `sudden_reset`. Recovery waits during hot-water charging, defrost or a gap in live readings, and ends at the configured room ceiling or after two hours. The F750 still owns degree minutes and compressor operation. Recovery uses the existing myUplink write budget and the latest event is available in integration diagnostics.
 
 ## Compressor stop after a C1 target drop — v0.31.2
 

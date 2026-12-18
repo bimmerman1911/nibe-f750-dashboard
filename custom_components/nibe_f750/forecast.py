@@ -9,6 +9,7 @@ from homeassistant.util import dt as dt_util
 from .engine import C1, REQUIRED, ROOM1, ROOM2, number, fresh, PRICE
 from .predictive import prices, timeline_from_points, weather_points, DEFAULTS, active_compressor_heat
 from .joint import plan as joint_plan, _search as replay_plan, native_curve_plan
+from .economics import plan_limits, publish_recovery
 from .inline import compare_windows, needs_inline_heat, supports_window, START_GRACE
 from .plan_costs import DailyReference, day_bounds, reserve_at, restore_readings, usage
 from .offset import inputs
@@ -371,6 +372,7 @@ class Predictor:
                 if minimum_slots:
                     initial_balance = result['planning'].get('heat_balance', {})
                     initial_dispatch = result['planning'].get('dispatch')
+                    deadline = result['planning']['recovery_deadline']
                     for first_only in (False, True):
                         adjusted, ventilation = apply_coasting(planned_slots, ventilation, result, minimum_slots,
                                                               first_only=first_only)
@@ -380,6 +382,12 @@ class Predictor:
                         result = replay_plan(planned_slots, states, now, model, response, min_hz, upper_hz,
                             self.command_not_before, ReservedBudget(budget, inline_reserve), response.get('emitter'),
                             width=1, strategy='previous', incumbent=result)
+                        # The fan changes heat loss and available output. Recompute
+                        # from this replay, never from the optional inline trials.
+                        limits = plan_limits([result], result['model'], now=now, deadline=deadline)
+                        publish_recovery(result, limits, now)
+                        if (updated := result['planning']['recovery_deadline']) is not None:
+                            deadline = min(deadline, updated) if deadline is not None else updated
                         command = next((c for c in result['commands'] if not c['locked']), {})
                         result['planning']['heat_balance'] = {**initial_balance, 'reference_before_coast_ventilation': True,
                             'selected': {**result['heat_balance'], 'cost': result['model_cost'],

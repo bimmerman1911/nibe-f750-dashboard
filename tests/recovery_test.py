@@ -64,13 +64,47 @@ class ResetDetectionTests(unittest.TestCase):
     def test_reset_retains_the_original_deficit_until_it_is_restored(self):
         tracker = recovery.DegreeMinuteRecovery()
         self.observe(tracker, 0.)
-        self.assertTrue(self.observe(tracker, 264., **{recovery.DM: '2', engine.REQUIRED: '20',
-                                                     engine.PRIORITY: 'Off'}))
+        self.assertTrue(self.observe(tracker, 264., **{recovery.DM: '2', engine.PRIORITY: 'Off'}))
+        self.assertEqual(tracker.event['kind'], 'sudden_reset')
         self.assertEqual(tracker.event['target_dm'], -565.)
         self.assertFalse(self.observe(tracker, 60., **{recovery.DM: '-564'}))
         self.assertTrue(tracker.active)
         self.assertTrue(self.observe(tracker, 60., **{recovery.DM: '-565'}))
         self.assertEqual(tracker.event['status'], 'Restored')
+
+    def test_native_target_drop_stop_does_not_trigger_backlog_recovery(self):
+        for action in ('heat', 'off'):
+            self.setUp()
+            tracker = recovery.DegreeMinuteRecovery()
+            self.observe(tracker, 0.)
+            self.assertTrue(self.observe(tracker, 264., action=action, **{
+                recovery.DM: '2', engine.REQUIRED: '20', engine.PRIORITY: 'Off', recovery.FREQUENCY: '0'}))
+            self.assertEqual(tracker.event['kind'], 'target_drop_stop')
+            self.assertFalse(tracker.active)
+            restored = recovery.DegreeMinuteRecovery()
+            restored.restore(tracker.event)
+            self.assertEqual(restored.event, tracker.event)
+            self.assertIsNone(restored.offset({}, self.hass.time, 20.5, 2.5))
+
+    def test_native_stop_uses_configured_threshold_and_only_c1(self):
+        for limit, kind in ((7., 'target_drop_stop'), (8., 'sudden_reset')):
+            self.setUp()
+            tracker = recovery.DegreeMinuteRecovery()
+            self.observe(tracker, 0.)
+            self.hass.time += 60
+            self.hass.states.values.update({recovery.DM: '-12', engine.REQUIRED: '43.6', engine.C2_REQUIRED: '15'})
+            self.assertTrue(tracker.observe({s.entity_id: s for s in self.hass.states.async_all()},
+                                            self.hass.time, True, 'heat', 20.5, limit))
+            self.assertEqual(tracker.event['kind'], kind)
+
+    def test_target_drop_reported_one_poll_before_reset(self):
+        tracker = recovery.DegreeMinuteRecovery()
+        self.observe(tracker, 0.)
+        self.assertFalse(self.observe(tracker, 60., **{engine.REQUIRED: '26', recovery.DM: '-550'}))
+        self.assertTrue(self.observe(tracker, 60., **{recovery.DM: '-6', engine.PRIORITY: 'Off'}))
+        self.assertEqual(tracker.event['previous_target_c'], 50.6)
+        self.assertEqual(tracker.event['kind'], 'target_drop_stop')
+        self.assertFalse(tracker.active)
 
     def test_normal_accumulation_and_planned_transitions_leave_no_recovery(self):
         cases = (

@@ -43,7 +43,7 @@ class DegreeMinuteRecovery:
         self.event = {**self.event, 'status': status, 'ended_at': now}
         return True
 
-    def observe(self, states, now, enabled, action, room_max):
+    def observe(self, states, now, enabled, action, room_max, max_supply_diff=10.):
         if not enabled:
             return self.finish('Paused', now)
         dm = reading(states, DM, now)
@@ -68,9 +68,16 @@ class DegreeMinuteRecovery:
         running = states[PRIORITY].state == 'Heating' and hz > 0
         at = (getattr(states[DM], 'last_changed', None) or states[DM].last_reported).timestamp()
         previous = self.previous
+        # myUplink can report the target change one poll before the DM jump.
+        # Keep the pre-drop sample only while the stop condition still holds.
+        crossed = (previous is not None and previous['running'] and 0 < at - previous['time'] <= SAMPLE_GAP
+                   and supply - target > max_supply_diff
+                   and max(previous['supply'], supply) - previous['target'] <= max_supply_diff)
+        if crossed and dm <= -120:
+            return False
         if previous is None or at > previous['time']:
             self.previous = {'time': at, 'dm': dm, 'supply': supply, 'target': target, 'running': running}
-        if not previous or not previous['running'] or action == 'off':
+        if not previous or not previous['running']:
             return False
         elapsed = at - previous['time']
         if not 0 < elapsed <= SAMPLE_GAP or not -3000 <= previous['dm'] <= -120 or abs(dm) > 20:
@@ -80,7 +87,17 @@ class DegreeMinuteRecovery:
         overshoot = max(previous['supply'], supply) - min(previous['target'], target)
         if dm - previous['dm'] <= max(0., overshoot) * elapsed / 60 + 25:
             return False
-        self.event = {'status': 'Recovering', 'started_at': now, 'target_dm': previous['dm'], 'reset_dm': dm}
+        # A lower C1 target can cross menu 5.1.3 even with a large backlog.
+        # Do not undo that native stop by forcing the old deficit back.
+        event = {'started_at': now, 'target_dm': previous['dm'], 'reset_dm': dm,
+                 'previous_target_c': previous['target'], 'target_c': target, 'supply_c': supply,
+                 'max_supply_diff_c': max_supply_diff}
+        if crossed:
+            self.event = {**event, 'kind': 'target_drop_stop', 'status': 'C1 target drop', 'ended_at': now}
+            return True
+        if action == 'off':
+            return False
+        self.event = {**event, 'kind': 'sudden_reset', 'status': 'Recovering'}
         if any(room is not None and room >= room_max for room in rooms):
             self.finish('Room limit reached', now)
         return True

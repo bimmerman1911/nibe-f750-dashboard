@@ -132,12 +132,64 @@ class CoordinationTests(unittest.TestCase):
         options = {'room_min_c': 19., 'room_target_c': 20., 'room2_target_c': 21., 'room_max_c': 22.}
         control = {'target_c': 20., 'offset_c1': 3., 'dhw': 'Economy'}
         result = engine.calculate(states, NOW, 12, options=options, control=control)
-        self.assertEqual(result['targets'], [20., 18.7])
+        self.assertEqual(result['targets'], [20., 19.])
         self.assertEqual(dict(result['writes'])[engine.C2], -1.)
         states[engine.ROOM1].state = '19.5'
         result = engine.calculate(states, NOW, 12, options=options, control=control)
         self.assertEqual(result['targets'], [20., 20.5])
         self.assertEqual(dict(result['writes'])[engine.C2], 1.)
+
+    def test_room_floor_overrides_either_preference_even_with_a_small_deficit(self):
+        for primary, secondary, upstairs in ((21., 19.5, 19.4), (19.5, 21., 18.7)):
+            options = {'room_min_c': 19., 'room_target_c': primary, 'room2_target_c': secondary,
+                       'room_max_c': 22.}
+            states = readings(room=18.8)
+            states[engine.ROOM1].state = str(upstairs)
+            for control in (None, {'target_c': primary, 'offset_c1': 7., 'dhw': 'Economy'}):
+                result = engine.calculate(states, NOW, 12, options=options, control=control)
+                self.assertEqual(result['targets'], [primary, 19.])
+                self.assertEqual(result['offset_c2'], 1. if upstairs > 18.8 else 0.)
+            states[engine.ROOM2].state = '19'
+            self.assertNotIn(engine.C2, dict(engine.calculate(states, NOW, 12, options=options)['writes']))
+
+    def test_shunt_recovery_respects_capacity_grid_and_hot_water_priority(self):
+        options = {'room_min_c': 19., 'room_target_c': 21., 'room2_target_c': 19.5, 'room_max_c': 22.}
+        states = cold_secondary_states()
+        def result():
+            return engine.calculate(states, NOW, 12, persistent_shortfall=True, options=options)
+        self.assertEqual(result()['offset_c2'], 0.)  # secondary target already exceeds BT61
+        states[engine.C2_REQUIRED].state = 'unknown'
+        self.assertEqual(result()['offset_c2'], 0.)  # measured C2 already at the supply limit
+        states[engine.C2_REQUIRED].state = '24'
+        states[engine.C2_SUPPLY].state = '24'
+        states[engine.C2].attributes['step'] = .5
+        self.assertEqual(result()['offset_c2'], .5)
+        states[engine.C2].state = '10'
+        self.assertEqual(result()['offset_c2'], 10.)
+        states[engine.C2].state = '-2'
+        states[engine.PRIORITY].state = 'Hot water'
+        self.assertEqual(result()['offset_c2'], -2.)
+
+    def test_lower_preference_fades_continuously_at_the_floor(self):
+        self.assertAlmostEqual(engine.demand_temperature(21., 18.8, -1.5, 19.), 18.8)
+        self.assertAlmostEqual(engine.demand_temperature(21., 19., -1.5, 19.), 19.)
+        self.assertAlmostEqual(engine.demand_temperature(21., 19.15, -1.5, 19.), 19.9)
+        self.assertAlmostEqual(engine.demand_temperature(21., 19.3, -1.5, 19.), 20.8)
+
+    def test_fireplace_cannot_lift_following_target_above_comfort_ceiling(self):
+        states = readings(room=18.9)
+        states[engine.ROOM1].state = '23'
+        profile = ((3., 1.), (0., 0.))
+        for secondary in (19.5, 20., 20.5):
+            options = {'room_target_c': 20., 'room2_target_c': secondary, 'room_max_c': 21.}
+            result = engine.calculate(states, NOW, 12, options=options, temporary_heat=profile)
+            self.assertEqual(result['targets'][1], 21.)
+            self.assertEqual(result['offset_c2'], 1.)
+            self.assertLessEqual(result['offset_c1'], 0.)
+        states[engine.ROOM2].state = '20.46'
+        result = engine.calculate(states, NOW, 12, temporary_heat=profile)
+        self.assertEqual(result['targets'][1], 20.5)
+        self.assertNotIn(engine.C2, dict(result['writes']))
 
     def test_missing_room_releases_negative_coast_without_guessing_room_temperature(self):
         h=Fixture();h.states.values.update({engine.C1:'-10',engine.ROOM2:'unavailable'})

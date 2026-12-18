@@ -81,8 +81,15 @@ class PrimaryCircuitTests(unittest.TestCase):
 
         def simulate(offset, model=MODEL):
             commands = [{'start': NOW, 'end': slots[-1]['end'], 'offset': offset, 'dhw_mode': 'Economy'}]
-            return joint._search(slots, states, NOW, model, {'offset_gain': 1.5},
-                                 strategy='previous', incumbent={'commands': commands})['steps'][0]
+            plan = joint._search(slots, states, NOW, model, {'offset_gain': 1.5},
+                                 strategy='previous', incumbent={'commands': commands})
+            stop = plan['commands'][0].get('supply_limit_stop')
+            if offset == -10 or model.get('compressor_max_supply_diff_c') == 7.:
+                self.assertEqual(stop['before_dm'], -565.)
+                self.assertEqual(stop['at'], NOW)
+            else:
+                self.assertIsNone(stop)
+            return plan['steps'][0]
 
         cut = simulate(-10)
         self.assertEqual(cut['action'], 'off')

@@ -166,6 +166,51 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['steps'],[])
         self.assertEqual(result['message'],'Weather connection lost')
 
+    async def test_later_fan_replays_preserve_the_costed_room_recovery_request(self):
+        supervisor = load('supervisor')
+        hass, states, _ = self.make()
+        states[engine.PRICE].attributes['raw_today'] = rows(hours=3)
+        states[engine.ROOM1].state = states[engine.ROOM2].state = '18.8'
+        states[engine.C1].state = '8'
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home', 'room_min_c': 19.,
+                                       'heat_loss_kw_per_k': .07})
+        predictor.adaptive_model = {'initial_heat_kw': 2.1, 'heating_lag_hours': 1.,
+                                    'thermal_capacity_kwh_per_k': 4., 'internal_gain_kw': 1.3}
+        predictor.ventilation = {'runs': [], 'active_mode': 0, 'until': 0., 'options': {}}
+        checked = []
+        deadline = BASE + 1.6 * 3600
+
+        def seed(slots, states, now, model, response, low, high, **kwargs):
+            commands = [{'start': now, 'end': slots[-1]['end'], 'offset': 7., 'dhw_mode': 'Economy'}]
+            plan = f.replay_plan(slots, states, now, model, response, low, high, width=1,
+                                 strategy='previous', incumbent={'commands': commands})
+            limits = f.plan_limits([plan], plan['model'], now=now, deadline=deadline)
+            f.publish_recovery(plan, limits, now)
+            return plan
+
+        def inspect(plan):
+            self.assertIn('commands', plan, plan.get('message'))
+            self.assertEqual(plan['commands'][0]['offset'], 7.)
+            self.assertTrue(plan['recovery_plan'])
+            self.assertEqual(plan['planning']['recovery_deadline'], deadline)
+            live = supervisor.request({**plan, 'generated_at': BASE}, states, BASE, plan['model'])
+            self.assertEqual(live['offset_c1'], 7.)
+            checked.append(plan['planning']['recovery_limits']['rms_deficit_c'])
+
+        def change(slots, ventilation, result, minimum, *, first_only):
+            inspect(result)
+            return [{**s, 'ventilation_loss_delta': -.008 if first_only else -.005}
+                    if s['start'] >= BASE + 3600 else s for s in slots], ventilation
+
+        with patch.object(f, 'joint_plan', side_effect=seed), \
+                patch.object(f, 'ventilation_slots', side_effect=lambda slots, *_: (slots, {}, slots)), \
+                patch.object(f, 'apply_coasting', side_effect=change):
+            result = await predictor.async_update(states, BASE)
+        inspect(result)
+        self.assertEqual(len(set(checked)), 3)  # all three trajectories were assessed
+        states[engine.ROOM2].state = '18.5'
+        self.assertEqual(supervisor.request(result, states, BASE, result['model'])['offset_c1'], 9.)
+
     async def test_settled_primary_target_refreshes_plan_at_next_write(self):
         hass, states, calls = self.make()
         states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
