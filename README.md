@@ -23,6 +23,24 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Replaying a decision offline — v0.54.6
+
+Each new schedule has a `plan_id` on the heating forecast sensor. Smart Control keeps up to 96 recent schedules locally, with a 4 MiB limit on compressed replay data. Cached forecasts reuse the same record. The dashboard still shows only the current journal message. Plans made before this update cannot be reconstructed.
+
+To investigate a particular decision, download the integration diagnostics under **Settings → Devices & services → NIBE F750 Smart Control**. Keep the file private. It contains household temperature, consumption and operating history, including compressed readings. The archived inputs and the later service attempts and pump reports are stored separately.
+
+From a checkout of the matching release, use Python 3.12 or newer with time zone data installed. The script runs locally using the standard library. It makes no Home Assistant, myUplink or network calls.
+
+```sh
+python3 scripts/replay_plan.py diagnostics.json --list
+python3 scripts/replay_plan.py diagnostics.json
+python3 scripts/replay_plan.py diagnostics.json --plan PLAN_ID --outcomes
+```
+
+The second command checks the newest plan. The third accepts an ID from the list. `matches` checks the recalculated commands, reasons, scores, recovery deadlines and search work. The replay repeats the native search with the original budget decisions and HiGHS proposals. It uses the fan schedules evaluated at the time, including final coasting adjustments. Fan selection and optional inline windows are recorded separately. It never uses newer prices, weather or pump readings to rank the earlier alternatives.
+
+For space heating, the report distinguishes the current interval from the first writable one. It compares steady operation, requesting maximum C1 in the first writable interval and requesting minimum C1 for the first hour before resuming the selected plan. The F750 can delay or limit actual production. A blocked alternative shows the first applicable constraint. For comparable plans, a positive `cost_difference_sek` means the alternative costs more over the forecast. `objective_difference_sek` also values the remaining heat reserve. These are simulated differences. The separate `--outcomes` section shows what the controller requested and later pump reports, with values paired with their Unix report times. A successful service call alone does not confirm the pump's response.
+
 ## Estimated cost today — v0.50.0
 
 The Smart Control card shows estimated compressor and inline-heater electricity costs for the current local day. **Smart Control** adds the recorded cost since midnight to the cost of the current plan through the next midnight.

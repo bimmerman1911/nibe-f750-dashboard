@@ -44,6 +44,7 @@ class ForecastSensor(ControllerEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         return {'controller_domain': DOMAIN, 'forecast': self.controller.forecast,
+                'plan_id': self.controller.forecast.get('plan_id'),
                 'plan_journal': self.controller.journal.entries if self.controller.journal else [],
                 'record_count':len(self.controller.prediction_log)}
 

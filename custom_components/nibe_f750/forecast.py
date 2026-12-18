@@ -10,6 +10,7 @@ from .engine import C1, REQUIRED, ROOM1, ROOM2, number, fresh, PRICE
 from .predictive import prices, timeline_from_points, weather_points, DEFAULTS, active_compressor_heat
 from .joint import plan as joint_plan, _search as replay_plan, native_curve_plan
 from .economics import plan_limits, publish_recovery
+from .evidence import SearchTrace, record
 from .inline import compare_windows, needs_inline_heat, supports_window, START_GRACE
 from .plan_costs import DailyReference, day_bounds, reserve_at, restore_readings, usage
 from .offset import inputs
@@ -48,6 +49,8 @@ class Predictor:
         self.space_heating_enabled = True
         self.ventilation = None
         self.day_reference = None
+        self.replay_entry = None
+        self.locks = {}
         self.result={'status':'Waiting for forecast','message':'Loading prices and hourly weather.', 'steps':[]}
 
     def _primary_target_drifted(self, states, now):
@@ -89,6 +92,7 @@ class Predictor:
             if now < self.command_not_before or not self._primary_target_drifted(states, now):
                 return self.result
         self.last_refresh=now
+        self.replay_entry = None
         self.retry_after=900
         budget=PlanningBudget(seconds=24.)
         heating = self.space_heating_enabled
@@ -307,9 +311,32 @@ class Predictor:
                         'capacity_sources': sorted({row['capacity_source'] for row in rows}),
                         'supply_response': asdict(supply_response)}
 
+            trace = SearchTrace()
+            stages = []
+            incumbent = self.result
+            gate = self.command_not_before
+            locks = {**self.locks, 'inline_heat_allowed': inline_allowed, 'inline_used_until': self.inline_used_until}
+
+            def finish(result, initial, upper):
+                # Only compressed, whitelisted evidence crosses the worker boundary.
+                # Failure to archive must never turn a valid plan into fallback.
+                entry = None
+                if result.get('commands') and 'selection_score' in result:
+                    try:
+                        entry = record(now=now, states=states, model=model, response=response,
+                            market=market, weather=points, slots=slots, stages=stages,
+                            low=min_hz, high=upper, gate=gate, incumbent=incumbent, trace=trace,
+                            initial=initial, result=result, locks=locks)
+                        result['plan_id'] = entry['plan_id']
+                    except Exception:
+                        _LOGGER.exception('Could not capture local decision replay')
+                        result['plan_id'] = f'unarchived-{int(now * 1_000_000)}'
+                return result, entry
+
             def evaluate():
                 if not heating:
-                    return plan_dhw(slots, states, now, model, self.command_not_before, budget)
+                    result = plan_dhw(slots, states, now, model, gate, budget)
+                    return finish(result, result, max_hz)
                 planned_slots, upper_hz = slots, max_hz
                 ventilation = None
                 minimum_slots = {}
@@ -366,9 +393,13 @@ class Predictor:
                         upper_hz = upper
                 inline_reserve = 3. if can_plan_inline else 0.
                 coast_reserve = 1. if minimum_slots else 0.
+                search_budget = ReservedBudget(budget, inline_reserve + coast_reserve)
+                search_budget.trace = trace
                 result=joint_plan(planned_slots,states,now,model,response,min_hz,upper_hz,
-                    command_not_before=self.command_not_before,budget=ReservedBudget(budget,inline_reserve + coast_reserve),
-                    emitter=response.get('emitter'),incumbent=self.result,optimise_dispatch=True)
+                    command_not_before=gate,budget=search_budget,
+                    emitter=response.get('emitter'),incumbent=incumbent,optimise_dispatch=True)
+                initial = result
+                stages.append({'slots': planned_slots})
                 if minimum_slots:
                     initial_balance = result['planning'].get('heat_balance', {})
                     initial_dispatch = result['planning'].get('dispatch')
@@ -379,9 +410,12 @@ class Predictor:
                         if adjusted is planned_slots:
                             break
                         planned_slots = adjusted
+                        replay_budget = ReservedBudget(budget, inline_reserve)
+                        replay_budget.trace = trace
                         result = replay_plan(planned_slots, states, now, model, response, min_hz, upper_hz,
-                            self.command_not_before, ReservedBudget(budget, inline_reserve), response.get('emitter'),
+                            gate, replay_budget, response.get('emitter'),
                             width=1, strategy='previous', incumbent=result)
+                        stages.append({'slots': planned_slots, 'expanded': result['planning']['expanded']})
                         # The fan changes heat loss and available output. Recompute
                         # from this replay, never from the optional inline trials.
                         limits = plan_limits([result], result['model'], now=now, deadline=deadline)
@@ -415,9 +449,9 @@ class Predictor:
                         planned_slots, baseline, now, earliest, requested_kw, replay, budget)
                 result['daily_default_cost'] = daily_estimate
                 result.pop('_command_slices', None)
-                return result
+                return finish(result, initial, upper_hz)
             try:
-                result=await self.hass.async_add_executor_job(evaluate)
+                result, self.replay_entry = await self.hass.async_add_executor_job(evaluate)
             finally:
                 # Cancelling an asyncio executor future cannot stop its thread.
                 # The worker observes this flag at each search expansion.

@@ -1,5 +1,6 @@
 """Full-trajectory command timing improvements; never moves chart data alone."""
 from .dispatch import heating_energy
+from .work import has_time
 
 
 def _windows(result, slots):
@@ -87,7 +88,7 @@ def improve(seed, slots, levels, evaluate, key, budget=None, max_evaluations=256
         for commands in edits:
             if budget:
                 budget.check_cancelled()
-                if budget.remaining()<.25:stopped=True;break
+                if not has_time(budget, .25):stopped=True;break
             if attempts>=max_evaluations:stopped=True;break
             sig=signature(commands)
             if sig in seen:continue

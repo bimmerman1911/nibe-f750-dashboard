@@ -59,9 +59,14 @@ def request(forecast, states, now, model):
                 'mode':'Adaptive','generated_at':now,'locked':True,'hold_until':current['end']}
     # Reconcile a cached plan with actual settings and current room comfort.
     increment=number(states[C1].attributes.get('step')) or 1.
+    override = None
     if min(rooms)<lo and max(rooms)<=hi and not recovery_on_track(forecast, rooms, now, lo):
+        if offset < current_offset + increment:
+            override = 'Measured room below recovery trajectory'
         offset=max(offset,current_offset+increment)
     elif max(rooms)>hi:
+        if offset > current_offset - increment:
+            override = 'Measured room above maximum'
         offset=min(offset,current_offset-increment)
     levels=offset_levels(states[C1])
     if not levels:
@@ -73,6 +78,7 @@ def request(forecast, states, now, model):
     if decision['dhw']=='Normal':
         reason=decision['dhw_reason']
     return {'offset_c1':offset,'target_c':round(desired,2),**decision,'action':current['action'],
+            **({'room_override': override} if override and offset != number(current.get('offset')) else {}),
             'reason':reason,'mode':'Adaptive','generated_at':now,
             'protect_heating_capacity':bool(current.get('protect_heating_capacity') and max(rooms)<=hi),
             'confirm_capacity_balance':bool(current.get('capacity_balance'))}

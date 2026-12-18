@@ -58,6 +58,7 @@ def plan(slots, states, now, model, command_not_before, budget):
                 candidate.switches)
 
     beam = [initial]
+    expanded = 0
     cursor, index = now, 0
     while cursor < end - 1e-6:
         budget.check_cancelled()
@@ -112,6 +113,7 @@ def plan(slots, states, now, model, command_not_before, budget):
                                 'locked': locked, 'dhw_mode': mode, 'action': action,
                                 'economic_pause': mode == 'Economy' and reserve['dhw_economic_pause']}
                 candidates.append(node)
+                expanded += 1
         diverse = {}
         for node in sorted(candidates, key=rank):
             key = (round(node.water, 1), node.mode, node.charging, node.pending, node.completed)
@@ -130,6 +132,8 @@ def plan(slots, states, now, model, command_not_before, budget):
             'message': 'Space heating off. Optimising hot water.', 'model': model, 'horizon_end': end,
             'steps': list(reversed(steps)), 'commands': list(reversed(commands)),
             'initial_room': None, 'initial_water': water, 'model_cost': selected.cost,
-            'planning': {'terminal_market_price': market.terminal_price,
+            'selection_score': list(rank(selected)),
+            'planning': {'expanded': expanded, 'strategy': 'Hot water only',
+                         'terminal_market_price': market.terminal_price,
                          'terminal_water_heat_value_sek_per_kwh': tail_price},
             'inline_kwh': 0., 'compressor_only': True, 'dhw_deadline_shortfall_c': selected.morning_shortfall}

@@ -2,6 +2,20 @@
 from threading import Event
 from time import monotonic
 
+
+def seconds_left(budget):
+    """Record the few numerical time allowances used to size solver jobs."""
+    trace = getattr(budget, 'trace', None)
+    return trace.checkpoint(budget.remaining()) if trace else budget.remaining()
+
+
+def has_time(budget, threshold):
+    """Count work by decision point, so offline replay needs no wall clock."""
+    enough = budget.remaining() >= threshold
+    trace = getattr(budget, 'trace', None)
+    return trace.checkpoint(enough) if trace else enough
+
+
 class PlanningBudget:
     def __init__(self,seconds=12.,clock=monotonic):
         self.clock=clock
@@ -26,6 +40,7 @@ class ReservedBudget:
     """Share cancellation while reserving parent time for complete replays."""
     def __init__(self,parent,seconds):
         self.parent=parent;self.seconds=seconds
+        self.trace = getattr(parent, 'trace', None)
     def remaining(self):return max(0.,self.parent.remaining()-self.seconds)
     def check_cancelled(self):self.parent.check_cancelled()
     def check(self):

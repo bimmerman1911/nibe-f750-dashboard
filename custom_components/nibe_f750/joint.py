@@ -18,7 +18,7 @@ from .adaptive import filtered_heat, sharing_response, shunt_evidence
 from .predictive import DEFAULTS, MARKET_HORIZON_SECONDS, thermal_step
 from .dhw import policy, charge, next_deadline
 from .timing import improve as improve_timing
-from .work import ReservedBudget
+from .work import ReservedBudget, has_time, seconds_left
 from .coordination import (COMMAND_SECONDS, COMMIT_SECONDS, COMPRESSOR_ONLY_DM_FLOOR,
                            committed_offset, compressor_only_supply_target, differential_rate,
                            sustaining_supply_target)
@@ -113,9 +113,9 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
     if slots and not (model or {}).get('_market'):
         model = {**(model or {}), '_market': Market(slots, max_hz)}
     full_budget = budget
-    dispatch_available = optimise_dispatch and (not budget or budget.remaining() >= 5.)
+    dispatch_available = optimise_dispatch and (not budget or has_time(budget, 5.))
     if dispatch_available and budget:
-        budget = ReservedBudget(budget, min(10., budget.remaining()*.55))
+        budget = ReservedBudget(budget, min(10., seconds_left(budget)*.55))
     results=[]
     keep=bool(incumbent and 0<=now-incumbent.get('generated_at',0)<=1200 and incumbent.get('commands'))
     windows=cheaper_windows(slots, now, (model or {}).get('_market'))
@@ -131,7 +131,7 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
         results.append(reference)
         commands = reference['commands']
         first = next((i for i, command in enumerate(commands) if not command['locked']), None)
-        if first is not None and (budget is None or budget.remaining() >= 3.):
+        if first is not None and (budget is None or has_time(budget, 3.)):
             lower = offset_levels(states[C1])[0]
             if commands[first]['offset'] > lower:
                 reduced = commands[:first] + [{**commands[first], 'offset': lower}] + commands[first+1:]
@@ -145,7 +145,7 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
     for strategy in strategies:
         if budget:
             budget.check_cancelled()
-            if results and budget.remaining()<3.:break
+            if results and not has_time(budget, 3.):break
         result=_search(slots,states,now,model,response,min_hz,max_hz,
             command_not_before,budget,emitter,width=4,strategy=strategy,incumbent=incumbent if keep else None)
         results.append(result)
@@ -163,7 +163,7 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
         levels = offset_levels(states[C1])
         tested = set()
         for backup, count, share in backups:
-            if not backup or (budget and budget.remaining() < 3.):
+            if not backup or (budget and not has_time(budget, 3.)):
                 break
             commands = []
             for command, gentle in zip(backup['commands'], steady['commands']):
@@ -185,7 +185,7 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
     for until in deadlines:
         if budget:
             budget.check_cancelled()
-            if budget.remaining()<4.:break
+            if not has_time(budget, 4.):break
         commands=[{**c,'offset':lower} if not c.get('locked') and c['start']<until else dict(c) for c in seed['commands']]
         if commands==seed['commands']:continue
         candidate=_search(slots,states,now,model,response,min_hz,max_hz,
@@ -194,7 +194,7 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
         candidate['planning']['strategy']='coast-patch until '+str(int(until))
         candidate['planning']['defer_until']=until
         results.append(candidate)
-    if budget is None or budget.remaining()>=6.:
+    if budget is None or has_time(budget, 6.):
         results.append(_search(slots,states,now,model,response,min_hz,max_hz,
             command_not_before,ReservedBudget(budget,3.) if budget else None,emitter,width=width))
     base_search_complete=base_search_complete and (budget is None or any(r['planning']['strategy']=='beam' for r in results))
@@ -228,6 +228,9 @@ def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
                 command['reason'] = 'Steady space-heating schedule'
     publish_recovery(best, limits, now)
     best['planning']['candidate_costs']=[{'strategy':r['planning']['strategy'],
+        'first_move':next(({k:c[k] for k in ('start','offset','dhw_mode','action')}
+                           for c in r['commands'] if not c['locked']),None),
+        'selection_key':rank(r),
         'cost':r['model_cost'],'violation':r['constraint_violation_score'],'recovery':r['recovery'],
         'space_heat':r['planning']['space_heat'],
         'objective':r['selection_score'][1],'ranked_objective':rank(r)[2],'morning_shortfall':r['morning_shortfall'],'comfort_risk':r['comfort_risk'],**r['objective_components'],'defer_until':r['planning'].get('defer_until')} for r in results]
@@ -263,7 +266,7 @@ def improve_dispatch(incumbent, results, slots, states, now, model, response, mi
     def available():
         if budget:
             budget.check_cancelled()
-            return budget.remaining()
+            return seconds_left(budget)
         return max(0., 10. - (monotonic()-started))
 
     def compatible(candidate):
@@ -293,8 +296,11 @@ def improve_dispatch(incumbent, results, slots, states, now, model, response, mi
             break
         anchor = tracking_plan or winner
         try:
-            schedule, info = dispatch(anchor, model or {}, min_hz, max_hz, min(2.5, remaining*.32),
-                                      requirements=incumbent)
+            trace = getattr(budget, 'trace', None)
+            def solve():
+                return dispatch(anchor, model or {}, min_hz, max_hz, min(2.5, remaining*.32),
+                                requirements=incumbent)
+            schedule, info = trace.solve(solve) if trace else solve()
         except (ImportError, ValueError, RuntimeError) as err:
             diagnostics['solves'].append({'status': str(err)})
             break
@@ -557,7 +563,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         return (*recovery.misses(limits), n.dispatch_error, n.cost+terminal(n), n.comfort_risk, n.aux, n.penalty)
     while cursor<end-1e-6:
         if budget:
-            if not native_reference and hasattr(budget,'remaining') and budget.remaining()<3.:limited=True
+            if not native_reference and hasattr(budget,'remaining') and not has_time(budget, 3.):limited=True
             budget.check_cancelled() if limited else budget.check()
         holding=cursor<earliest-1e-6
         distribution = sharing_response(room_response, shunt, (cursor - now) / 3600.)
@@ -606,7 +612,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             return max(0,full-achievable)
         for previous in beam[:1] if limited else beam:
             if budget:
-                if not native_reference and hasattr(budget,'remaining') and budget.remaining()<3.:limited=True
+                if not native_reference and hasattr(budget,'remaining') and not has_time(budget, 3.):limited=True
                 budget.check_cancelled() if limited else budget.check()
             if native_reference:
                 reserve = {'dhw': 'Normal', 'dhw_reason': 'Native Normal hot water', 'dhw_morning_override': False}

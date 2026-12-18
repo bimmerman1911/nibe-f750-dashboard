@@ -5,6 +5,8 @@ from .controller import DOMAIN
 async def async_get_config_entry_diagnostics(hass, entry):
     controller = hass.data[DOMAIN][entry.entry_id]
     return {'status':controller.status, 'control':controller.control,
+            'plan_id':controller.forecast.get('plan_id'),
+            'decision_replays':controller.replays.export(controller.prediction_log),
             'heating_resume_pending': controller.data['heating_resume'],
             'learning':controller.learning_diagnostics(),
             'building_history':controller.building.dump(),

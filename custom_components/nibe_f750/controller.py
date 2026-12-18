@@ -14,6 +14,7 @@ from .building import BuildingModel, backfill as backfill_building, reading as b
 from .offset import OffsetLearner
 from .accounting import Accounting
 from .degree_recovery import DegreeMinuteRecovery
+from . import evidence
 from .predictive import DEFAULTS, active_compressor_heat
 from .supervisor import dhw_request, request as adaptive_request
 from .engine import (restore_dhw, calculate, fresh, heating_switch_writes, number, primary_target_settling,
@@ -43,6 +44,10 @@ class Controller:
         self.clock = clock
         self.store = Store(hass, 1, DOMAIN + '.control')
         self.forecast_store = Store(hass, 1, DOMAIN + '.predictions')
+        self.replay_store = Store(hass, 1, DOMAIN + '.replays')
+        self.replays = evidence.History()
+        self._attempts = []
+        self._blocked = None
         self.learning_store = Store(hass, 1, DOMAIN + '.learning')
         self.accounting_store = Store(hass, 1, DOMAIN + '.accounting')
         self.accounting = Accounting(getattr(getattr(hass,'config',None),'time_zone','Europe/Stockholm'))
@@ -109,6 +114,10 @@ class Controller:
             history = await self.forecast_store.async_load() or {}
             self.prediction_log = history.get('records', [])[-192:]
             self.decision_log = history.get('decisions', [])[-512:]
+            try:
+                self.replays.restore(await self.replay_store.async_load())
+            except Exception:
+                _LOGGER.exception('Could not load local replay archive')
         restored = await self.store.async_load()
         if restored:
             self.data.update({k: restored[k] for k in self.data if k in restored})
@@ -409,22 +418,54 @@ class Controller:
         async with self.lock:
             await self.store.async_save(dict(self.data))
             await self.accounting_store.async_save(self.accounting.dump())
+            if self.replays.plans:
+                await self._save_predictions()
 
     async def async_tick(self, _now=None):
         if self.stopping or self.lock.locked():
             return
         async with self.lock:
+            self._attempts = []
+            self._blocked = None
             try:
                 await self._cycle()
             except Exception:
                 self.status = 'Controller error'
                 _LOGGER.exception('NIBE controller cycle failed; no immediate retry')
             finally:
+                if self.forecast.get('plan_id'):
+                    try:
+                        await self._save_replay()
+                    except Exception:
+                        _LOGGER.exception('Could not save local plan evidence')
                 if self.journal:
                     active = (self.data['enabled'] and self.status == 'Running'
                               and self.control.get('mode') == 'Adaptive')
                     self.journal.capture(self.forecast, active, self.inline_heat_allowed)
                 self.notify()
+
+    async def _save_replay(self):
+        entry = getattr(self.predictor, 'replay_entry', None)
+        if not self.prediction_log:
+            return
+        row = self.prediction_log[-1]
+        if row.get('plan_id') != self.forecast['plan_id']:
+            return
+        changed = evidence.decision(row, self.clock(), self.status, self.control, self._attempts, self._blocked)
+        if changed:
+            await self._save_predictions()
+        if entry and entry['plan_id'] == self.forecast['plan_id'] and self.replays.add(entry):
+            try:
+                await self.replay_store.async_save(self.replays.dump())
+            except Exception:
+                self.replays.plans.pop(entry['plan_id'], None)
+                raise
+
+    async def _save_predictions(self):
+        try:
+            await self.forecast_store.async_save({'records':self.prediction_log, 'decisions':self.decision_log})
+        except Exception:
+            _LOGGER.exception('Could not save adaptive decision history')
 
     def _capture_readings(self):
         """Pair the cycle time with readings insulated from later HA reports."""
@@ -439,6 +480,8 @@ class Controller:
 
     async def _cycle(self):
         now, states = self._capture_readings()
+        if self.prediction_log:
+            evidence.observe(self.prediction_log[-1], states, now)
         if self.hass.services.has_service('script', 'nibe_smart_control_cycle'):
             self.status = 'Legacy backend detected'
             return
@@ -529,6 +572,10 @@ class Controller:
                 if next_inline and now >= next_inline['start'] and self.forecast.get('generated_at', 0) < next_inline['start']:
                     self.predictor.last_refresh = None
                 self.predictor.command_not_before = self._command_not_before(now)
+                self.predictor.locks = {k: self.data[k] for k in ('enabled', 'space_heating_enabled',
+                    'last_attempt', 'last_cycle', 'c1_direction', 'c1_changed', 'inline_restore',
+                    'inline_close_not_before', 'inline_zero_requested', 'heating_resume', 'degree_minute_recovery')}
+                self.predictor.locks.update(fan_mode=fan_mode, fan_until=fan_until, fan_managed=fan_managed)
                 self.predictor.ventilation = {'runs': tuple(self.ventilation.runs), 'active_mode': fan_mode,
                     'until': fan_until if held else 0., 'native_expires_at': native_expiry(lease, now),
                     'options': options} if ventilation_enabled and self.data['enabled'] and device and fan_managed else None
@@ -537,14 +584,15 @@ class Controller:
                 if generated is not None and generated != self.last_prediction:
                     self.accounting.forecast(self.forecast,now)
                     self.last_prediction = generated
-                    record={k:self.forecast.get(k) for k in ('generated_at','status','message','initial_room','initial_water')}
+                    record={k:self.forecast.get(k) for k in ('plan_id','generated_at','status','message','initial_room','initial_water')}
                     steps=self.forecast.get('steps', [])
                     record['predictions']=[{k:s[k] for k in ('end','room','water','action','hz','inline_kw')} for s in steps]
                     record['observed']={e:states[e].state if e in states else None for e in
                         ('sensor.ovanvaning_temperature','sensor.nedervaning_temperature','sensor.vp_priority',
                          'sensor.vp_current_compressor_frequency','sensor.vp_power_internal_add_heat')}
                     self.prediction_log=(self.prediction_log+[record])[-192:]
-                    await self.forecast_store.async_save({'records':self.prediction_log,'decisions':self.decision_log})
+                    if not record['plan_id']:
+                        await self._save_predictions()
             except Exception:
                 # Forecast/storage problems must not interrupt the running thermostat.
                 self.forecast={'status':'Forecast unavailable','message':'See integration logs.','steps':[],
@@ -572,6 +620,7 @@ class Controller:
         # Planning can straddle a close deadline or a myUplink report.
         # Recheck closure first, never open a new window on a recovery tick.
         if await self._inline_tick(states, now, allow_start=not hold_inline_writes):
+            self._blocked = 'Inline heater reservation'
             return
         water = heating and all(fresh(states.get(e), now) for e in (SUPPLY, REQUIRED, PRIORITY))
         short = water and states[PRIORITY].state == 'Heating' and number(states[SUPPLY].state) is not None and number(states[REQUIRED].state) is not None and float(states[SUPPLY].state) < float(states[REQUIRED].state)-2
@@ -660,6 +709,10 @@ class Controller:
             elif chosen and chosen.get('confirm_capacity_balance'):
                 self.control['offset_c1'] = result.get('offset_c1')
                 self.control['reason'] = 'Rechecking the primary supply and compressor before balancing'
+            elif (chosen and result.get('offset_c1') is not None
+                  and result['offset_c1'] != chosen.get('offset_c1')):
+                self.control['offset_override'] = 'Primary direction commitment or actuator limit'
+            self.control['resolved_offsets'] = [result.get('offset_c1'), result.get('offset_c2')]
             self.control['fallback_release']=result.get('fallback_release',False)
             self.control['c1_commitment_until']=self.data['c1_changed']+2880. if self.data['c1_direction'] else None
         self.control['space_heating_enabled'] = heating
@@ -708,6 +761,7 @@ class Controller:
             # reserve another full budget window ahead of the next joint action.
             self.control['command_not_before']=max(self.control['command_not_before'],hold_until)
             self.control['pending_writes']=[]
+            self._blocked = 'Locked command interval'
             return
         # Unchanged settings do not consume a cloud-write interval. Existing
         # persisted gates remain honoured after an upgrade/reload.
@@ -719,14 +773,16 @@ class Controller:
             # Keep hold decisions observable without reserving a native write.
             if not self.decision_log or now-self.decision_log[-1]['time']>=900 or self.decision_log[-1]['control'].get('mode')!=self.control.get('mode'):
                 self._record_decision(now,[],states)
-                if self.predictor:
-                    await self.forecast_store.async_save({'records':self.prediction_log,'decisions':self.decision_log})
+                if self.predictor and not self.forecast.get('plan_id'):
+                    await self._save_predictions()
             return
         inline_window = self._next_inline_window(now)
         if self.data['enabled'] and inline_window and inline_window['start'] < now + WRITE_INTERVAL + 60:
             # Keep the batch available if a reply arrives just before the window.
+            self._blocked = 'Upcoming inline heater window'
             return
         if not self._write_window_open(now):
+            self._blocked = 'Cloud write interval'
             return
         await self._write_settings(now, states, result['writes'], device=device, fan_choice=fan_choice,
                                    recovery_offset=recovery_offset)
@@ -755,7 +811,7 @@ class Controller:
                 continue
             domain = entity.split('.')[0]
             try:
-                attempts.append({'entity':entity,'requested':value,'success':False})
+                attempts.append({'entity':entity,'requested':value,'success':False,'at':self.data['last_attempt']})
                 if entity == VENTILATION_ACTION:
                     await self.hass.services.async_call('myuplink', 'set_datapoint',
                         {'device_id': device, 'datapoint_id': MODE_DATAPOINT, 'value': str(value)}, blocking=True)
@@ -788,11 +844,9 @@ class Controller:
         self.write_failed = failed
         self.control['command_not_before'] = self._command_not_before(self.clock())
         self._record_decision(now,attempts,states)
-        if self.predictor:
-            try:
-                await self.forecast_store.async_save({'records':self.prediction_log,'decisions':self.decision_log})
-            except Exception:
-                _LOGGER.exception('Could not save adaptive decision history')
+        self._attempts.extend(attempts)
+        if self.predictor and not self.forecast.get('plan_id'):
+            await self._save_predictions()
 
     def _batch_not_before(self):
         return max(float(self.data['last_cycle']), float(self.data['last_attempt'])) + WRITE_INTERVAL
@@ -873,8 +927,11 @@ class Controller:
             # leaves the durable obligation to send zero again.
             if window is None:
                 self.data['inline_zero_requested'] = self.clock()
+            attempt = {'entity': CAP_ENTITY, 'requested': option, 'success': False, 'at': self.clock()}
+            self._attempts.append(attempt)
             await self.hass.services.async_call(
                 'select', 'select_option', {'entity_id': CAP_ENTITY, 'option': option}, blocking=True)
+            attempt['success'] = True
             self.inline_active_until = window['end'] if window else None
             return True
         except Exception:
@@ -994,7 +1051,7 @@ class Controller:
 
     def _record_decision(self, now, attempts, states):
         heat_balance = self.forecast.get('planning', {}).get('heat_balance')
-        self.decision_log=(self.decision_log+[{'time':now,'control':dict(self.control),
+        self.decision_log=(self.decision_log+[{'time':now,'plan_id':self.forecast.get('plan_id'),'control':dict(self.control),
             'targets':self.targets[:],'attempts':attempts,
             **({'heat_balance': heat_balance} if heat_balance else {}),
             'rooms':[states[e].state if e in states else None for e in
