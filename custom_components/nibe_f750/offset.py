@@ -10,6 +10,7 @@ from .adaptive import bounded, filtered_heat
 from .predictive import DEFAULTS, thermal_step
 from .dhw import policy, charge
 from .native import emitter_estimate, primary_degree_minutes_step
+from .native_curve import planning_curve
 from .air_limit import AirLimit
 
 DM='sensor.vp_degree_minutes_2'
@@ -26,6 +27,8 @@ class OffsetLearner:
         self.steady=[]
         self.gain=2.5
         self.start_dm=-60.
+        self.dm_ceiling = None
+        self._plateau = None
         self.start_samples=[]
         self.start_source="Initial prior"
         self.aux_dm=-700.
@@ -36,7 +39,8 @@ class OffsetLearner:
         self.revision=0
 
     def dump(self):
-        return {'air_limit':self.air_limit.dump(),'version':1,'bank':self.bank,'gain':self.gain,'count':self.count,'error':self.error,'start_dm':self.start_dm,'start_samples':self.start_samples[:],'start_source':self.start_source,'aux_dm':self.aux_dm,'emitter':self.emitter}
+        return {'air_limit':self.air_limit.dump(),'version':1,'bank':self.bank,'gain':self.gain,'count':self.count,'error':self.error,'start_dm':self.start_dm,'start_samples':self.start_samples[:],'start_source':self.start_source,'aux_dm':self.aux_dm,'emitter':self.emitter,
+                'dm_ceiling': self.dm_ceiling}
 
     def restore(self,data):
         try:
@@ -55,6 +59,8 @@ class OffsetLearner:
             # validated native start threshold. Retain the remaining fit.
             self.start_dm=median(samples) if samples else -60.
             self.aux_dm=data.get('aux_dm',-700)
+            ceiling = number(data.get('dm_ceiling'))
+            self.dm_ceiling = ceiling if ceiling is not None and 50 <= ceiling < 1000 else None
             self.emitter=data.get('emitter',{}) if isinstance(data.get('emitter',{}),dict) else {}
             self.air_limit.restore(data.get('air_limit'))
             self.bank=data['bank'];self.gain=data['gain'];self.count=data['count'];self.error=data['error']
@@ -67,6 +73,7 @@ class OffsetLearner:
         self.air_limit.update(states,now)
         if self.air_limit.revision!=revision:self.revision+=1
         sample=inputs(states,now,capacity)
+        self._observe_ceiling(sample, states, now)
         if learn_emitter and sample is not None and all(fresh(states.get(e),now) and number(states[e].state) is not None for e in ('sensor.ovanvaning_temperature','sensor.nedervaning_temperature')):
             room=sum(float(states[e].state) for e in ('sensor.ovanvaning_temperature','sensor.nedervaning_temperature'))/2
             self._steady_sample(sample,room,capacity)
@@ -126,6 +133,27 @@ class OffsetLearner:
         self.bank['p']=[[(p[i][j]-px[i]*px[j]/denominator)/.999 for j in range(4)] for i in range(4)]
         self.count+=1;self.revision+=1
 
+    def _observe_ceiling(self, sample, states, now):
+        """Learn positive saturation only while C1 would still be adding minutes."""
+        if sample and self.dm_ceiling is not None and sample['dm'] > self.dm_ceiling:
+            self.dm_ceiling = None
+            self.revision += 1
+        if (not sample or sample['mode'] != 'Off' or not 50 <= sample['dm'] < 1000
+                or sample['supply'] - sample['required'] < 2.
+                or any(now - states[e].last_reported.timestamp() > 180 for e in (DM, SUPPLY, REQUIRED))):
+            self._plateau = None
+            return
+        stamp = states[DM].last_reported.timestamp()
+        key = sample['dm'], sample['offset']
+        if not self._plateau or self._plateau[0] != key or not 0 <= stamp - self._plateau[2] <= 180:
+            self._plateau = key, stamp, stamp
+            return
+        _, start, _ = self._plateau
+        self._plateau = key, start, stamp
+        if stamp - start >= 300 and self.dm_ceiling != sample['dm']:
+            self.dm_ceiling = sample['dm']
+            self.revision += 1
+
     def _steady_sample(self, sample, room, capacity):
         """Anchor attainable flow at steady part-load observations too.
 
@@ -151,7 +179,8 @@ class OffsetLearner:
         self.revision+=1
 
     def parameters(self):
-        return {'theta':self.bank['theta'][:],'offset_gain':self.gain,'emitter':self.emitter.copy(),'start_dm':self.start_dm,'start_samples':self.start_samples[:],'start_source':self.start_source,'aux_dm':self.aux_dm,'windows':self.count,'error_kw':self.error}
+        return {'theta':self.bank['theta'][:],'offset_gain':self.gain,'emitter':self.emitter.copy(),'start_dm':self.start_dm,'start_samples':self.start_samples[:],'start_source':self.start_source,'aux_dm':self.aux_dm,'windows':self.count,'error_kw':self.error,
+                'dm_ceiling': self.dm_ceiling}
 
 
 def inputs(states,now,capacity):
@@ -166,7 +195,9 @@ def inputs(states,now,capacity):
         return None
     return {'time':now,'measurement_time':min(states[e].last_reported.timestamp() for e in (SUPPLY,'sensor.vp_current_compressor_frequency','sensor.vp_max_compressor_frequency')),'offset':offset,'required':required,'supply':supply,'dm':dm,
             'heat':capacity*min(1,hz/maximum)+inline if mode.state=='Heating' else 0.,
-            'outside':outside,'mode':mode.state,'compressor_on':hz>0,'fraction':min(1,hz/maximum),'inline':inline}
+            # A stopped F750 can report a residual 1 Hz with priority Off.
+            'outside':outside,'mode':mode.state,'compressor_on':hz>0 and not (mode.state=='Off' and hz<=1),
+            'fraction':min(1,hz/maximum),'inline':inline}
 
 
 def plan_offsets(result,states,now,response,min_hz,max_hz,budget=None):
@@ -183,7 +214,8 @@ def plan_offsets(result,states,now,response,min_hz,max_hz,budget=None):
     levels=offset_levels(control)
     if not levels or not levels[0]<=sample['offset']<=levels[-1]:
         return None
-    gain=response.get('offset_gain',2.5);theta=response.get('theta',[.35,.25,.75,0.])
+    curve=planning_curve(response, sample)
+    theta=response.get('theta',[.35,.25,.75,0.])
     max_supply_diff = m.get('compressor_max_supply_diff_c', DEFAULTS['compressor_max_supply_diff_c'])
     cap=m['compressor_heat_kw'];lo=m['room_min_c'];hi=m['room_max_c'];target=m['room_target_c']
     room=result['initial_room'];water=result['initial_water']
@@ -206,8 +238,7 @@ def plan_offsets(result,states,now,response,min_hz,max_hz,budget=None):
                 budget.check()
             for offset in levels:
                 change=offset-prev['offset']
-                required=sample['required']+gain*(offset-sample['offset'])-1.2*(slot['outdoor']-sample['outside'])
-                required=bounded(required,15,60)
+                required=curve.target(slot['outdoor'], offset)
                 r,w,dm,supply,heat,stored=(prev[k] for k in ('room','water','dm','supply','heat','stored'))
                 energy=aux_energy=0.
                 any_dhw=False

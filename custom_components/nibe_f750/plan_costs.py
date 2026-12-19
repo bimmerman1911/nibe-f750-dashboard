@@ -4,14 +4,15 @@ from math import isfinite
 from operator import itemgetter
 from types import SimpleNamespace
 
-from .engine import C1, DHW, ROOM1, ROOM2, fresh, number, offset_levels
+from .engine import C1, C2, C2_REQUIRED, C2_SUPPLY, DHW, ROOM1, ROOM2, fresh, number, offset_levels
 from .offset import ACTUATOR_READINGS, inputs
 from .native_curve import curve_reading
 from .native_supply import SupplyHistory
+from .temporary_heat import NO_HEAT
 
 BT1 = 'sensor.vp_current_outd_temp_bt1'
 THERMAL_READINGS = (ROOM1, ROOM2, 'sensor.vp_hot_water_top_bt7', 'sensor.vp_hot_water_charging_bt6')
-REFERENCE_ENTITIES = (*ACTUATOR_READINGS, *THERMAL_READINGS, DHW,
+REFERENCE_ENTITIES = (*ACTUATOR_READINGS, *THERMAL_READINGS, DHW, C2, C2_REQUIRED, C2_SUPPLY,
                       'sensor.vp_status', 'sensor.vp_status_compressor')
 
 
@@ -96,6 +97,7 @@ class DailyReference:
         self.day = None
         self.anchor = None
         self.outdoor = {}
+        self.warmth = {}
         self.previous = None
         self.curve = {}
         self.curve_setting = None
@@ -104,12 +106,13 @@ class DailyReference:
 
     def dump(self):
         return {'day': self.day, 'anchor': self.anchor, 'outdoor': self.outdoor, 'curve': self.curve,
-                'supply_windows': self.supply.windows}
+                'supply_windows': self.supply.windows, 'warmth': self.warmth}
 
     def restore(self, saved):
         if isinstance(saved, dict):
             self.day = saved.get('day')
             self.anchor = saved.get('anchor')
+            self.warmth = dict(saved.get('warmth') or {})
             # JSON stores weather pairs as lists. Restore the live representation.
             self.outdoor = {key: tuple(point) for key, point in (saved.get('outdoor') or {}).items()}
             self.curve = {key: tuple(point) for key, point in (saved.get('curve') or {}).items()}
@@ -124,19 +127,31 @@ class DailyReference:
         if earlier.day != self.day:
             return
         self.outdoor = {**earlier.outdoor, **self.outdoor}
+        self.warmth = {**earlier.warmth, **self.warmth}
         if earlier.anchor and (not self.anchor or earlier.anchor['time'] < self.anchor['time']):
             self.anchor = earlier.anchor
 
-    def observe(self, states, now, zone):
+    def observe(self, states, now, zone, *, stored_heat_kw=None, temporary_heat=NO_HEAT):
         start, end = day_bounds(now, zone)
         if self.day != start:
             self.day, self.anchor, self.outdoor = start, None, {}
+            self.warmth = {}
             self.curve = {key: point for key, point in self.curve.items() if point[0] >= start - 3 * 86400}
             self.supply.windows = {key: row for key, row in self.supply.windows.items() if row[0] >= start - 3 * 86400}
-            if self.previous and 0 <= start - self.previous['time'] <= 180 and now - start <= 180:
+            if self.previous and 0 <= start - self.previous['time'] <= 180 and 0 < now - start <= 180:
                 before = restore_readings(self.previous['readings'])
                 if all(fresh(s, start) for s in before.values()):
                     self.anchor = {**self.previous, 'time': start}
+                    profile = self.anchor.get('temporary_heat', NO_HEAT)
+                    if any(excess or rate for excess, rate in profile):
+                        self.warmth[str(start)] = (start, profile)
+        # Keep the first known time of a disturbance, then sample its evolution
+        # every five minutes. A zero profile closes an event explicitly.
+        last = next(reversed(self.warmth.values()), None)
+        active = any(excess or rate for excess, rate in temporary_heat)
+        was_active = last and any(excess or rate for excess, rate in last[1])
+        if (active and (not was_active or now - last[0] >= 300)) or (was_active and not active):
+            self.warmth[str(now)] = (now, temporary_heat)
         state = states.get(BT1)
         outside = number(state.state) if fresh(state, now) else None
         if outside is not None and -55 <= outside <= 50:
@@ -166,7 +181,8 @@ class DailyReference:
                           'attributes': ({k: state.attributes[k] for k in ('min', 'max', 'step') if k in state.attributes}
                                          if entity == C1 else {})}
                  for entity in REFERENCE_ENTITIES if (state := states.get(entity)) and fresh(state, now)}
-        self.previous = {'time': now, 'outside': outside, 'readings': saved}
+        self.previous = {'time': now, 'outside': outside, 'readings': saved,
+                         'stored_heat_kw': stored_heat_kw, 'temporary_heat': temporary_heat}
         if self.anchor is None:
             self.anchor = self.previous
 
@@ -174,4 +190,5 @@ class DailyReference:
         if not self.anchor:
             return None
         return {**self.anchor, 'day': self.day, 'outdoor': tuple(sorted(self.outdoor.values(), key=itemgetter(0))),
+                'warmth': tuple(sorted(self.warmth.values(), key=itemgetter(0))),
                 'curve': tuple(self.curve.values()), 'supply_windows': tuple(self.supply.windows.values())}

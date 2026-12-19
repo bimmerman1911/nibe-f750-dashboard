@@ -1,5 +1,6 @@
 """Local model diagnostics, downloadable through HA's integration UI."""
 from .controller import DOMAIN
+from .pump_validation import summary
 
 
 async def async_get_config_entry_diagnostics(hass, entry):
@@ -14,6 +15,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
             'ventilation':controller.control.get('ventilation'),
             'ventilation_history':controller.ventilation.dump(),
             'offset_response':controller.offset_learner.dump(),
+            'pump_response_validation':summary(controller.prediction_log),
+            'calibrated_response':controller.forecast.get('offset_response', {}),
             'targets':controller.targets, 'write_timestamps':{
                 k:controller.data[k] for k in ('last_cycle','last_attempt')},
             'planning':controller.forecast.get('planning',{}),

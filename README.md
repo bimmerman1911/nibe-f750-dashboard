@@ -23,6 +23,14 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Shared pump model — v0.54.7
+
+Smart Control and Default use the same fitted C1 heating curve, compressor response to degree minutes, BT61 warming and cooling rates, and threshold for additional heat. The simulation uses steps of up to five minutes for both policies. The optimiser can change offsets and hot-water mode. Default keeps its configured offset and Normal hot water. When their settings and starting conditions are identical, the two simulations produce the same heat, tank temperature, degree minutes and electricity use.
+
+The controller saves the estimated heat still reaching the rooms at the start of the local day. Default starts from that snapshot and uses the observed timing of temporary warmth, including a fireplace. If Recorder recovers a starting point without a saved heat inventory, the model estimates it from the starting output. Diagnostics identify that fallback in `daily_default_cost.inventory_source`. Smart Control continues to use observed operation for elapsed hours.
+
+In the integration diagnostics, `calibrated_response` shows the parameters used for the current plan. `pump_response_validation` checks predictions about 10–16 minutes ahead against later BT61, compressor frequency and degree-minute reports. It lists the number of distinct reports, signed error (prediction minus observation) and mean absolute error in °C, Hz and degree minutes respectively. Missing reports, detected defrost, mismatched controls and active additional heat are excluded. The individual readings and report times are available in the offline replay with `--outcomes`. These checks use existing Home Assistant readings and require no extra myUplink calls.
+
 ## Replaying a decision offline — v0.54.6
 
 Each new schedule has a `plan_id` on the heating forecast sensor. Smart Control keeps up to 96 recent schedules locally, with a 4 MiB limit on compressed replay data. Cached forecasts reuse the same record. The dashboard still shows only the current journal message. Plans made before this update cannot be reconstructed.
@@ -47,7 +55,7 @@ The Smart Control card shows estimated compressor and inline-heater electricity 
 
 **Default** simulates the F750 on a fixed heating curve with Normal hot water. It learns the curve from the recorded C1 supply target, outdoor temperature and offset. The reference offset defaults to **0** and can be set independently in integration options. The supply target follows the weather, and the degree-minute balance drives simulated compressor operation.
 
-Default learns from BT61 how the heating supply warms at different compressor speeds and how quickly it cools while space heating is off or paused for hot water. It uses recent Recorder history and live readings with stable curve offsets, excluding defrost and resistance heating. Diagnostics report the fitted response and the number of qualifying observation windows. Until sufficient readings are available, the simulation uses its initial supply response.
+Both policies learn from BT61 how the heating supply warms at different compressor speeds and how quickly it cools while space heating is off or paused for hot water. The fit uses recent Recorder history and live readings with stable curve offsets, excluding defrost and resistance heating. Diagnostics report the fitted response and the number of qualifying observation windows. Until sufficient readings are available, both simulations use the same initial supply response.
 
 Default uses the same learned compressor capacity, defrost and hot-water performance as Smart Control at the Normal fan speed.
 

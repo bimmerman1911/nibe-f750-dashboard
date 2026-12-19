@@ -1,4 +1,4 @@
-"""Weather compensation for the fixed-curve Default replay."""
+"""One C1 heating curve for native and price-aware control."""
 from collections import defaultdict
 from dataclasses import dataclass
 from operator import itemgetter
@@ -34,8 +34,21 @@ class HeatingCurve:
     curve_number: float | None
     fitted_weather: bool
 
-    def target(self, outside):
-        return max(MIN_SUPPLY, min(MAX_SUPPLY, self.supply_at_zero - self.slope * outside + self.offset_gain * self.offset))
+    def base(self, outside):
+        """Unclipped zero-offset temperature, also used to invert the curve."""
+        return self.supply_at_zero - self.slope * outside
+
+    def target(self, outside, offset=None):
+        level = self.offset if offset is None else offset
+        return max(MIN_SUPPLY, min(MAX_SUPPLY, self.base(outside) + self.offset_gain * level))
+
+
+def planning_curve(response, sample):
+    """Rebuild the frozen calibration, or anchor the prior to today's C1 reading."""
+    if 'curve' in response:
+        return HeatingCurve(**response['curve'])
+    anchor = (sample['time'], sample['outside'], sample['offset'], sample['required'], None)
+    return fit_curve((), anchor, gain=response.get('offset_gain', 2.5))
 
 
 def fit_curve(samples, anchor, offset=DEFAULT_OFFSET, gain=2.5):
@@ -52,7 +65,7 @@ def fit_curve(samples, anchor, offset=DEFAULT_OFFSET, gain=2.5):
     by_weather = defaultdict(lambda: defaultdict(list))
     for _, temperature, commanded, supply, _ in observed:
         by_weather[round(temperature * 2) / 2][commanded].append(supply)
-    gains = []
+    gains, wide_gains = [], []
     for group in by_weather.values():
         targets = sorted((commanded, median(values)) for commanded, values in group.items())
         for i, (a, value_a) in enumerate(targets):
@@ -61,8 +74,14 @@ def fit_curve(samples, anchor, offset=DEFAULT_OFFSET, gain=2.5):
                     estimate = (value_b - value_a) / (b - a)
                     if .7 <= estimate <= 3.5:
                         gains.append(estimate)
+                        # A large offset step with repeated, settled targets
+                        # gives useful leverage even on a flat-weather night.
+                        if b - a >= 4 and min(len(group[a]), len(group[b])) >= 2:
+                            wide_gains.append(estimate)
     if len(gains) >= 3:
         gain = median(gains)
+    elif wide_gains:
+        gain = median(wide_gains)
 
     weather_points = sorted((temperature, median(median(supplies) - gain * commanded
                                                 for commanded, supplies in group.items()))
@@ -75,7 +94,11 @@ def fit_curve(samples, anchor, offset=DEFAULT_OFFSET, gain=2.5):
                 if .2 <= estimate <= 2.:
                     slopes.append(estimate)
     slope = median(slopes) if len(slopes) >= 3 else .65
-    if weather_points:
+    if len(gains) < 3 and not wide_gains and MIN_SUPPLY < target < MAX_SUPPLY:
+        # Until the gain is identifiable, mixing very different offsets can
+        # predict a false compressor stop even with an unchanged C1 setting.
+        base = target - gain * applied + slope * outside
+    elif weather_points:
         nearby = [point for point in weather_points if abs(point[0] - outside) <= 8] or weather_points
         base = median(value + slope * temperature for temperature, value in nearby)
     else:

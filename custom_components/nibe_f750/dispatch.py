@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from math import exp, inf, isfinite
 
 from .native import attainable_supply
+from .native_curve import HeatingCurve
 from .space_heat import space_heating_estimate
 
 
@@ -134,19 +135,16 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
     conductance = reference['emitter']['conductance_kw_per_k']
     reference_hz = model.get('frequency_reference_hz', max_hz)
     floor = reference['heat_balance']['comfort_floor_c']
-    estimate = model.get('building_heat_loss', {})
-    old_stored = estimate.get('stored_heat_kw')
-    if old_stored is None:
-        old_stored = model.get('initial_heat_kw', 0.)
+    old_stored = initial['stored_heat_kw']
     old_rooms = tuple(initial['rooms'])
     old_room = sum(old_rooms)/2.
     old_on = float(initial['compressor_on'] and initial['mode'] == 'Heating')
     offset_response = reference.get('offset_response', {})
-    offset_gain = offset_response.get('offset_gain', 2.5)
+    curve = HeatingCurve(**offset_response['curve'])
+    heating_hours = offset_response['supply_response']['heating_hours'] or .5
     start_dm = offset_response.get('start_dm', -60.)
     theta = offset_response.get('theta', (.35,.25,.75,0.))
     carry = max(0., min(.98, theta[2]))
-    max_target = initial['required']+offset_gain*(initial['offset_grid'][-1]-initial['offset'])
     old_temp = old_inventory = old_running = None
     variables = []
     writable = False
@@ -172,7 +170,7 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
         base_loss = loss + sum(row.get('ventilation_loss_delta',0.)*dt for row,dt in rows)/duration
         # Mean water temperature moves towards the emitter equilibrium at the
         # chosen speed. Carry over the replay's water temperature for the lag.
-        water_lag = (1.-exp(-2.*hours))/(2.*hours)
+        water_lag = (1.-exp(-hours/heating_hours))/(hours/heating_hours)
         levels = []
         for fraction in (.01, .35, .50, .65, .80, 1.):
             power = heat = 0.
@@ -244,7 +242,8 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
             problem.row([(ramp,1.),(on,-1.)],-inf,0.)
             start_backlog = initial['dm'] if old_running is None else 0.
             outside = sum(row['outdoor']*dt for row,dt in rows)/duration
-            best_supply_error = max(1., min(60., max_target-1.2*(outside-initial['outside']))-(bt12-1.5))
+            max_target = curve.target(outside, initial['offset_grid'][-1])
+            best_supply_error = max(1., max_target-(bt12-1.5))
             blocked_minutes = max(0.,start_backlog-start_dm)/best_supply_error
             ramp_minutes = 2. + carry*8.
             start_loss = min(.85,(blocked_minutes+ramp_minutes)/max(1.,hours*60.*share))

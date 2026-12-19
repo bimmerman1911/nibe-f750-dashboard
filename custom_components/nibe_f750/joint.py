@@ -4,6 +4,7 @@ All heat/power remain model estimates. Native firmware owns the actuators.
 Commands respect write timing; price/weather intervals remain quarter-hourly.
 """
 from dataclasses import asdict, dataclass, replace
+from bisect import bisect_right
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import math
@@ -26,7 +27,8 @@ from .temporary_heat import EVENT_SECONDS, NO_HEAT, cooler_room_needs_heat, fore
 from .economics import Recovery, plan_limits, publish_recovery, recovery_limits, room_heat_shortfall, selection_key
 from .space_heat import compressor_kw, space_heating_estimate
 from .dispatch import HeatSchedule, dispatch, transfers as dispatch_transfers
-from .native_curve import HeatingCurve
+from .native_curve import HeatingCurve, planning_curve
+from .native_supply import SupplyResponse
 from .plan_costs import day_bounds
 from .market import Market, simulation_slots
 
@@ -388,13 +390,17 @@ def improve_dispatch(incumbent, results, slots, states, now, model, response, mi
 def native_curve_plan(slots, states, now, model, response, min_hz, max_hz, curve, budget, emitter,
                       *, supply_response=None):
     """Replay the native degree-minute controller with a fixed heating curve."""
+    response = dict(response or {})
+    response.setdefault('curve', asdict(curve))
+    if supply_response is not None:
+        response.setdefault('supply_response', asdict(supply_response))
     return _search(slots, states, now, model, response, min_hz, max_hz, now,
-                   budget, emitter, width=1, strategy=curve, supply_response=supply_response)
+                   budget, emitter, width=1, strategy=curve)
 
 
 def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
          command_not_before=None, budget=None, emitter=None, width=18, strategy=None, incumbent=None,
-         supply_response=None, assess_inline_comfort=False):
+         assess_inline_comfort=False):
     m={**DEFAULTS,**(model or {})};response=response or {}
     m.setdefault('room2_target_c', m['room_target_c'])
     native_reference = isinstance(strategy, HeatingCurve)
@@ -434,6 +440,12 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     rooms=[read(ROOM1),read(ROOM2)]
     initial_room=sum(rooms)/2
     temporary = m.get('temporary_heat', NO_HEAT)
+    history = m.pop('_warmth_history', ())
+    warmth_times = [now, *(t for t, _ in history)]
+    profiles = [temporary, *(profile for _, profile in history)]
+    def warmth_at(at):
+        i = bisect_right(warmth_times, at) - 1
+        return forecast_warmth(profiles[i], (at - warmth_times[i]) / 3600.)
     initial_warmth = tuple(excess for excess, _ in temporary)
     has_temporary_heat = any(initial_warmth)
     baseline_rooms = tuple(value - warmth for value, warmth in zip(rooms, initial_warmth))
@@ -491,18 +503,29 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                    else m['initial_heat_kw'] * heat_ratio(slots[0]))
     if building.get('stored_heat_kw') is not None:
         stored_heat = building['stored_heat_kw']
-        m['heating_lag_hours'] = 1.
     m['dhw_fraction']=min(m['dhw_fraction'],max_hz/reference_hz)
     aux_limit=max(0,m.get('auxiliary_limit_kw',0.))
     market = m.pop('_market', None) or Market(slots, max_hz)
     slots = simulation_slots(slots, inline_enabled=aux_limit > 0.)
-    calibration=emitter_estimate({**sample, 'mode':None if has_temporary_heat else sample['mode'],
+    calibration=response.get('plant_emitter') or emitter_estimate({**sample, 'mode':None if has_temporary_heat else sample['mode'],
                                   'time':sample.get('measurement_time',sample['time'])},initial_room,m,emitter)
     conductance=calibration['conductance_kw_per_k']
+    supply_response = SupplyResponse(**response.get('supply_response', {}))
+    heating_hours = supply_response.heating_hours or .5
+    cooling_hours = supply_response.cooling_hours or .5
+    if supply_response.heating_hours and supply_response.degrees_per_hz:
+        # Express the fitted BT61 rise per Hz on the same nominal heat scale
+        # used by the command search and by the dispatch projection.
+        conductance = m['compressor_heat_kw'] / (reference_hz * supply_response.degrees_per_hz)
+        calibration = {**calibration, 'conductance_kw_per_k': conductance, 'source': 'Fitted BT61 response'}
     theta=response.get('theta',[.35,.25,.75,0.])
+    dm_ceiling = response.get('dm_ceiling') or 1000.
     max_supply_diff = m['compressor_max_supply_diff_c']
     gain=response.get('offset_gain',2.5)
     if not isinstance(gain,(int,float)) or not math.isfinite(gain) or not 0<gain<=10:raise ValueError('Invalid native offset gain')
+    curve = planning_curve(response, sample)
+    gain = curve.offset_gain
+    response = {**response, 'curve': asdict(curve), 'offset_gain': gain, 'supply_response': asdict(supply_response)}
     balance_uncertainty = building.get('recent_balance_error_c') or 0.
     uncertainty=min(.25,max(.05,m['response_uncertainty_c']*.5,balance_uncertainty*.5),max(0,(m['room_max_c']-m['room_min_c'])/4))
     # Score the optional inline replay at its own floor while modelling the
@@ -580,10 +603,11 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         simulated_chunks = []
         for chunk in chunks:
             dt = (chunk['end'] - chunk['start']) / 3600
-            n = max(1, math.ceil(dt * (60 if native_reference else 12)))
+            # Use the same bounded step for every policy on the Pi.
+            n = max(1, math.ceil(dt * 12))
             h = dt / n
-            warmth = [forecast_warmth(temporary, (chunk['start'] - now) / 3600 + (k + 1) * h)
-                      for k in range(n)] if has_temporary_heat else [(0., 0.)] * n
+            warmth = [warmth_at(chunk['start'] + (k + 1) * h * 3600)
+                      for k in range(n)] if has_temporary_heat or history else [(0., 0.)] * n
             hz_limit = chunk.get('ventilation_max_hz', max_hz)
             dhw_model = ({**m, 'dhw_fraction': min(m['dhw_fraction'], hz_limit / reference_hz),
                           'dhw_heat_kw': chunk.get('ventilation_dhw_heat_kw', m['dhw_heat_kw'])}
@@ -595,6 +619,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         first_cap = simulated_chunks[0][6]
         first_dhw = simulated_chunks[0][7]
         first_efficiency = simulated_chunks[0][8]
+        base = curve.base(chunks[0]['outdoor'])
         dispatch_target = heat_schedule.get(cursor)
         candidates=[]
         due=next_deadline(stop-1e-4,str(zone))
@@ -631,7 +656,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 load=heat_loss(chunks[0],preferred)-m.get('internal_gain_kw',0.)
                 need=max(0.,min(first_cap,(load+(preferred-relative_room)*m['thermal_capacity_kwh_per_k']/2)/first_ratio))
                 desired_supply=indoor_mean+need/conductance+1.5
-                wanted=sample['offset']+(desired_supply-sample['required']+1.2*(chunks[0]['outdoor']-sample['outside']))/gain
+                wanted=(desired_supply-base)/gain
                 offsets=[min(levels,key=lambda v:abs(v-wanted))]
                 if reserve['dhw']=='Normal':modes=['Normal']
                 else:modes=['Normal' if cheap and previous.water<=m.get('dhw_start_c',m['tank_target_c']) else 'Economy']
@@ -652,7 +677,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 projected_for_target = cold_room(previous, value * setpoint_difference) + stored_delta
                 need=max(0.,min(first_cap,(load+(target-projected_for_target)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
                 desired=indoor_mean+need/conductance
-                wanted=sample['offset']+(desired-sample['required']+1.2*(chunks[0]['outdoor']-sample['outside']))/gain
+                wanted=(desired-base)/gain
                 if not cheap and isinstance(strategy,(int,float)) and projected>m['room_min_c']+uncertainty:
                     wanted=strategy
                 offsets=[min(levels,key=lambda v:abs(v-wanted))]
@@ -665,7 +690,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     projected_for_target = cold_room(previous, setpoint_difference) + stored_delta if past_defer else projected
                     need=max(0.,min(first_cap,(load+(target-projected_for_target)*m['thermal_capacity_kwh_per_k']/delay)/first_ratio))
                     desired=indoor_mean+need/conductance
-                    wanted=sample['offset']+(desired-sample['required']+1.2*(chunks[0]['outdoor']-sample['outside']))/gain
+                    wanted=(desired-base)/gain
                     offsets=[min(levels,key=lambda v:abs(v-wanted))] if cursor>=strategy.until or strategy.bridge else [levels[0]]
                 if strategy=='previous':
                     old=next((c for c in incumbent['commands'] if c['start']<=cursor<c['end']),None)
@@ -713,11 +738,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     equilibrium = attainable_supply(indoor_mean, nominal, conductance)
                     target_inputs = (previous.supply, equilibrium, previous.dm, nominal, theta,
                                      response.get('start_dm', -60.), continuing)
-                    desired, lowest = modulating_supply(*target_inputs, (stop-cursor)/60., max_supply_diff)
+                    desired, lowest = modulating_supply(*target_inputs, (stop-cursor)/60., max_supply_diff, heating_hours)
                     _, after_reduction = modulating_supply(
-                        *target_inputs, min(end-cursor, COMMIT_SECONDS)/60., max_supply_diff)
-                    base = sample['required'] - gain*sample['offset'] - 1.2*(chunks[0]['outdoor']-sample['outside'])
-                    eligible = [v for v in levels if not continuing or max(15., min(60., base+gain*v))
+                        *target_inputs, min(end-cursor, COMMIT_SECONDS)/60., max_supply_diff, heating_hours)
+                    eligible = [v for v in levels if not continuing or curve.target(chunks[0]['outdoor'], v)
                                 >= (max(lowest, after_reduction) if v < previous.offset else lowest)]
                     options = eligible or levels[-1:]
                     offsets = sorted(options, key=lambda v: abs(base+gain*v-desired))[:3 if dispatch_target and not limited else 1]
@@ -740,8 +764,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 if drive_capacity:
                     required_to_sustain = sustaining_supply_target(previous.supply, previous.dm, first_cap, theta)
                     target = max(target, required_to_sustain if required_to_sustain is not None else previous.supply + 3.)
-                wanted = sample['offset'] + (target - sample['required']
-                         + 1.2 * (chunks[0]['outdoor'] - sample['outside'])) / gain
+                wanted = (target - base) / gain
                 offset = min(levels, key=lambda v: abs(v - wanted))
                 offsets = [offset]
                 protect = protect or (drive_capacity and offset > previous.offset)
@@ -751,8 +774,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 target = max(previous.supply, indoor_mean + first_cap / conductance)
                 if aux_limit <= 0. or not chunks[0].get('inline_allowed', True):
                     target = max(target, compressor_only_supply_target(previous.supply, previous.dm))
-                wanted = sample['offset'] + (target - sample['required']
-                         + 1.2 * (chunks[0]['outdoor'] - sample['outside'])) / gain
+                wanted = (target - base) / gain
                 floor = next((v for v in levels if v >= wanted), levels[-1])
                 offsets = list(dict.fromkeys(max(offset, floor) for offset in offsets))
             balancing = bool(balance and cursor == earliest and not holding)
@@ -770,8 +792,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     and not previous.charging and cooler_room_needs_heat(
                         room_pair(previous.room, previous.room_delta, previous.temporary_warmth),
                         temporary, m['room_min_c'])):
-                target = (sample['required'] + gain * (previous.offset - sample['offset'])
-                          - 1.2 * (chunks[0]['outdoor'] - sample['outside']))
+                target = curve.target(chunks[0]['outdoor'], previous.offset)
                 offsets = list(dict.fromkeys(limit_offset_drop(offset, previous.offset, previous.supply, target,
                                                          gain, max_supply_diff, levels)
                                              for offset in offsets))
@@ -798,9 +819,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                         fan_kw = chunk.get('ventilation_fan_kw', 0.)
                         vent_delta = chunk.get('ventilation_loss_delta', 0.)
                         inlet_offset = chunk.get('ventilation_inlet_offset', 0.)
-                        required = (strategy.target(chunk['outdoor']) if native_reference
-                                    else max(15., min(60., sample['required'] + gain * (offset - sample['offset'])
-                                                      - 1.2 * (chunk['outdoor'] - sample['outside']))))
+                        required = curve.target(chunk['outdoor'], offset)
                         for k, extra_warmth in enumerate(warmth):
                             draw=profile[chunk['local_hour']]
                             observed_aux=min(allowed_aux,sample['inline']) if sample['mode']=='Hot water' else 0.
@@ -815,7 +834,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                                    'supply_c': supply, 'before_dm': dm}
                                 dm = 0.
                                 running = False
-                            heat=response_step(heat,required-supply,dm,h,theta,chunk_cap+allowed_aux)
+                            # The fitted response describes operating heat. A stopped
+                            # compressor accumulates degree minutes, not output.
+                            heat=(response_step(heat,required-supply,dm,h,theta,chunk_cap+allowed_aux)
+                                  if running or dhw else 0.)
                             compressor=0. if dhw or not running else max(chunk_cap*min_hz/hz_limit,min(chunk_cap,heat))
                             extra=0. if dhw or dm>response.get('aux_dm',-700) else min(allowed_aux,max(0,heat-chunk_cap))
                             q=compressor+extra
@@ -824,17 +846,11 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                 # A deficit observed below the compressor-only
                                 # floor can recover without a simulated reset.
                                 next_dm = max(min(dm, COMPRESSOR_ONLY_DM_FLOOR), next_dm)
-                            dm = next_dm
+                            dm = min(dm_ceiling, next_dm)
                             ambient = r + sum(extra_warmth) / 2
                             hz=reference_hz*fraction if dhw else hz_limit*compressor/chunk_cap
                             equilibrium = ambient + q / conductance
-                            supply_lag = .5
-                            if supply_response is not None:
-                                if compressor > 0 and supply_response.heating_hours is not None:
-                                    supply_lag = supply_response.heating_hours
-                                    equilibrium = ambient + hz * supply_response.degrees_per_hz + extra / conductance
-                                elif q == 0 and supply_response.cooling_hours is not None:
-                                    supply_lag = supply_response.cooling_hours
+                            supply_lag = heating_hours if q > 0 else cooling_hours
                             supply=max(15.,min(80.,supply+(equilibrium-supply)*(1-math.exp(-h/supply_lag))))
                             bt12=m.get('dhw_supply_c',55.) if dhw else supply+1.5
                             power=compressor_kw(hz,bt12) if dhw else 0.
@@ -1032,7 +1048,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         'inline_kwh':best.aux,'compressor_only':best.aux<.01,'dhw_auxiliary_uncertain':aux_limit>0,'recovery_plan':recovery,'constraint_violation_score':best.violation,
         'dhw_deadline_shortfall_c':best.shortfall,'emitter':calibration,
         'planning':{'defer_until':strategy.until if isinstance(strategy,DeferHeat) else None,'strategy':'beam' if strategy is None else ('defer-bridge' if strategy.bridge else 'defer')+' until '+str(int(strategy.until)) if isinstance(strategy,DeferHeat) else 'dispatch projection' if heat_schedule else 'native heating curve' if native_reference else 'price-aware '+str(strategy),'expanded':expanded,'command_period_seconds':COMMAND_SECONDS,'command_not_before':earliest,
-            'initial_state':{**sample,'rooms':rooms,'water':water,'dhw_mode':native_mode.state,'offset_grid':levels},
+            'initial_state':{**sample,'rooms':rooms,'water':water,'dhw_mode':native_mode.state,'offset_grid':levels,
+                             'stored_heat_kw': stored_heat, 'temporary_heat': temporary},
             'capacity_balance':balance,
             'shunt_condition': shunt[0] if shunt else None,
             'actuator_roles':{'degree_minutes':{'offset':C1,'target':REQUIRED,'supply':SUPPLY},

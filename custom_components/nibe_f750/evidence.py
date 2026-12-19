@@ -14,6 +14,7 @@ MAX_ENCODED = 4 * 1024 * 1024
 MAX_DECODED = 8 * 1024 * 1024
 # Only plant readings. Never copy hass.states, device IDs, options or registry data.
 INPUTS = tuple(dict.fromkeys((*TELEMETRY, 'sensor.vp_status', 'sensor.vp_status_compressor',
+    'sensor.vp_heating_curve', 'number.vp_start_compressor', 'number.vp_start_diff_additional_heat',
     'sensor.vp_exhaust_air_bt20', 'sensor.vp_extract_air_bt21', 'sensor.vp_exhaust_air_fan_speed',
     'sensor.vp_value_air_velocity_sensor_bs1', 'sensor.utetemperatur_smhi', 'sensor.vp_evaporator_bt16')))
 REPORTS = (C1, C2, DHW, PRIORITY, ROOM1, ROOM2, SUPPLY, REQUIRED, 'sensor.vp_degree_minutes_2',

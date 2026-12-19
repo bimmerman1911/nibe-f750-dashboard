@@ -52,6 +52,23 @@ def transfers(result, slots, levels):
 def blocks(result, levels):
     """Repair or remove demand anywhere, including early restart commands."""
     commands=result['commands']
+    # Several low offsets can all clip to the same minimum supply. A small
+    # offset edit then cannot move a stop. Also test relocating the whole
+    # initial setback, keeping DHW, time slots and locked settings in place.
+    first = next((i for i, c in enumerate(commands) if not c.get('locked')), len(commands))
+    stop = first
+    while stop < len(commands) and commands[stop]['offset'] == levels[0]:
+        stop += 1
+    width = stop - first
+    if width:
+        starts = range(len(commands) - width, stop - 1, -width)
+        for i in starts[::max(1, (len(starts) + 11) // 12)]:
+            if any(c.get('locked') for c in commands[i:i+width]):
+                continue
+            edited = [dict(c) for c in commands]
+            for a, b in zip(edited[first:stop], edited[i:i+width]):
+                a['offset'], b['offset'] = b['offset'], a['offset']
+            yield edited
     for width in (4,2,1,8):
         # Both directions across the complete horizon before trying finer edits.
         for amount in (4.,-4.):

@@ -14,8 +14,8 @@ from .evidence import SearchTrace, record
 from .inline import compare_windows, needs_inline_heat, supports_window, START_GRACE
 from .plan_costs import DailyReference, day_bounds, reserve_at, restore_readings, usage
 from .offset import inputs
-from .native_curve import DEFAULT_OFFSET, curve_reading, fit_curve
-from .native_supply import fit_supply_response
+from .native_curve import DEFAULT_OFFSET
+from .native_supply import calibrate_plant
 from .dhw import TANK_SENSORS, next_deadline, tank_temperature
 from .dhw_plan import plan as plan_dhw
 from .market import Market
@@ -29,6 +29,7 @@ from .cop_map import fit_cop_map
 from .space_heat import compressor_kw
 from .temporary_heat import NO_HEAT
 from .plan_story import window_price
+from .pump_validation import prediction
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -62,7 +63,8 @@ class Predictor:
         old_target, old_offset = (number(baseline.get(key)) for key in ('required', 'offset'))
         if None in (target, offset, old_target, old_offset):
             return False
-        gain = number(self.offset_response.get('offset_gain')) or 2.5
+        gain = (number(self.result.get('offset_response', {}).get('offset_gain'))
+                or number(self.offset_response.get('offset_gain')) or 2.5)
         expected = old_target + gain * (offset - old_offset)
         return abs(target - expected) >= 1.
 
@@ -236,8 +238,8 @@ class Predictor:
                     return estimate['effective_max_hz']
                 return max_hz
 
-            def default_cost(context):
-                if not daily:
+            def default_cost(context, curve):
+                if not daily or curve is None:
                     return None
                 comparison_budget = PlanningBudget(seconds=2.)
                 comparison_budget.deadline = min(comparison_budget.deadline, budget.deadline)
@@ -258,14 +260,10 @@ class Predictor:
                 rows = past + upcoming
                 if not rows:
                     return None
-                ref_states = restore_readings(daily['readings'])
+                ref_states = states if start == now else restore_readings(daily['readings'])
                 initial = inputs(ref_states, start, active_kw)
-                anchor = curve_reading(states, now) or curve_reading(ref_states, start)
-                if initial is None or anchor is None:
+                if initial is None:
                     return None
-                curve = fit_curve(daily.get('curve', ()), anchor,
-                                  offset=self.options.get('default_curve_offset', DEFAULT_OFFSET),
-                                  gain=response.get('offset_gain', 2.5))
                 normal_flow = PRESETS[0][1] if context else flow
                 normal_hz = max_hz
                 prepare_capacity(rows, flow, max_hz)
@@ -275,19 +273,24 @@ class Predictor:
                                                  preset_limit(0, normal_flow), observed, fallback=True)
                     normal_hz = rows[0]['ventilation_max_hz']
                 reference_model = {**model, '_space_heat_flow': round(normal_flow, 1) if normal_flow else None,
-                                   'building_heat_loss': {k: v for k, v in building.items() if k != 'stored_heat_kw'},
-                                   'initial_heat_kw': initial['heat'], 'active_compressor_heat_kw': active_kw,
-                                   'temporary_heat': NO_HEAT,
                                    'dhw_morning_pending': False, 'dhw_morning_completed': False,
                                    'auxiliary_limit_kw': requested_kw if inline_allowed and can_plan_inline else 0.}
-                reference_response = dict(response)
-                additional = read_number(states, 'number.vp_start_diff_additional_heat', now)
-                if additional is not None and 0 < additional <= 2500:
-                    reference_response['aux_dm'] = max(-3000., response.get('start_dm', -60.) - additional)
-                supply_response = fit_supply_response(daily.get('supply_windows', ()))
-                reference = native_curve_plan(rows, ref_states, start, reference_model, reference_response,
-                                              min_hz, normal_hz, curve, comparison_budget, response.get('emitter'),
-                                              supply_response=supply_response)
+                inventory_source = 'live'
+                if start < now:
+                    # The present heat inventory belongs to the live plan. Keep
+                    # the original day's inventory even when the pump is off.
+                    stored = daily.get('stored_heat_kw')
+                    inventory_source = 'day anchor' if stored is not None else 'reconstructed from starting output'
+                    if stored is None:
+                        stored = initial['heat']
+                    reference_model['building_heat_loss'] = {**building, 'stored_heat_kw': stored}
+                    reference_model['initial_heat_kw'] = stored
+                    reference_model['temporary_heat'] = daily.get('temporary_heat', NO_HEAT)
+                    reference_model['_warmth_history'] = [
+                        (at, profile) for at, profile in daily.get('warmth', ()) if start < at < now]
+                    reference_model['_warmth_history'].append((now, model.get('temporary_heat', NO_HEAT)))
+                reference = native_curve_plan(rows, ref_states, start, reference_model, response,
+                                              min_hz, normal_hz, curve, comparison_budget, response.get('emitter'))
                 steps = reference['steps']
                 kwh = sum((step['compressor_kw'] + step['inline_kw']) * (step['end'] - step['start']) / 3600.
                           for step in steps)
@@ -309,7 +312,9 @@ class Predictor:
                         'end_rooms_c': [steps[-1]['room1'], steps[-1]['room2']], 'end_tank_c': steps[-1]['water'],
                         'reserve': reserve_at(steps, day_end), 'recovery': recovery,
                         'capacity_sources': sorted({row['capacity_source'] for row in rows}),
-                        'supply_response': asdict(supply_response)}
+                        'initial_stored_heat_kw': reference['planning']['initial_state']['stored_heat_kw'],
+                        'inventory_source': inventory_source, 'supply_response': response['supply_response'],
+                        'start_dm': response['start_dm'], 'aux_dm': response['aux_dm']}
 
             trace = SearchTrace()
             stages = []
@@ -337,6 +342,12 @@ class Predictor:
                 if not heating:
                     result = plan_dhw(slots, states, now, model, gate, budget)
                     return finish(result, result, max_hz)
+                default_offset = self.options.get('default_curve_offset', DEFAULT_OFFSET)
+                try:
+                    curve = calibrate_plant(states, now, model, response, daily, default_offset)
+                except (ValueError, KeyError, TypeError, IndexError, ArithmeticError):
+                    _LOGGER.warning('Invalid historical pump calibration, using live readings', exc_info=True)
+                    curve = calibrate_plant(states, now, model, response, None, default_offset)
                 planned_slots, upper_hz = slots, max_hz
                 ventilation = None
                 minimum_slots = {}
@@ -369,7 +380,7 @@ class Predictor:
                         'compare_presets': inlet_known, 'room': room, 'outside': measured,
                         'supply': current_supply or 35., 'actual_max_hz': max_hz, 'capacity_samples': samples}
                 try:
-                    daily_estimate = default_cost(ventilation_context)
+                    daily_estimate = default_cost(ventilation_context, curve)
                 except Exception:
                     daily_estimate = None
                     _LOGGER.debug('Daily Default cost unavailable', exc_info=True)
@@ -448,6 +459,8 @@ class Predictor:
                     result['inline_plan'] = imminent or compare_windows(
                         planned_slots, baseline, now, earliest, requested_kw, replay, budget)
                 result['daily_default_cost'] = daily_estimate
+                if point := prediction(result):
+                    result['planning']['response_prediction'] = point
                 result.pop('_command_slices', None)
                 return finish(result, initial, upper_hz)
             try:

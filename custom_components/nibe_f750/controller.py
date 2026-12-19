@@ -14,7 +14,7 @@ from .building import BuildingModel, backfill as backfill_building, reading as b
 from .offset import OffsetLearner
 from .accounting import Accounting
 from .degree_recovery import DegreeMinuteRecovery
-from . import evidence
+from . import evidence, pump_validation
 from .predictive import DEFAULTS, active_compressor_heat
 from .supervisor import dhw_request, request as adaptive_request
 from .engine import (restore_dhw, calculate, fresh, heating_switch_writes, number, primary_target_settling,
@@ -482,16 +482,13 @@ class Controller:
         now, states = self._capture_readings()
         if self.prediction_log:
             evidence.observe(self.prediction_log[-1], states, now)
+            try:
+                pump_validation.observe(self.prediction_log, states, now)
+            except (KeyError, TypeError, ValueError):
+                _LOGGER.warning('Could not validate a previous pump prediction', exc_info=True)
         if self.hass.services.has_service('script', 'nibe_smart_control_cycle'):
             self.status = 'Legacy backend detected'
             return
-        day_reference = None
-        try:
-            self.accounting.daily_reference.observe(states, now, self.accounting.zone)
-            if self.predictor:
-                day_reference = self.accounting.daily_reference.snapshot()
-        except Exception:
-            _LOGGER.exception('Could not prepare daily reference history')
         options = getattr(self.predictor, 'options', {}) if self.predictor else {}
         heating = self.data['space_heating_enabled']
         ventilation_enabled = bool(heating and self.predictor and options.get('ventilation_enabled', False))
@@ -556,10 +553,24 @@ class Controller:
         except Exception:
             _LOGGER.exception('Adaptive learning update failed; retaining the last working model')
         await self._observe_morning_completion(states,now)
+        day_reference = None
+        learned = building = None
+        try:
+            learned = self.learner.parameters()
+            building = self.building.estimate(now)
+            stored = building.get('stored_heat_kw')
+            self.accounting.daily_reference.observe(
+                states, now, self.accounting.zone,
+                stored_heat_kw=stored if stored is not None else learned['initial_heat_kw'],
+                temporary_heat=learned['temporary_heat'])
+            if self.predictor:
+                day_reference = self.accounting.daily_reference.snapshot()
+        except Exception:
+            _LOGGER.exception('Could not prepare daily reference history')
         if self.predictor:
             try:
-                learned = self.learner.parameters()
-                building = self.building.estimate(now)
+                if learned is None or building is None:
+                    raise ValueError('Missing thermal model for this forecast')
                 self.predictor.adaptive_model = {**learned, 'building_heat_loss': building,'c1_direction':self.data['c1_direction'],'c1_changed':self.data['c1_changed'],'dhw_morning_pending':self.data['dhw_morning_pending'],'dhw_morning_completed':self._morning_completed(now)}
                 self.predictor.learning = self.learning_diagnostics()
                 self.predictor.offset_response = self.offset_learner.parameters()
@@ -585,6 +596,8 @@ class Controller:
                     self.accounting.forecast(self.forecast,now)
                     self.last_prediction = generated
                     record={k:self.forecast.get(k) for k in ('plan_id','generated_at','status','message','initial_room','initial_water')}
+                    if check := self.forecast.get('planning', {}).get('response_prediction'):
+                        record['outcomes'] = {'pump_response': dict(check)}
                     steps=self.forecast.get('steps', [])
                     record['predictions']=[{k:s[k] for k in ('end','room','water','action','hz','inline_kw')} for s in steps]
                     record['observed']={e:states[e].state if e in states else None for e in
