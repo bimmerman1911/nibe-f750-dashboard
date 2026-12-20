@@ -188,8 +188,11 @@ class Controller:
                 live=self.offset_learner.air_limit
                 unique={int(r['time']//600):r for r in restored.observations+live.observations}
                 live.observations=sorted(unique.values(),key=lambda r:r['time'])[-9:]
-                if restored.sustained and 0<=self.clock()-restored.sustained['time']<=86400 and (not live.sustained or self.clock()-live.sustained['time']>86400 or restored.sustained['hz']>live.sustained['hz']):live.sustained=restored.sustained
-                if restored.last_airflow and (not live.last_airflow or restored.last_airflow['time']>live.last_airflow['time']):live.last_airflow=restored.last_airflow
+                for row in restored.plateaus.values():
+                    if 0 <= self.clock() - row['time'] <= 86400:
+                        live.remember_plateau(row, self.clock())
+                for row in restored.flows.values():
+                    live.remember_flow(row)
                 await self.offset_store.async_save(self.offset_learner.dump())
                 if self.predictor:self.predictor.last_refresh=None
                 self.notify()
@@ -527,16 +530,16 @@ class Controller:
             self.last_sample = now
         try:
             temporary_before = self.learner.temporary_heat.active
-            saved_flow = self.offset_learner.air_limit.last_airflow
-            recent_flow = saved_flow['flow'] if saved_flow and 0 <= now - saved_flow['time'] <= 7200 else None
-            measured_heat = building_reading(states, now, recent_flow)
+            air_limit = self.offset_learner.air_limit
+            measured_heat = building_reading(states, now, air_limit=air_limit)
             self.learner.update(states, now, dt_util.now().hour,
-                                observed_heat_kw=measured_heat.heat if measured_heat else None)
+                                observed_heat_kw=measured_heat.heat if measured_heat else None,
+                                require_measured_heat=measured_heat is not None)
             building_revision = self.building.revision
             self.building.observe(measured_heat, self.learner.temporary_heat.learning_hold)
             ventilation_revision = self.ventilation.revision
             if device:
-                self.ventilation.observe(states, now, self.learner.temporary_heat.learning_hold)
+                self.ventilation.observe(states, now, self.learner.temporary_heat.learning_hold, air_limit=air_limit)
             if self.predictor and self.building.revision != building_revision:
                 self.predictor.last_refresh = None
             if self.predictor and temporary_before != self.learner.temporary_heat.active:

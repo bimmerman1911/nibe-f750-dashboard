@@ -5,10 +5,10 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from math import exp, isfinite, sqrt
 from statistics import median
-from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from .air_limit import FLOW, INLET, airflow
+from .air_limit import AirLimit, IDS as AIR_IDS, INLET
+from .airflow import BS1, FAN_SPEED, FLOW, airflow, observed_mode, snapshot_at
 from .engine import PRIORITY, ROOM1, ROOM2, SUPPLY, fresh, number
 from .predictive import ACTIVE_COMPRESSOR_HEAT_KW, DEFAULTS
 from .space_heat import SpaceHeatHistory, compressor_kw
@@ -22,15 +22,15 @@ MAXIMUM = 'sensor.vp_max_compressor_frequency'
 INLINE = 'sensor.vp_power_internal_add_heat'
 DM = 'sensor.vp_degree_minutes_2'
 STATUS = ('sensor.vp_status', 'sensor.vp_status_compressor')
-IDS = (ROOM1, ROOM2, PRIORITY, SUPPLY, FLOW, INLET, OUTLET, CONDENSER,
-       BT1, FREQUENCY, MAXIMUM, INLINE, DM, EVAPORATOR, *STATUS)
+IDS = (*AIR_IDS, ROOM1, ROOM2, OUTLET, CONDENSER, BT1, MAXIMUM, INLINE,
+       FAN_SPEED, BS1, 'sensor.vp_hot_gas_bt14', *STATUS)
 TEMPERATURES = (INLET, OUTLET, CONDENSER)
 HEARTBEAT = (*TEMPERATURES, FREQUENCY, DM, SUPPLY)
 SUSTAINED_COMPRESSOR_HEAT_KW = 2.0
 SUSTAINED_REFERENCE_HZ = 70.
 AIR_HEAT = .00034  # kW per (m³/h × K)
 REFERENCE_FLOW = 150.  # The persistent HLC is expressed at this airflow.
-HISTORY_VERSION = 4
+HISTORY_VERSION = 5
 
 
 @dataclass(frozen=True)
@@ -51,9 +51,11 @@ class Reading:
     inlet: float | None = None
     bt12: float | None = None
     evaporator: float | None = None
+    mode: int | None = None
+    reported_limit: float | None = None
 
 
-def reading(states, now, recent_flow=None):
+def reading(states, now, *, air_limit=None):
     def value(entity):
         state = states.get(entity)
         return number(state.state) if fresh(state, now) else None
@@ -73,9 +75,8 @@ def reading(states, now, recent_flow=None):
         return None
     defrost = any('defrost' in state or 'avfrost' in state for state in status)
     dhw = priority.state == 'Hot water'
-    measured_flow = airflow(states, now)
-    qualified_flow = measured_flow is None or 50 <= measured_flow <= 500
-    flow = measured_flow if measured_flow is not None and qualified_flow else recent_flow
+    flow = airflow(states, now)
+    effective = air_limit.operating_limit(states, now, limit, frequency) if air_limit else limit
     inlet, outlet, condenser = (value(entity) for entity in TEMPERATURES)
     if not (condenser is not None and 10 <= condenser <= 80
             and states[CONDENSER].attributes.get('unit_of_measurement') in ('°C', 'C')):
@@ -94,9 +95,9 @@ def reading(states, now, recent_flow=None):
         else:
             sensible = 1.206 * flow / 3600 * max(0., inlet - outlet)
             heat = sensible + electric
-    return Reading(now, rooms, outside, heat, inline, frequency, limit, flow, supply,
-                   minutes <= -120, defrost, dhw, electric if qualified_flow or not heat else None,
-                   inlet, condenser, evaporator)
+    return Reading(now, rooms, outside, heat, inline, frequency, effective, flow, supply,
+                   minutes <= -120, defrost, dhw, electric, inlet, condenser, evaporator,
+                   observed_mode(states, now), limit)
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,10 @@ class Capacity:
     flow: float
     limit: float
     defrost_fraction: float
+    hz: float | None = None
+    active_kw: float | None = None
+    mode: int | None = None
+    reported_limit: float | None = None
 
 
 def _fit(nights, prior_h, prior_c):
@@ -240,10 +245,14 @@ class HeatBalance:
         return HeatBalance(loss, mass, max(-1.5, min(2.5, gains)), nights[-1].day, validated_day, error)
 
 
-def capacity_at(samples, outside, supply, flow, limit):
+def capacity_at(samples, outside, supply, flow, limit, mode=None):
     """Estimate typical sustained output from closely matched operating periods."""
     comparable = []
     for sample in samples:
+        if mode is not None and sample.get('mode') != mode:
+            continue
+        if sample.get('hz') is not None and not .80 * limit <= sample['hz'] <= 1.20 * limit:
+            continue
         distance = sqrt(((outside - sample['outside']) / 5.) ** 2
                         + ((supply - sample['supply']) / 8.) ** 2
                         + (((flow or sample['flow']) - sample['flow']) / 35.) ** 2
@@ -272,9 +281,9 @@ def capacity_at(samples, outside, supply, flow, limit):
             'periods': len(neighbors), 'nearest_distance': neighbors[0][0]}
 
 
-def planning_capacity(samples, outside, supply, flow, limit, active_kw):
+def planning_capacity(samples, outside, supply, flow, limit, active_kw, mode=None):
     """Use comparable cycles, with a defrost-inclusive reference for sparse data."""
-    observed = capacity_at(samples, outside, supply, flow, limit)
+    observed = capacity_at(samples, outside, supply, flow, limit, mode)
     if observed and observed['periods'] >= 3:
         return {**observed, 'source': 'Observed defrost cycles'}
     provisional = active_kw * SUSTAINED_COMPRESSOR_HEAT_KW / ACTIVE_COMPRESSOR_HEAT_KW
@@ -297,7 +306,6 @@ class BuildingModel:
         self.missing_since = None
         self.night = None
         self.cycle = None
-        self.cycle_from_defrost = False
         self.filtered_heat = None
         self.continuous_hours = 0.
         self.recent_capacity = None
@@ -323,7 +331,11 @@ class BuildingModel:
                              or 50 <= n.airflow_degree_hours / n.degree_hours <= 500)) for n in nights)
                     or any(not (c.end >= 0 and .3 <= c.hours <= 3.01 and .15 <= c.heat_kw <= 8
                                 and -45 <= c.outside <= 40 and 5 <= c.supply <= 90 and 50 <= c.flow <= 500
-                                and 20 <= c.limit <= 150 and 0 <= c.defrost_fraction <= .7) for c in capacity)):
+                                and 20 <= c.limit <= 150 and 0 <= c.defrost_fraction <= .7
+                                and (c.mode is None or c.mode in range(5))
+                                and (c.hz is None or 20 <= c.hz <= 150)
+                                and (c.reported_limit is None or 20 <= c.reported_limit <= 150)
+                                and (c.active_kw is None or c.active_kw > 0)) for c in capacity)):
                 return
             self.nights.extend(nights[-self.nights.maxlen:])
             self.capacity.extend(capacity[-self.capacity.maxlen:])
@@ -351,7 +363,11 @@ class BuildingModel:
         for n in self.nights:
             if n.airflow_degree_hours is not None or n.day not in nights:
                 nights[n.day] = n
-        cycles = {round(c.end / 240): c for c in (*history.capacity, *self.capacity)}
+        cycles = {round(c.end / 240): c for c in history.capacity}
+        for c in self.capacity:
+            key = round(c.end / 240)
+            if c.hz is not None or key not in cycles:
+                cycles[key] = c
         self.nights.clear()
         self.nights.extend(sorted(nights.values(), key=lambda n: n.day))
         self.capacity.clear()
@@ -364,12 +380,14 @@ class BuildingModel:
     def observe(self, current, disturbed=False):
         if current is None or current.heat is None:
             self.space_heat.reset_windows()
+            self.cycle = None
             if disturbed:
                 self.night = None
             if self.missing_since is None and self.previous is not None:
                 self.missing_since = self.previous.time
             return
-        if self.missing_since is not None:
+        gap = self.missing_since is not None
+        if gap:
             if current.time - self.missing_since <= 600 and self.previous is not None:
                 # Bounded linear integration across short dropouts. Do not
                 # infer a complete defrost cycle across a missing status.
@@ -380,6 +398,8 @@ class BuildingModel:
                 self.cycle = None
             self.missing_since = None
         previous, self.previous = self.previous, current
+        if previous is not None and previous.mode != current.mode:
+            self.recent_capacity = None
         if current.heat >= .25 and current.frequency >= .75 * current.limit and not current.defrost:
             heat = current.heat * min(1.2, current.limit / current.frequency)
             self.recent_capacity = (current.time, heat)
@@ -397,9 +417,10 @@ class BuildingModel:
         old_heat = previous.heat if self.filtered_heat is None else self.filtered_heat
         self.filtered_heat = heat + (old_heat - heat) * exp(-hours)
 
-        self._capacity(previous, current, hours)
-        if self.space_heat.observe(previous, current):
-            self.revision += 1
+        if not gap:
+            self._capacity(previous, current, hours)
+            if self.space_heat.observe(previous, current):
+                self.revision += 1
         self._overnight(previous, current, hours, old_heat, disturbed)
 
     def _overnight(self, previous, current, hours, old_heat, disturbed):
@@ -453,51 +474,47 @@ class BuildingModel:
             self.revision += 1
 
     def _capacity(self, previous, current, hours):
-        if (current.time - previous.time > 180 or current.flow is None or current.dhw or current.inline > .05
-                or previous.flow is None or previous.dhw or previous.inline > .05):
+        if (current.time - previous.time > 180 or current.mode != previous.mode
+                or any(r.dhw or r.inline > .05 or (r.flow is None and not r.defrost)
+                       for r in (previous, current))):
             self.cycle = None
             return
-        defrost_start = current.defrost and not previous.defrost
-        if not current.demand and not current.defrost and not (self.cycle_from_defrost and self.cycle):
-            self.cycle = None
-            return
-        if self.cycle is None:
-            if current.defrost and not defrost_start:
-                return
-            self.cycle = {'hours': 0., 'heat': 0., 'outside': 0., 'supply': 0., 'flow': 0.,
-                          'limit': 0., 'defrost': 0., 'at_capacity': 0., 'demand': 0.}
-            self.cycle_from_defrost = defrost_start
+        start = current.defrost and not previous.defrost
         cycle = self.cycle
-        # Use the earlier state for each elapsed interval including on/off edges.
-        if defrost_start and not cycle['hours']:
-            return
-        cycle['hours'] += hours
-        for key in ('heat', 'outside', 'supply', 'flow', 'limit', 'defrost'):
-            cycle[key] += hours * getattr(previous, key)
-        cycle['at_capacity'] += hours * (not previous.defrost and previous.frequency >= .85 * previous.limit)
-        cycle['demand'] += hours * (previous.demand or previous.defrost)
-        if defrost_start:
-            if self.cycle_from_defrost:
-                self._finish_cycle(current.time)
-            self.cycle = dict.fromkeys(cycle, 0.)
-            self.cycle_from_defrost = True
-        elif not self.cycle_from_defrost and cycle['hours'] >= 2. - 1e-6:
-            self._finish_cycle(current.time)
-            self.cycle = None
-        elif cycle['hours'] > 3.:
-            self.cycle = None
+        # A plateau without both boundaries belongs to the steady surface.
+        # Integrate every interval, including ramp-up, at its earlier state.
+        if cycle is not None:
+            cycle['hours'] += hours
+            for key in ('heat', 'outside', 'supply', 'defrost'):
+                cycle[key] += hours * getattr(previous, key)
+            cycle['demand'] += hours * (previous.demand or previous.defrost)
+            if not previous.defrost and previous.frequency >= 20 and previous.heat > 0:
+                cycle['active'] += hours
+                cycle['at_capacity'] += hours * (previous.frequency >= .85 * previous.limit)
+                for key in ('flow', 'frequency', 'limit'):
+                    cycle[key] += hours * getattr(previous, key)
+                cycle['reported'] += hours * (previous.reported_limit or previous.limit)
+            if cycle['hours'] > 3.01:
+                self.cycle = None
+            elif start:
+                self._finish_cycle(current.time, current.mode)
+        if start:
+            self.cycle = dict.fromkeys(('hours', 'heat', 'outside', 'supply', 'defrost', 'demand',
+                                        'active', 'at_capacity', 'flow', 'frequency', 'limit', 'reported'), 0.)
 
-    def _finish_cycle(self, end):
+    def _finish_cycle(self, end, mode):
         cycle = self.cycle
-        hours = cycle['hours']
-        if (hours < .3 or cycle['at_capacity'] < .60 * (hours - cycle['defrost'])
+        hours, active = cycle['hours'], cycle['active']
+        if (hours < .3 or not active or cycle['at_capacity'] < .60 * (hours - cycle['defrost'])
                 or cycle['demand'] < .75 * hours):
             return
         heat = cycle['heat'] / hours
         defrost = cycle['defrost'] / hours
         if .15 <= heat <= 8 and defrost <= .7:
-            self.capacity.append(Capacity(end, hours, heat, *(cycle[k] / hours for k in
-                                          ('outside', 'supply', 'flow', 'limit')), defrost))
+            self.capacity.append(Capacity(end, hours, heat, cycle['outside'] / hours, cycle['supply'] / hours,
+                                          cycle['flow'] / active, cycle['limit'] / active, defrost,
+                                          cycle['frequency'] / active, cycle['heat'] / active,
+                                          mode, cycle['reported'] / active))
             self.revision += 1
 
     def estimate(self, now):
@@ -527,7 +544,7 @@ def replay(recorded, start, end, zone):
     snapshot = {}
     index = 0
     updated = None
-    recent_flow = None
+    air_limit = AirLimit()
     room_history = deque()
     for now in range(int(start) + 60, int(end) + 1, 60):
         while index < len(events) and events[index][0] <= now:
@@ -543,13 +560,9 @@ def replay(recorded, start, end, zone):
             model.observe(None)
             continue
         reported = datetime.fromtimestamp(now, timezone.utc)
-        states = {e: SimpleNamespace(state=s.state, attributes=s.attributes, last_reported=reported)
-                  for e, s in snapshot.items()}
-        flow = airflow(states, now)
-        if flow is not None and 50 <= flow <= 500:
-            recent_flow = (now, flow)
-        cached = recent_flow[1] if recent_flow is not None and now - recent_flow[0] <= 7200 else None
-        sample = reading(states, now, cached)
+        states = snapshot_at(snapshot, reported)
+        sample = reading(states, now, air_limit=air_limit)
+        air_limit.update(states, now)
         if sample is None:
             room_history.clear()
         while room_history and now - room_history[0][0] > 1800:

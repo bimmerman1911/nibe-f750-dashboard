@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from statistics import mean
 from typing import TYPE_CHECKING
 
 from .space_heat import BT12_GRID, HZ_GRID, Table, compressor_kw
@@ -40,13 +41,28 @@ class Surface:
     trend_weight: float = 0.
     holdout_heat_error: float | None = None
     holdout_duty_error: float | None = None
+    holdout: dict | None = None
+    loads: np.ndarray | None = None
 
-    def evaluate(self, queries, local_limit):
+    def evaluate(self, queries, local_limit, ceiling=None):
         import numpy as np
 
         difference = (queries[:, None, :] - self.points) / NEIGHBOURHOOD
         distance_squared = np.einsum('ijk,ijk->ij', difference, difference)
         weights = np.maximum(0., 1. - distance_squared)**2 * self.recency
+        # Keep the four physical coordinates. As the query approaches full
+        # load, taper the influence of runs far below their own ceiling or
+        # the requested speed, including support for the broad trend.
+        trend_support = 1.
+        if ceiling is not None:
+            cap = np.asarray(ceiling).reshape(-1, 1)
+            high = np.clip((queries[:, :1] / cap - .70) / .20, 0., 1.)
+            similar = np.clip((.20 - abs(queries[:, :1] - self.points[:, 0]) / cap) / .10, 0., 1.)
+            if self.loads is not None:
+                similar *= np.clip((self.loads - .70) / .15, 0., 1.)
+            weights *= 1. - high * (1. - similar)
+            nearby = similar * (abs(difference[:, :, 2]) < 1.)
+            trend_support = 1. - high[:, 0] * (1. - nearby.max(axis=1))
         total = weights.sum(axis=1)
         weighted_values = np.einsum('ij,jk->ik', weights, self.values)
         local_values = weighted_values / np.maximum(total[:, None], 1e-12)
@@ -70,7 +86,7 @@ class Surface:
             extent = np.maximum(self.points.min(axis=0) - queries, queries - self.points.max(axis=0))
             envelope = np.clip(1. - (extent / NEIGHBOURHOOD).max(axis=1), 0., 1.)
             nearness = 1. / (1. + distance_squared.min(axis=1) / 4.)
-            trend = self.trend_weight * envelope * nearness * (1. - local)
+            trend = self.trend_weight * envelope * nearness * (1. - local) * trend_support
             predicted = _features(queries) @ self.coefficients
             predicted[:, 0] = np.exp(predicted[:, 0])
             predicted = np.clip(predicted, self.values.min(axis=0), self.values.max(axis=0))
@@ -79,7 +95,43 @@ class Surface:
         return np.column_stack((influence, estimates)), local
 
 
-def _fit(runs, now):
+def _validate(train, test, points):
+    """Score only the learned part of the map, before blending in the prior."""
+    # A window crossing the split must never contribute to its own prediction.
+    cutoff = min(r.end - 3600. * r.hours for r in test)
+    earlier = [r for r in train if r.end <= cutoff]
+    fitted = _fit(earlier, cutoff, validate=False)
+    limits = [r.limit or float('inf') for r in test]
+    predictions = (fitted.evaluate(points, .55 if test[0].steady else .90, limits)[0]
+                   if fitted else [(0., 0., 0.)] * len(test))
+    groups = {'load': {}, 'speed_hz': {}, 'airflow_m3h': {}, 'defrosts_per_hour': {}}
+    for r, (support, heat, power) in zip(test, predictions):
+        error = None
+        if support > 1e-8 and power > 0.:
+            kw = float(r.hz * heat / support)
+            electric = float(compressor_kw(r.hz, r.bt12) * power / support)
+            error = (abs(kw - r.heat_kwh / r.hours), abs(kw / electric - r.heat_kwh / r.electric_kwh))
+        load = ('unknown' if not r.limit else 'below_60%' if r.hz < .60 * r.limit
+                else '60_to_85%' if r.hz < .85 * r.limit else '85%_and_above')
+        speed = 'below_45' if r.hz < 45 else '45_to_65' if r.hz < 65 else '65_and_above'
+        flow = ('below_160' if r.flow < 160 else '160_to_182' if r.flow < 182 else
+                '182_to_203' if r.flow < 203 else '203_to_225' if r.flow < 225 else '225_and_above')
+        # A complete cycle has at most one defrost. A selected plateau
+        # has no information about the frequency of defrosts around it.
+        rate = ('unobserved' if r.steady else 'none' if not r.defrost_hours else
+                'up_to_one' if r.hours >= 1. - 1e-8 else 'above_one')
+        for axis, key in (('load', load), ('speed_hz', speed), ('airflow_m3h', flow), ('defrosts_per_hour', rate)):
+            groups[axis].setdefault(key, []).append(error)
+    for bins in groups.values():
+        for key, samples in bins.items():
+            scored = [pair for pair in samples if pair is not None]
+            bins[key] = {'held_out': len(samples), 'scored': len(scored),
+                         'heat_mae_kw': round(mean(e[0] for e in scored), 4) if scored else None,
+                         'cop_mae': round(mean(e[1] for e in scored), 4) if scored else None}
+    return {'training_runs': len(earlier), 'held_out': len(test), **groups}
+
+
+def _fit(runs, now, *, validate=True):
     import numpy as np
 
     if len(runs) < 4:
@@ -90,8 +142,11 @@ def _fit(runs, now):
     values = np.asarray([(r.heat_kwh / r.hours / r.hz,
                           min(1.1, r.electric_kwh / r.hours / compressor_kw(r.hz, r.bt12))) for r in runs])
     recency = np.exp(-np.asarray([now - r.end for r in runs]) / (14. * DAY))
+    # Older stores have measured Hz but no relative load. Compare by actual
+    # speed alone until Recorder can reconstruct the effective ceiling.
+    loads = np.asarray([r.hz / r.limit if r.limit else 1. for r in runs])
     if len(runs) < 8:
-        return Surface(points, values, recency)
+        return Surface(points, values, recency, loads=loads)
     features = _features(points)
     targets = np.column_stack((np.log(values[:, 0]), values[:, 1]))
     split = len(runs) - max(2, len(runs) // 5)
@@ -101,7 +156,8 @@ def _fit(runs, now):
     duty_error = float(np.median(np.abs(error[:, 1])))
     confidence = .65 * min(1., len(runs) / 20.) * max(0., 1. - max(heat_error / .35, duty_error / .25))
     coefficients = _ridge(features, targets, recency) if confidence > 0. else None
-    return Surface(points, values, recency, coefficients, confidence, heat_error, duty_error)
+    holdout = _validate(runs[:split], runs[split:], points[split:]) if validate else None
+    return Surface(points, values, recency, coefficients, confidence, heat_error, duty_error, holdout, loads)
 
 
 @dataclass(frozen=True)
@@ -109,7 +165,7 @@ class COPMap:
     cycles: Surface | None
     steady: Surface | None
 
-    def table(self, flow, inlet):
+    def table(self, flow, inlet, ceiling=None):
         """Cache a four-coordinate surface at the air conditions of this plan."""
         import numpy as np
 
@@ -119,7 +175,7 @@ class COPMap:
         def grid(surface, limit):
             if surface is None:
                 return (), (), ()
-            points, local = surface.evaluate(queries, limit)
+            points, local = surface.evaluate(queries, limit, ceiling)
             values = points.reshape(*shape, 3)
             bands = tuple(hz for hz, present in zip(HZ_GRID, (values[..., 0] > 1e-8).any(axis=1)) if present)
             local_bands = tuple(hz for hz, present in zip(HZ_GRID, (local.reshape(shape) > 1e-8).any(axis=1)) if present)
@@ -135,7 +191,8 @@ class COPMap:
     def diagnostics(self):
         return {name: {'runs': len(surface.points), 'weight': round(surface.trend_weight, 3),
                        'holdout_heat_error': surface.holdout_heat_error,
-                       'holdout_duty_error': surface.holdout_duty_error}
+                       'holdout_duty_error': surface.holdout_duty_error,
+                       'holdout': surface.holdout}
                 for name, surface in (('cycles', self.cycles), ('steady', self.steady)) if surface is not None}
 
 

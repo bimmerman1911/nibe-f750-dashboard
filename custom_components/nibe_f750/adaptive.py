@@ -254,8 +254,9 @@ class ThermalLearner:
                 'heater':heater,'mode':mode_name,'running':freq>0,'tank':tank,
                 'comfort':comfort.state if comfort else None}
 
-    def update(self, states, now, hour, *, observed_heat_kw=None):
-        current = self.observation(states,now,hour,observed_heat_kw)
+    def update(self, states, now, hour, *, observed_heat_kw=None, require_measured_heat=False):
+        current = (None if require_measured_heat and observed_heat_kw is None
+                   else self.observation(states, now, hour, observed_heat_kw))
         previous = self.previous
         self.previous = current
         if current is None:

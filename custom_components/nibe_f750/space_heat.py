@@ -26,6 +26,10 @@ class Run:
     electric_kwh: float
     defrost_hours: float
     steady: bool = False
+    limit: float | None = None
+    mode: int | None = None
+    active_hours: float | None = None
+    reported_limit: float | None = None
 
 
 class SpaceHeatHistory:
@@ -46,13 +50,20 @@ class SpaceHeatHistory:
                         and 50 <= run.flow <= 500 and 5 <= run.inlet <= 40 and 10 <= run.bt12 <= 80
                         and 0 < run.electric_kwh <= 4.*run.hours
                         and 1. <= run.heat_kwh / run.electric_kwh <= 8.
+                        and (run.limit is None or 20 <= run.limit <= 150)
+                        and (run.mode is None or run.mode in range(5))
+                        and (run.active_hours is None or 0 < run.active_hours <= run.hours + 1e-6)
                         and 0 <= run.defrost_hours < run.hours):
                     self.runs.append(run)
             except (TypeError, ValueError):
                 continue
 
     def merge(self, history):
-        unique = {(round(run.end / 300), run.steady): run for run in (*history.runs, *self.runs)}
+        unique = {(round(run.end / 300), run.steady): run for run in history.runs}
+        for run in self.runs:
+            key = round(run.end / 300), run.steady
+            if run.limit is not None or key not in unique:
+                unique[key] = run
         self.runs.clear()
         self.runs.extend(sorted(unique.values(), key=lambda run: run.end))
 
@@ -61,7 +72,7 @@ class SpaceHeatHistory:
         def operating(sample):
             return sample.frequency >= 20 and not sample.defrost and sample.heat > 0
 
-        if (previous is None or not 0 < current.time - previous.time <= 180
+        if (previous is None or not 0 < current.time - previous.time <= 180 or previous.mode != current.mode
                 or previous.dhw or previous.inline > .05 or previous.electric_kw is None):
             self.reset_windows()
             return False
@@ -86,8 +97,9 @@ class SpaceHeatHistory:
             if was_on:
                 window['active'] += hours
                 window['hz2'] += hours * previous.frequency ** 2
-                for key in ('frequency', 'flow', 'inlet', 'bt12'):
+                for key in ('frequency', 'flow', 'inlet', 'bt12', 'limit'):
                     window[key] += hours * getattr(previous, key)
+                window['reported'] += hours * (previous.reported_limit or previous.limit)
                 if previous.evaporator is not None:
                     window['evaporator'] += hours * previous.evaporator
                     window['evaporator_hours'] += hours
@@ -95,16 +107,17 @@ class SpaceHeatHistory:
             if on and window['active'] and abs(current.flow - window['flow']/window['active']) > 15.:
                 self.window = None
                 return saved
-            if starts or stopped or (window['hours'] >= 2. and not window['defrost']):
-                if window['boundary'] or window['hours'] >= 2.:
+            if starts or stopped:
+                if window['boundary']:
                     saved = self._finish(current.time, window) or saved
                 self.window = None
             elif window['hours'] > 3.:
                 self.window = None
         if self.window is None and (on or starts):
             self.window = dict.fromkeys(('hours','heat','electric','defrost','active','hz2',
-                'frequency','flow','inlet','bt12','evaporator','evaporator_hours'), 0.)
+                'frequency','flow','inlet','bt12','evaporator','evaporator_hours','limit','reported'), 0.)
             self.window['boundary'] = starts or restarts
+            self.window['mode'] = current.mode
         return saved
 
     def _observe_steady(self, previous, current):
@@ -114,7 +127,7 @@ class SpaceHeatHistory:
         if window is None:
             window = self.steady_window = {'reference': previous, 'hours': 0., 'saved': False,
                                            'heat': 0., 'electric_kw': 0., 'frequency': 0.,
-                                           'flow': 0., 'inlet': 0., 'bt12': 0.}
+                                           'flow': 0., 'inlet': 0., 'bt12': 0., 'limit': 0., 'reported': 0.}
         reference = window['reference']
         if any(abs(getattr(current, key) - getattr(reference, key)) > span
                for key, span in (('frequency', 5.), ('flow', 10.), ('inlet', 1.), ('bt12', 2.5))):
@@ -124,8 +137,9 @@ class SpaceHeatHistory:
             return False
         hours = (current.time - previous.time) / 3600.
         window['hours'] += hours
-        for key in ('heat', 'electric_kw', 'frequency', 'flow', 'inlet', 'bt12'):
+        for key in ('heat', 'electric_kw', 'frequency', 'flow', 'inlet', 'bt12', 'limit'):
             window[key] += hours * getattr(previous, key)
+        window['reported'] += hours * (previous.reported_limit or previous.limit)
         if window['hours'] < .5 - 1e-8:
             return False
         window['saved'] = True
@@ -133,7 +147,9 @@ class SpaceHeatHistory:
             return False
         self.runs.append(Run(current.time, window['hours'],
                              *(window[key] / window['hours'] for key in ('frequency', 'flow', 'inlet', 'bt12')),
-                             current.evaporator, window['heat'], window['electric_kw'], 0., True))
+                             current.evaporator, window['heat'], window['electric_kw'], 0., True,
+                             window['limit']/window['hours'], current.mode, window['hours'],
+                             window['reported']/window['hours']))
         return True
 
     def _finish(self, now, row):
@@ -146,7 +162,8 @@ class SpaceHeatHistory:
             return False
         evap = row['evaporator'] / row['evaporator_hours'] if row['evaporator_hours'] else None
         self.runs.append(Run(now, row['hours'], hz, row['flow']/active, row['inlet']/active,
-                             row['bt12']/active, evap, row['heat'], row['electric'], row['defrost']))
+                             row['bt12']/active, evap, row['heat'], row['electric'], row['defrost'],
+                             False, row['limit']/active, row['mode'], active, row['reported']/active))
         return True
 
 

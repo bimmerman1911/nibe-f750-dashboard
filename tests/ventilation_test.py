@@ -16,7 +16,8 @@ def reading(value, now):
 
 
 def performance(mode, recovery=.025):
-    return [fan.Run(NOW - 3600 * i, mode, 0., 35., 20., fan.PRESETS[mode][1], recovery, 0., .15)
+    return [fan.Run(NOW - 3600 * i, mode, 0., 35., 20., fan.PRESETS[mode][1], recovery, 0., .15,
+                    hz=70., limit=70.)
             for i in range(1, 5)]
 
 

@@ -233,7 +233,8 @@ class BuildingTests(unittest.TestCase):
         states[building.STATUS[0]].state = 'Heating'
         states[building.FLOW].state = 'unknown'
         self.assertIsNone(building.reading(states, NOW).heat)
-        self.assertGreater(building.reading(states, NOW, recent_flow=145).heat, 2.)
+        # A previous flow can support the display or planning, never training.
+        self.assertIsNone(building.reading(states, NOW).flow)
 
 
 def replace_simple_state(template, value, unit):

@@ -23,6 +23,16 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Heating output and COP by fan speed — v0.54.8
+
+The building, ventilation and compressor models now use the same airflow checks. With a known fan preset, Smart Control prefers live BS1 and can use a unit-bearing reference if BS1 is missing. A unitless BS1 value must agree with the installation’s empirical preset curve. A fan change or a gap in measured heat breaks the learning window. The forecast can use up to two hours of cached airflow from the same preset, then the preset curve. Neither fallback trains the model. The diagram keeps its last-known reading.
+
+The model records actual compressor Hz, the reported maximum and the effective ceiling at that airflow. Steady runs teach active output. Complete cycles include the heat lost to defrost and ramp-up. Three comparable cycles at the same fan speed take precedence over short ventilation windows. A low-speed run can teach the COP map about modulation without setting full-load capacity. Smart Control and Default use the same estimates.
+
+After updating in Marketplace, restart Home Assistant. The integration automatically rechecks recent Recorder history when available. Older fan windows without compressor speed cannot qualify for full-load estimates. No new settings or helpers are required.
+
+In the integration diagnostics, `forecast_model.air_limit` identifies the airflow source, units, age and calibration basis. Under `forecast_model.space_heat_observations.global_fit`, each surface reports a `holdout` after eight runs. It shows mean absolute heat error in kW and COP error by load, Hz, airflow and defrost frequency. A group with zero scored runs has insufficient coverage. Old observations without a ceiling have unknown relative load. These checks compare later sensor-based estimates with predictions from earlier runs. Heat and compressor electricity remain estimates without dedicated metering.
+
 ## Shared pump model — v0.54.7
 
 Smart Control and Default use the same fitted C1 heating curve, compressor response to degree minutes, BT61 warming and cooling rates, and threshold for additional heat. The simulation uses steps of up to five minutes for both policies. The optimiser can change offsets and hot-water mode. Default keeps its configured offset and Normal hot water. When their settings and starting conditions are identical, the two simulations produce the same heat, tank temperature, degree minutes and electricity use.

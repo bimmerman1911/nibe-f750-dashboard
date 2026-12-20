@@ -5,41 +5,31 @@ from datetime import datetime, timezone
 from functools import partial
 from math import isfinite
 from statistics import mean, median
-from types import SimpleNamespace
 
-from .air_limit import FLOW, INLET, airflow
+from .air_limit import AirLimit, IDS as AIR_IDS, INLET
+from .airflow import BS1, FAN_SPEED, FLOW, PRESETS, airflow, airflow_curve, observed_mode, snapshot_at
+from .building import MAXIMUM, planning_capacity
+from .predictive import ACTIVE_COMPRESSOR_HEAT_KW
+from .space_heat import compressor_kw
 from .building import AIR_HEAT, BT1, CONDENSER, FREQUENCY, HEARTBEAT, OUTLET, STATUS
 from .economics import Recovery, plan_limits, room_heat_shortfall, selection_key
 from .engine import PRIORITY, SUPPLY, fresh, number
 
-FAN_SPEED = 'sensor.vp_exhaust_air_fan_speed'
-BS1 = 'sensor.vp_value_air_velocity_sensor_bs1'
 PERIOD = 3600
 NATIVE_PERIOD = 4 * 3600
 MINIMUM_MODE = 1
 MODE_DATAPOINT = 47260
 HISTORY_ENTITIES = tuple(dict.fromkeys((FAN_SPEED, BS1, FLOW, BT1, INLET, OUTLET, CONDENSER, SUPPLY,
-                                       FREQUENCY, PRIORITY, *STATUS, *HEARTBEAT)))
+                                       FREQUENCY, PRIORITY, MAXIMUM, *STATUS, *HEARTBEAT,
+                                       *AIR_IDS, 'sensor.vp_hot_gas_bt14')))
 
 
-def airflow_curve(percent):
-    delta = percent - 80
-    return 177.3 + 2.768 * delta + .02612 * delta * delta
-
-
-PRESETS = tuple((percent, round(airflow_curve(percent), 1)) for percent in (78, 68, 85, 92, 98))
 NORMAL_FLOW = PRESETS[0][1]
 
 
 def read_number(states, entity, now):
     state = states.get(entity)
     return number(state.state) if fresh(state, now) else None
-
-
-def observed_mode(states, now):
-    actual = read_number(states, FAN_SPEED, now)
-    return next((idx for idx, (percent, _) in enumerate(PRESETS)
-                 if actual is not None and abs(actual - percent) <= 1.), None)
 
 
 def lease_end(lease, now):
@@ -132,6 +122,11 @@ class Run:
     heat_per_hz: float
     dhw_per_hz: float
     defrost: float
+    hz: float | None = None
+    limit: float | None = None
+    dhw_hz: float | None = None
+    hz_deviation: float = 0.
+    reported_limit: float | None = None
 
 
 class VentilationHistory:
@@ -144,7 +139,7 @@ class VentilationHistory:
         self.revision = 0
 
     def dump(self):
-        return {'history_checked': self.history_checked, 'runs': [asdict(row) for row in self.runs]}
+        return {'history_version': 2, 'history_checked': self.history_checked, 'runs': [asdict(row) for row in self.runs]}
 
     def restore(self, data):
         if not data:
@@ -152,22 +147,28 @@ class VentilationHistory:
         for row in data.get('runs', [])[-480:]:
             try:
                 run = Run(**row)
-                if (all(isfinite(x) for x in asdict(run).values()) and run.mode in range(5)
+                if (all(isfinite(x) for x in asdict(run).values() if x is not None) and run.mode in range(5)
+                        and all(x is None or 20 <= x <= 150 for x in (run.hz, run.dhw_hz, run.limit, run.reported_limit))
+                        and 0 <= run.hz_deviation <= 150
                         and 50 <= run.flow <= 500 and 0 <= run.defrost <= 1
                         and 0 <= run.heat_per_hz <= .12 and 0 <= run.dhw_per_hz <= .12):
                     self.runs.append(run)
             except (TypeError, ValueError):
                 continue
-        self.history_checked = data.get('history_checked') is True
+        self.history_checked = data.get('history_version') == 2 and data.get('history_checked') is True
 
     def merge(self, history):
-        rows = {(r.mode, int(r.end // 1800)): r for r in (*history.runs, *self.runs)}
+        rows = {(r.mode, int(r.end // 1800)): r for r in history.runs}
+        for r in self.runs:
+            key = r.mode, int(r.end // 1800)
+            if r.limit is not None or key not in rows:
+                rows[key] = r
         self.runs.clear()
         self.runs.extend(sorted(rows.values(), key=lambda row: row.end))
         self.history_checked = True
         self.revision += 1
 
-    def observe(self, states, now, disturbed=False):
+    def observe(self, states, now, disturbed=False, *, air_limit=None):
         mode = observed_mode(states, now)
         values = [read_number(states, e, now) for e in (BT1, SUPPLY, INLET, OUTLET, CONDENSER, FREQUENCY)]
         priority = states.get(PRIORITY)
@@ -181,20 +182,20 @@ class VentilationHistory:
                 and -35 <= outlet <= 40 and 0 <= hz <= 150 and 10 <= condenser <= 80):
             self.previous = self.window = None
             return
-        # The supplied BS1 curve places the unitless reading on the airflow
-        # scale for these presets. Use the reference if BS1 is unavailable.
-        flow = read_number(states, BS1, now)
-        if flow is None:
-            flow = airflow(states, now)
-        if flow is None or not 50 <= flow <= 500:
+        defrost = any('defrost' in s or 'avfrost' in s for s in statuses)
+        flow = airflow(states, now)
+        if flow is None and not defrost:
             self.previous = self.window = None
             return
-        defrost = any('defrost' in s or 'avfrost' in s for s in statuses)
+        reported = read_number(states, MAXIMUM, now)
+        if reported is not None and not 20 <= reported <= 150:
+            reported = None
+        limit = air_limit.operating_limit(states, now, reported, hz) if air_limit else reported
         recover = AIR_HEAT * flow * max(0., inlet - outlet) / hz if hz >= 20 and not defrost else 0.
         if not 0 <= recover <= .12:
             self.previous = self.window = None
             return
-        current = (now, mode, outside, supply, inlet, flow, recover, priority.state, defrost)
+        current = (now, mode, outside, supply, inlet, flow, recover, priority.state, defrost, hz, limit, reported)
         previous, self.previous = self.previous, current
         if previous is None or previous[1] != mode or not 30 <= now - previous[0] <= 180:
             self.window = None
@@ -203,7 +204,7 @@ class VentilationHistory:
         if self.window is None:
             self.window = defaultdict(float)
         w = self.window
-        _, _, outdoor, water, incoming, air, q_hz, operating, iced = previous
+        _, _, outdoor, water, incoming, air, q_hz, operating, iced, speed, ceiling, maximum = previous
         w['duration'] += elapsed
         w['defrost'] += elapsed * iced
         if iced or (operating in ('Heating', 'Hot water') and q_hz):
@@ -212,6 +213,13 @@ class VentilationHistory:
             active = 'dhw' if operating == 'Hot water' else 'heat'
             w[active] += elapsed
             w[active + '_q'] += elapsed * q_hz
+            w[active + '_hz'] += elapsed * speed
+            if active == 'heat':
+                w['hz2'] += elapsed * speed**2
+                if ceiling is not None:
+                    w['limited'] += elapsed
+                    w['limit'] += elapsed * ceiling
+                    w['reported'] += elapsed * maximum
             w['qualified'] += elapsed
             for key, value in (('outdoor', outdoor), ('water', water), ('incoming', incoming), ('flow', air)):
                 w[key] += elapsed * value
@@ -219,15 +227,21 @@ class VentilationHistory:
             self.window = None
             if w['qualified'] >= 600 and w['running']:
                 weight = w['qualified']
+                hz = w['heat_hz']/w['heat'] if w['heat'] >= 600 else None
+                qualified = hz is not None and w['limited'] == w['heat']
                 self.runs.append(Run(now, mode, w['outdoor']/weight, w['water']/weight, w['incoming']/weight,
                                      w['flow']/weight, w['heat_q']/w['heat'] if w['heat'] >= 600 else 0.,
                                      w['dhw_q']/w['dhw'] if w['dhw'] >= 600 else 0.,
-                                     w['defrost']/w['running']))
+                                     w['defrost']/w['running'], hz, w['limit']/w['heat'] if qualified else None,
+                                     w['dhw_hz']/w['dhw'] if w['dhw'] >= 600 else None,
+                                     max(0., w['hz2']/w['heat'] - hz**2)**.5 if hz else 0.,
+                                     w['reported']/w['heat'] if qualified else None))
                 self.revision += 1
 
 
 def replay_history(recorded, start, end):
     model = VentilationHistory()
+    air_limit = AirLimit()
     events = sorted(((max(start, s.last_updated.timestamp()), e, s)
                      for e, entries in recorded.items() for s in entries), key=lambda row: row[0])
     snapshot = {}
@@ -241,9 +255,9 @@ def replay_history(recorded, start, end):
                 heartbeat = when
             index += 1
         reported = datetime.fromtimestamp(now, timezone.utc)
-        states = {e: SimpleNamespace(state=s.state, attributes=s.attributes, last_reported=reported)
-                  for e, s in snapshot.items()} if heartbeat is not None and now - heartbeat <= 360 else {}
-        model.observe(states, now)
+        states = snapshot_at(snapshot, reported) if heartbeat is not None and now - heartbeat <= 360 else {}
+        model.observe(states, now, air_limit=air_limit)
+        air_limit.update(states, now)
     return model
 
 
@@ -260,18 +274,26 @@ async def backfill(hass, end):
     return await hass.async_add_executor_job(replay_history, recorded, start, end)
 
 
-def profile(runs, mode, outside, supply, inlet, now):
+def profile(runs, mode, outside, supply, inlet, now, cap=None, dhw_cap=None):
+    """Use only comparable loads before selecting nearby operating conditions."""
     nominal = PRESETS[mode][1]
     rows = [(abs(r.outside - outside)/6 + abs(r.supply - supply)/12 + abs(r.inlet - inlet)/4, r)
             for r in runs if r.mode == mode and 0 <= now - r.end <= 21 * 86400
             and abs(r.flow - nominal) <= nominal * .20]
-    nearby = [row for distance, row in sorted(rows, key=lambda x: x[0])[:12] if distance <= 1.6]
-    heat = [r for r in nearby if r.heat_per_hz > 0.]
-    dhw = [r.dhw_per_hz for r in nearby if r.dhw_per_hz > 0.]
+    nearby = [row for distance, row in sorted(rows, key=lambda x: x[0]) if distance <= 1.6]
+    heat = [r for r in nearby if r.heat_per_hz > 0. and r.hz is not None and
+            (cap is None or (r.limit is not None and .85 * r.limit <= r.hz <= 1.05 * r.limit
+                             and .85 * cap <= r.hz <= 1.15 * cap and r.hz_deviation <= .10 * cap))][:12]
+    dhw = [r.dhw_per_hz for r in nearby if r.dhw_per_hz > 0. and r.dhw_hz is not None
+           and (dhw_cap is None or .85 * dhw_cap <= r.dhw_hz <= 1.15 * dhw_cap)][:12]
     observed = len(heat) >= 3
     recovery = median(r.heat_per_hz for r in heat) if observed else None
     spread = median(abs(r.heat_per_hz - recovery) for r in heat) / recovery if recovery else 1.
-    return {'samples': len(heat), 'recovery_per_hz': recovery, 'spread': spread,
+    # A half-hour window may miss a defrost entirely. It can refine a prior
+    # but must never override a set of matched complete cycles.
+    weight = (min(.75, len(heat)/8) * max(0., 1. - spread/.25)
+              * mean(1. - abs(r.hz / cap - 1.) / .2 for r in heat)) if observed and cap else 0.
+    return {'samples': len(heat), 'recovery_per_hz': recovery, 'spread': spread, 'weight': weight,
             'defrost': mean(r.defrost for r in heat) if observed else None,
             'dhw_per_hz': median(dhw) if len(dhw) >= 3 else None}
 
@@ -320,21 +342,32 @@ def preset_performance(source, context, model, now, min_hz, mode, cap, observati
     rows, fits = [], []
     for slot in source:
         supply = max(24., min(55., context['supply'] + .8 * (context['outside'] - slot['outdoor'])))
-        fit = profile(observations, mode, slot['outdoor'], supply, inlet, now)
-        heating = fit['recovery_per_hz']
-        duty = 1.
-        if heating is not None:
-            duty = max(.45, 1. - fit['defrost'])
-            electrical_per_hz = .0161 + .000208 * (supply + 1.5 - 45.)
-            output = (heating + electrical_per_hz) * cap * duty
-        else:
-            output = slot['sustained_heat_kw'] * cap / context['actual_max_hz']
+        fit = profile(observations, mode, slot['outdoor'], supply, inlet, now, cap,
+                      model.get('frequency_reference_hz'))
+        capacity = planning_capacity(context['capacity_samples'], slot['outdoor'], supply, flow, cap,
+                                     model.get('active_compressor_heat_kw', ACTIVE_COMPRESSOR_HEAT_KW), mode)
+        source_name = capacity['source']
+        output = capacity['heat_kw']
+        minutes = capacity['defrost_minutes_per_hour']
+        if (minutes is None and mode == context['active_mode']
+                and abs(cap - context['actual_max_hz']) < .01):
+            output = slot['sustained_heat_kw']
+            source_name = slot['capacity_source']
+            minutes = slot.get('defrost_minutes_per_hour')
+        duty = 1. if minutes is None else 1. - minutes / 60.
+        if minutes is None and fit['weight']:
+            weight = fit['weight']
+            active = fit['recovery_per_hz'] * cap + compressor_kw(cap, supply + 1.5)
+            availability = 1. - fit['defrost']
+            output = (1. - weight) * output + weight * active * availability
+            duty = (1. - weight) * duty + weight * availability
+            source_name = 'Observed ventilation performance'
         row = {**slot, 'ventilation_mode': mode, 'ventilation_airflow_m3h': flow,
                'ventilation_fan_kw': .025 + max(0., fan_max_kw - .025) * (percent / 100.)**3,
                'ventilation_loss_delta': AIR_HEAT * (flow - reference_flow),
                'ventilation_inlet_offset': inlet_offset, 'ventilation_max_hz': cap,
                'ventilation_duty': duty, 'sustained_heat_kw': max(.1, output),
-               'capacity_source': 'Observed ventilation performance' if heating is not None else slot['capacity_source']}
+               'defrost_minutes_per_hour': minutes, 'capacity_source': source_name}
         if fit['dhw_per_hz'] is not None:
             electrical_per_hz = .0161 + .000208 * (model.get('dhw_supply_c', 55.) - 45.)
             row['ventilation_dhw_heat_kw'] = (fit['dhw_per_hz'] + electrical_per_hz) * model['frequency_reference_hz']

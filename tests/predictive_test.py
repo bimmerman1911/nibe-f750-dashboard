@@ -322,7 +322,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
             state='20', attributes={'unit_of_measurement': '°C'},
             last_reported=datetime.fromtimestamp(BASE, timezone.utc))
         fan = load('ventilation')
-        normal_runs = [fan.Run(BASE - 600. * i, 0, 0., 35., 20., 171.9, .034, .024, .15)
+        normal_runs = [fan.Run(BASE - 600. * i, 0, 0., 35., 20., 171.9, .034, .024, .15,
+                               hz=84., limit=84., dhw_hz=84.)
                        for i in range(1, 5)]
         predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
         predictor.ventilation = {'runs': normal_runs, 'active_mode': 0, 'until': 0., 'options': {}}

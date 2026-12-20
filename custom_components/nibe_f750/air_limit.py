@@ -1,9 +1,9 @@
 """One-coefficient, observational evaporator-frequency envelope; no setters."""
 from statistics import median
 from .engine import fresh,number
+from .airflow import BS1, FAN_SPEED, FLOW, PRESETS, airflow, measurement, observed_mode, snapshot_at
 
 FLOOR=-16.5  # Owner-observed starting assumption, not a universal firmware limit.
-FLOW='sensor.vp_reference_air_speed_sensor'
 INLET='sensor.vp_exhaust_air_bt20'
 EVAP='sensor.vp_evaporator_bt16'
 HZ='sensor.vp_current_compressor_frequency'
@@ -11,26 +11,17 @@ IDS=(FLOW,INLET,EVAP,HZ,'sensor.vp_priority','sensor.vp_degree_minutes_2',
      'sensor.vp_supply_line_bt61','sensor.vp_calculated_supply_climate_system_1')
 
 
-def airflow(states,now):
-    state=states.get(FLOW)
-    value=number(state.state) if fresh(state,now) else None
-    if value is None:return None
-    unit=str(state.attributes.get('unit_of_measurement','')).lower().replace(' ','')
-    if unit in ('l/s','lps'):value*=3.6
-    elif unit not in ('m³/h','m3/h'):return None
-    return value
-
-
 def sample(states,now):
     def read(e):
         s=states.get(e);return number(s.state) if fresh(s,now) else None
-    flow,tin,evap,hz,dm,supply,target=(read(e) for e in (FLOW,INLET,EVAP,HZ,IDS[5],IDS[6],IDS[7]))
+    volume = measurement(states, now)
+    if not volume:
+        return None
+    flow = volume['flow']
+    tin,evap,hz,dm,supply,target=(read(e) for e in (INLET,EVAP,HZ,IDS[5],IDS[6],IDS[7]))
     p=states.get('sensor.vp_priority')
-    if not all(fresh(states.get(e),now) for e in IDS):return None
+    if not all(fresh(states.get(e),now) for e in IDS[1:]):return None
     if None in (flow,tin,evap,hz,dm,supply,target):return None
-    unit=states[FLOW].attributes.get('unit_of_measurement','').lower().replace(' ','')
-    if unit in ('l/s','lps'):flow*=3.6
-    elif unit not in ('m³/h','m3/h'):return None
     for e in (INLET,EVAP):
         if states[e].attributes.get('unit_of_measurement') not in ('°C','C'):return None
     if not (50<=flow<=500 and 6<=tin<=40 and -30<=evap<=30 and 20<=hz<=150):return None
@@ -38,16 +29,19 @@ def sample(states,now):
     if any(fresh(states.get(e),now) and any(w in states[e].state.lower() for w in ('defrost','avfrost')) for e in ('sensor.vp_status','sensor.vp_status_compressor')):return None
     hotgas=read('sensor.vp_hot_gas_bt14')
     if hotgas is not None and hotgas>=100:return None
-    timestamp=min(states[e].last_reported.timestamp() for e in (FLOW,INLET,EVAP,HZ))
-    return {'time':now,'reported':timestamp,'flow':flow,'tin':tin,'evap':evap,'hz':hz,
+    timestamp=min(states[e].last_reported.timestamp() for e in (volume['entity'],INLET,EVAP,HZ))
+    return {'mode':volume['mode'],'time':now,'reported':timestamp,'flow':flow,'tin':tin,'evap':evap,'hz':hz,
             'demand':dm<-100 and target-supply>=.5}
 
 
 class AirLimit:
     def __init__(self):
         self.samples=[];self.observations=[];self.sustained=None;self.last_airflow=None;self.revision=0
+        self.flows = {}
+        self.plateaus = {}
     def dump(self):
-        return {'version':1,'observations':self.observations[:],'sustained':self.sustained,'last_airflow':self.last_airflow}
+        return {'version':1,'observations':self.observations[:],'sustained':self.sustained,'last_airflow':self.last_airflow,
+                'flows': list(self.flows.values()), 'plateaus': list(self.plateaus.values())}
     def restore(self,data):
         try:
             if not data:return False
@@ -71,18 +65,55 @@ class AirLimit:
                 history=data['observations']+([sustained] if sustained else [])
                 if history:
                     latest=max(history,key=lambda r:r['time']);cached={'time':latest['time'],'flow':latest['flow']}
-            self.last_airflow=dict(cached) if cached else None
+            flows = {}
+            plateaus = {}
+            for row in [*data.get('flows', []), cached]:
+                if row is not None:
+                    assert isinstance(row, dict) and number(row.get('time')) is not None
+                    assert 0 <= row['time'] and 50 <= row['flow'] <= 500
+                    assert row.get('mode') in (None, *range(len(PRESETS)))
+                    mode = row.get('mode')
+                    if mode not in flows or flows[mode]['time'] < row['time']:
+                        flows[mode] = dict(row)
+            for row in [*data.get('plateaus', []), sustained]:
+                if row is not None:
+                    assert isinstance(row, dict) and number(row.get('time')) is not None
+                    assert 0 <= row['time'] and 50 <= row['flow'] <= 500
+                    assert row.get('mode') in (None, *range(len(PRESETS)))
+                    assert 6 <= row['tin'] <= 40 and 20 <= row['hz'] <= 150
+                    plateaus[row.get('mode')] = dict(row)
+            self.flows, self.plateaus = flows, plateaus
+            self.last_airflow = max(flows.values(), key=lambda row: row['time'], default=None)
             self.observations=[dict(r) for r in data['observations']];self.sustained=sustained
             return True
         except (KeyError,TypeError,ValueError,AssertionError):return False
+    def remember_flow(self, row):
+        mode = row.get('mode')
+        previous = self.flows.get(mode)
+        if previous is None or row['time'] > previous['time']:
+            self.flows[mode] = dict(row)
+            if not self.last_airflow or row['time'] >= self.last_airflow['time']:
+                self.last_airflow = dict(row)
+            self.revision += 1
+
+    def remember_plateau(self, row, now):
+        def better(old):
+            return not old or now - old['time'] > 86400 or row['hz'] > old['hz']
+        mode = row.get('mode')
+        if better(self.plateaus.get(mode)):
+            self.plateaus[mode] = row
+            self.revision += 1
+        if better(self.sustained):
+            self.sustained = row
+
     def update(self,states,now):
-        flow=airflow(states,now)
-        if flow is not None and 50<=flow<=500:
-            stamp=states[FLOW].last_reported.timestamp()
-            if self.last_airflow is None or stamp>self.last_airflow['time']:
-                self.last_airflow={'time':stamp,'flow':flow};self.revision+=1
+        volume = measurement(states, now)
+        if volume and volume['flow'] >= 50:
+            self.remember_flow(volume)
         s=sample(states,now)
         if s is None:self.samples=[];return
+        if self.samples and s['mode'] != self.samples[-1]['mode']:
+            self.samples = []
         if self.samples and s['reported']<=self.samples[-1]['reported']:return
         if self.samples and not 0<s['time']-self.samples[-1]['time']<=180:self.samples=[]
         self.samples.append(s)
@@ -93,32 +124,49 @@ class AirLimit:
         stable=span('hz')<=5 and span('flow')<=min(r['flow'] for r in rows)*.05 and span('tin')<=1.
         if not stable:return
         flow=median(r['flow'] for r in rows);tin=median(r['tin'] for r in rows);hz=median(r['hz'] for r in rows)
-        if all(r['demand'] for r in rows) and (self.sustained is None or now-self.sustained['time']>86400 or hz>self.sustained['hz']):
-            self.sustained={'time':now,'flow':flow,'tin':tin,'hz':hz};self.revision+=1
+        if all(r['demand'] for r in rows):
+            self.remember_plateau({'time':now,'flow':flow,'tin':tin,'hz':hz,'mode':s['mode']}, now)
         # A plateau alone is not proof of evaporator limitation. Demand must
         # remain unsatisfied, and the coil must stay close to the assumed floor.
         limited=all(r['demand'] and abs(r['evap']-FLOOR)<=.75 for r in rows) and span('evap')<=.6
         if limited:
             k=hz/(flow*(tin-FLOOR))
             if 0<k<=.2:
-                self.observations=(self.observations+[{'time':now,'k':k,'flow':flow,'tin':tin,'hz':hz}])[-9:]
+                self.observations=(self.observations+[{'time':now,'mode':s['mode'],'k':k,'flow':flow,'tin':tin,'hz':hz}])[-9:]
                 self.revision+=1
     def estimate(self,states,now,reported,minimum,*,flow_override=None):
         def value(e):
             s=states.get(e);return number(s.state) if fresh(s,now) else None
-        flow=airflow(states,now) if flow_override is None else flow_override
-        tin=value(INLET)
-        flow_source='Live airflow' if flow_override is None else 'Forecast preset airflow'
-        flow_age=0.
-        # A numeric low/zero flow is evidence against the constant-fan assumption.
-        explicit_low=flow is not None and flow<50
-        if flow is None and self.last_airflow and now>=self.last_airflow['time']:
-            flow=self.last_airflow['flow'];flow_source='Last valid airflow';flow_age=now-self.last_airflow['time']
+        tin = value(INLET)
+        if flow_override is None:
+            mode = observed_mode(states, now)
+            volume = measurement(states, now)
+            flow_source = 'Live airflow'
+            if not volume and (mode is not None or FAN_SPEED not in states):
+                cached = self.flows.get(mode)
+                if cached and 0 <= now - cached['time'] <= 7200:
+                    volume, flow_source = cached, 'Last valid airflow'
+        else:
+            mode = next((i for i, (_, flow) in enumerate(PRESETS) if flow == flow_override), None)
+            volume = None
+        if volume is None and (flow_override is not None or mode is not None):
+            flow_source = 'Forecast preset airflow'
+            volume = {'flow': flow_override if flow_override is not None else PRESETS[mode][1],
+                      'unit': 'm³/h', 'calibration': 'Preset curve'}
+        flow = volume['flow'] if volume else None
+        flow_age = max(0., now - volume['time']) if volume and 'time' in volume else None
+        explicit_low = flow is not None and flow < 50
         if states.get(INLET) and states[INLET].attributes.get('unit_of_measurement') not in ('°C','C'):tin=None
         recent=[r for r in self.observations if 0<=now-r['time']<=14*86400]
         usable=flow is not None and tin is not None and 50<=flow<=500 and 6<=tin<=40
         k=median(r['k'] for r in recent) if recent else None
-        sustained = self.sustained
+        known_mode = mode is not None or FAN_SPEED not in states
+        sustained = self.plateaus.get(mode) if known_mode else None
+        if not sustained or not 0 <= now - sustained['time'] <= 14*86400:
+            # A different preset can provide a conservative bound only when
+            # we have an airflow for scaling it to this operating point.
+            same_mode = known_mode and self.sustained and self.sustained.get('mode') == mode
+            sustained = self.sustained if flow is not None or same_mode else None
         sustained_age = now - sustained['time'] if sustained else None
         sustained_cap = None
         # Keep the observed speed as evidence of achievable operation. Derate
@@ -143,13 +191,26 @@ class AirLimit:
                 'observations':len(recent),'floor_assumption_c':FLOOR,'floor_margin_c':.5,
                 'frequency_margin':.95,'airflow_m3h':flow,'inlet_c':tin,
                 'airflow_source':flow_source if flow is not None else 'Unavailable','airflow_age_seconds':flow_age if flow is not None else None,
+                'airflow_mode': mode, 'airflow_entity': (volume or {}).get('entity'),
+                'airflow_unit': (volume or {}).get('unit'), 'airflow_calibration': (volume or {}).get('calibration'),
                 'reported_max_hz':reported,'effective_max_hz':max(0.,cap) if cap is not None else None}
+
+    def operating_limit(self, states, now, reported, hz):
+        """Bound the observed load by a ceiling achievable at this airflow."""
+        if reported is None or not 20 <= reported <= 150:
+            return None
+        estimate = self.estimate(states, now, reported, 20.)
+        cap = estimate['effective_max_hz']
+        if cap is None or cap < 20 or estimate['airflow_source'] != 'Live airflow':
+            return reported
+        # A sustained observation can lag a rising compressor. Never turn
+        # operation above yesterday's plateau into more than 100% load.
+        return min(reported, max(hz, cap))
 
 
 def replay(recorded,start,end):
     """Use recorded changes only while a recent event establishes coverage."""
     from datetime import datetime,timezone
-    from types import SimpleNamespace
     learner=AirLimit();events=[]
     for entity,rows in recorded.items():
         for s in rows:events.append((max(start,s.last_updated.timestamp()),entity,s))
@@ -158,7 +219,7 @@ def replay(recorded,start,end):
         while i<len(events) and events[i][0]<=cursor:
             stamp,e,s=events[i];current[e]=s;last=stamp;i+=1
         if last is not None and cursor-last<=180:
-            snapshot={e:SimpleNamespace(state=s.state,attributes=s.attributes,last_reported=datetime.fromtimestamp(cursor,timezone.utc)) for e,s in current.items()}
+            snapshot=snapshot_at(current,datetime.fromtimestamp(cursor,timezone.utc))
             learner.update(snapshot,cursor)
         else:learner.samples=[]
     return learner.dump()
@@ -169,7 +230,7 @@ async def backfill(hass,now):
     from functools import partial
     from homeassistant.components.recorder import get_instance
     from homeassistant.components.recorder.history import get_significant_states
-    entities=list(IDS)+['sensor.vp_status','sensor.vp_status_compressor','sensor.vp_hot_gas_bt14']
+    entities=list(IDS)+[FAN_SPEED,BS1,'sensor.vp_status','sensor.vp_status_compressor','sensor.vp_hot_gas_bt14']
     start=now-48*3600
     recorded=await get_instance(hass).async_add_executor_job(partial(get_significant_states,hass,
         datetime.fromtimestamp(start,timezone.utc),datetime.fromtimestamp(now,timezone.utc),

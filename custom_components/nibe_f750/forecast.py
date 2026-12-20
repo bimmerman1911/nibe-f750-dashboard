@@ -21,7 +21,7 @@ from .dhw_plan import plan as plan_dhw
 from .market import Market
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
-from .air_limit import airflow
+from .airflow import airflow, observed_mode
 from .local_weather import anchor_smhi, correct_outdoor
 from .ventilation import (INLET, PRESETS, apply_coasting, plan_slots as ventilation_slots,
                           preset_performance, read_number)
@@ -204,11 +204,12 @@ class Predictor:
                 loss_delta = AIR_HEAT * (planning_flow - reference_flow)
                 building['planning_airflow_m3h'] = planning_flow
                 building['effective_heat_loss_kw_per_k'] = max(.001, building['heat_loss_kw_per_k'] + loss_delta)
+            current_fan = observed_mode(states, now)
             def prepare_capacity(rows, volume, frequency):
                 for slot in rows:
                     temperature_change = measured - slot['outdoor'] if measured is not None else 0.
                     supply = max(24., min(55., (current_supply or 35.) + .8 * temperature_change))
-                    estimate = planning_capacity(samples, slot['outdoor'], supply, volume, frequency, active_kw)
+                    estimate = planning_capacity(samples, slot['outdoor'], supply, volume, frequency, active_kw, current_fan)
                     slot['sustained_heat_kw'] = estimate['heat_kw']
                     slot['defrost_minutes_per_hour'] = estimate['defrost_minutes_per_hour']
                     slot['capacity_source'] = estimate['source']
@@ -362,7 +363,8 @@ class Predictor:
                     tables = {}
                     for volume in sorted(flows):
                         budget.check_cancelled()
-                        table = performance.table(volume, inlet)
+                        ceiling = preset_limit(None, volume) if context else max_hz
+                        table = performance.table(volume, inlet, ceiling or max_hz)
                         if table:
                             tables[volume] = table
                     model['_space_heat_tables'] = tables
