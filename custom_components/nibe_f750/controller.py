@@ -10,6 +10,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 from .adaptive import ThermalLearner
+from .room_validation import RoomValidation
 from .building import BuildingModel, backfill as backfill_building, reading as building_reading
 from .offset import OffsetLearner
 from .accounting import Accounting
@@ -76,6 +77,7 @@ class Controller:
                         if predictor and hasattr(hass, 'async_create_background_task') else None)
         self.forecast = {}
         self.prediction_log = []
+        self.room_checks = RoomValidation()
         self.last_prediction = None
         self.decision_log = []
         options = getattr(predictor, 'options', {})
@@ -113,6 +115,7 @@ class Controller:
         if self.predictor:
             history = await self.forecast_store.async_load() or {}
             self.prediction_log = history.get('records', [])[-192:]
+            self.room_checks.restore(history.get('room_checks', []))
             self.decision_log = history.get('decisions', [])[-512:]
             try:
                 self.replays.restore(await self.replay_store.async_load())
@@ -218,9 +221,25 @@ class Controller:
         await self.learning_store.async_save({**self.learner.dump(), 'building': self.building.dump(),
                                               'ventilation': self.ventilation.dump()})
 
+    def _house_parameters(self, now):
+        fit = self.building.heat_balance
+        model = {**self.learner.parameters(), **fit.parameters()}
+        # Match the inventory to the validated lag even during warm-up.
+        bank = next(b for b in self.learner.banks if b['lag'] == fit.heating_lag_hours)
+        model['initial_heat_kw'] = bank['heat']
+        validated = self.room_checks.summary(now, fit.parameters())
+        model['room_recovery_margin_c'] = validated['recovery_margin_c']
+        return model
+
     def learning_diagnostics(self):
         diagnostics = self.learner.diagnostics()
-        diagnostics['model'].update(self.building.heat_balance.parameters())
+        diagnostics['model'] = self._house_parameters(self.clock())
+        diagnostics['bank_training_error_c'] = diagnostics.pop('response_error_c')
+        diagnostics['night_validation'] = self.building.heat_balance.validation
+        hourly = self.room_checks.summary(self.clock(), self.building.heat_balance.parameters())['horizons']['1h']
+        count = sum(row['reports'] for row in hourly.values())
+        diagnostics['response_error_c'] = (round(sum(row['reports'] * (row['mae_c'] or 0.) for row in hourly.values())
+                                                  / count, 4) if count else None)
         return diagnostics
 
     async def async_backfill_ventilation(self):
@@ -246,7 +265,7 @@ class Controller:
     async def async_backfill_accounting(self, cutoff, daily_only=False):
         try:
             from .history import backfill
-            model = {**self.learner.prior, **self.learner.parameters(), **self.building.heat_balance.parameters()}
+            model = {**self.learner.prior, **self._house_parameters(self.clock())}
             zone = str(self.accounting.zone)
             restored = await backfill(self.hass, cutoff, zone, model, now=self.clock(), daily_only=daily_only)
             today = restored
@@ -382,6 +401,8 @@ class Controller:
             self.building.history_checked = True
             self.ventilation = VentilationHistory()
             self.ventilation.history_checked = True
+            self.room_checks = RoomValidation()
+            await self._save_predictions()
             await self._save_learning()
             self.saved_learning_revision = 0
             self.offset_learner = OffsetLearner()
@@ -421,7 +442,7 @@ class Controller:
         async with self.lock:
             await self.store.async_save(dict(self.data))
             await self.accounting_store.async_save(self.accounting.dump())
-            if self.replays.plans:
+            if self.replays.plans or self.room_checks.records:
                 await self._save_predictions()
 
     async def async_tick(self, _now=None):
@@ -436,14 +457,21 @@ class Controller:
                 self.status = 'Controller error'
                 _LOGGER.exception('NIBE controller cycle failed; no immediate retry')
             finally:
+                active = (self.data['enabled'] and self.status == 'Running'
+                          and self.control.get('mode') == 'Adaptive')
+                if active and self.data['space_heating_enabled']:
+                    try:
+                        self.room_checks.capture(self.forecast)
+                    except (KeyError, TypeError, ValueError):
+                        _LOGGER.warning('Could not retain indoor forecast', exc_info=True)
                 if self.forecast.get('plan_id'):
                     try:
                         await self._save_replay()
                     except Exception:
                         _LOGGER.exception('Could not save local plan evidence')
+                if self.room_checks.dirty:
+                    await self._save_predictions()
                 if self.journal:
-                    active = (self.data['enabled'] and self.status == 'Running'
-                              and self.control.get('mode') == 'Adaptive')
                     self.journal.capture(self.forecast, active, self.inline_heat_allowed)
                 self.notify()
 
@@ -466,7 +494,9 @@ class Controller:
 
     async def _save_predictions(self):
         try:
-            await self.forecast_store.async_save({'records':self.prediction_log, 'decisions':self.decision_log})
+            await self.forecast_store.async_save({'records':self.prediction_log, 'decisions':self.decision_log,
+                                                  'room_checks': self.room_checks.records})
+            self.room_checks.dirty = False
         except Exception:
             _LOGGER.exception('Could not save adaptive decision history')
 
@@ -528,6 +558,7 @@ class Controller:
                 'unit': states[e].attributes.get('unit_of_measurement') if e in states else None,
                 'reported_at': states[e].last_reported.isoformat() if e in states else None} for e in TELEMETRY}
             self.last_sample = now
+        measured_heat = None
         try:
             temporary_before = self.learner.temporary_heat.active
             air_limit = self.offset_learner.air_limit
@@ -555,11 +586,16 @@ class Controller:
                 self.saved_learning_revision = self.learner.revision
         except Exception:
             _LOGGER.exception('Adaptive learning update failed; retaining the last working model')
+        try:
+            self.room_checks.observe(states, now, measured_heat, any(self.learner.temporary_heat.active),
+                                     heating and self.data['enabled'])
+        except (KeyError, IndexError, TypeError, ValueError):
+            _LOGGER.warning('Could not check earlier indoor forecasts', exc_info=True)
         await self._observe_morning_completion(states,now)
         day_reference = None
         learned = building = None
         try:
-            learned = self.learner.parameters()
+            learned = self._house_parameters(now)
             building = self.building.estimate(now)
             stored = building.get('stored_heat_kw')
             self.accounting.daily_reference.observe(
@@ -618,7 +654,7 @@ class Controller:
                 _LOGGER.exception('NIBE forecast evaluation failed')
         try:
             self.accounting.observe(states,now,
-                {**self.learner.prior, **self.learner.parameters(), **self.building.heat_balance.parameters()}, self.forecast)
+                {**self.learner.prior, **self._house_parameters(now)}, self.forecast)
             self._recover_daily_usage(now)
             if now-self.last_accounting_save>=300:
                 self.costs=self.accounting.view(now)

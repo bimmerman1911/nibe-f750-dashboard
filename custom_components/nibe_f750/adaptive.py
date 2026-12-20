@@ -294,6 +294,7 @@ class ThermalLearner:
             return False
         if self.window is None:
             self.window = {'start':previous['room'], 'rooms':previous['rooms'], 'hours':0., 'heat_energy':0.,
+                           'start_reports':previous['room_reports'],
                            'shunt':previous['shunt'], 'space_sample':previous['space_sample'],
                            'heat_min':previous['heat'],'heat_max':previous['heat'],
                            'features':[[0.,0.,0.] for _ in self.banks]}
@@ -329,6 +330,11 @@ class ThermalLearner:
             self.window = None
             return False
         if self.window['hours'] < .5-1e-6:
+            return False
+        if any(end <= max(start, self.last_learning_at or 0.) for start, end in
+               zip(self.window['start_reports'], current['room_reports'])):
+            self.window = None
+            self.rejected += 1
             return False
         y = current['room']-self.window['start']
         if abs(y) <= 1.5:

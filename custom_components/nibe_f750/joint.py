@@ -423,7 +423,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     for key,default,lo,hi in (('internal_gain_kw',0,-10,20),('heating_lag_hours',1,0,12),
                             ('initial_heat_kw',0,0,30),('auxiliary_limit_kw',0,0,10),
                             ('dhw_fraction',.75,.05,1),('dhw_start_c',m['tank_target_c'],10,80),
-                            ('dhw_supply_c',55,10,100),('response_uncertainty_c',.2,0,5)):
+                            ('dhw_supply_c',55,10,100),('response_uncertainty_c',.2,0,5),
+                            ('room_recovery_margin_c',0.,0,.25)):
         m.setdefault(key,default);numeric(key,lo,hi)
     sample=inputs(states,now,m['compressor_heat_kw'])
     if sample is None:
@@ -479,7 +480,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     if 'heat_loss_kw_per_k' in building:
         for key in ('heat_loss_kw_per_k', 'thermal_capacity_kwh_per_k', 'internal_gain_kw'):
             m[key] = building[key]
-        m['heating_lag_hours'] = 1.
+        m['heating_lag_hours'] = building.get('heating_lag_hours', m['heating_lag_hours'])
     # Keep the native speed and supply simulation on its learned scale.
     # Apply observed sustained capacity to the heat reaching the rooms.
     def native_capacity(chunk):
@@ -530,8 +531,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     uncertainty=min(.25,max(.05,m['response_uncertainty_c']*.5,balance_uncertainty*.5),max(0,(m['room_max_c']-m['room_min_c'])/4))
     # Score the optional inline replay at its own floor while modelling the
     # compressor controls with their usual room bounds.
-    recovery_room_min = m['inline_room_min_c'] if assess_inline_comfort else m['room_min_c']
-    comfort_floor = recovery_room_min if assess_inline_comfort else recovery_room_min + uncertainty
+    margin = (0. if assess_inline_comfort or native_reference else
+              min(m['room_recovery_margin_c'], (m['room_max_c'] - m['room_min_c']) / 4))
+    recovery_room_min = m['inline_room_min_c'] if assess_inline_comfort else m['room_min_c'] + margin
+    comfort_floor = recovery_room_min if assess_inline_comfort else m['room_min_c'] + max(uncertainty, margin)
     room_response=m.get('room_response',{})
     shunt = shunt_evidence(states, now)
     rates=[room_response.get(k,0.) for k in ('coasting_rate','heating_rate')]
@@ -1034,6 +1037,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     # Delivered heat minus the change stored in the building is the net loss
     # after gains. This includes varying outdoor temperature and airflow.
     heat_balance = {'hours': (end - now) / 3600, 'comfort_floor_c': comfort_floor, 'coldest_room_c': best.coldest_room_c,
+                    'recovery_margin_c': margin, 'recovery_floor_c': recovery_room_min,
                     'end_room_c': cold_room(best), 'deficit_degree_hours': best.cold_deficit_degree_hours,
                     'delivered_kwh': best.delivered_kwh,
                     'net_heat_loss_kwh': best.delivered_kwh - (best.room - room) * m['thermal_capacity_kwh_per_k']}

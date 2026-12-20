@@ -16,6 +16,10 @@ async def async_get_config_entry_diagnostics(hass, entry):
             'ventilation_history':controller.ventilation.dump(),
             'offset_response':controller.offset_learner.dump(),
             'pump_response_validation':summary(controller.prediction_log),
+            'indoor_forecast_validation':controller.room_checks.summary(
+                controller.clock(), controller.building.heat_balance.parameters()),
+            'indoor_forecast_all_models':controller.room_checks.summary(controller.clock()),
+            'indoor_forecast_checks':controller.room_checks.records,
             'calibrated_response':controller.forecast.get('offset_response', {}),
             'targets':controller.targets, 'write_timestamps':{
                 k:controller.data[k] for k in ('last_cycle','last_attempt')},

@@ -197,6 +197,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         key = controller.forecast['plan_id']
         self.assertFalse(hass.calls)
         self.assertEqual(controller.prediction_log[-1]['plan_id'], key)
+        self.assertEqual(controller.room_checks.records[-1]['plan_id'], key)
+        self.assertIn('1', Store.other['nibe_f750.predictions']['room_checks'][-1]['targets'])
         self.assertEqual(len(Store.other['nibe_f750.replays']['plans']), 1)
         self.assertNotIn('payload', json.dumps(controller.forecast))
         initial = evidence.unpack(predictor.replay_entry)
@@ -217,6 +219,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         hass.data = {runtime.DOMAIN: {'test': controller}}
         diagnostics = load('diagnostics')
         result = await diagnostics.async_get_config_entry_diagnostics(hass, SimpleNamespace(entry_id='test'))
+        self.assertIn('indoor_forecast_validation', result)
+        self.assertEqual(result['indoor_forecast_checks'][-1]['plan_id'], key)
         exported = json.loads(json.dumps(result['decision_replays']))
         events = exported['outcomes'][key]
         self.assertEqual(events['decisions'][0]['decision']['blocked'], 'Locked command interval')

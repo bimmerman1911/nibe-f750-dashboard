@@ -23,6 +23,20 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Checking the indoor forecast — v0.54.9
+
+Smart Control retains the first active heating plan in each quarter hour and checks what it predicted for upstairs and downstairs **1, 4 and 12 hours ahead**. Each check needs a room report within five minutes of its target. A later plan cannot replace the original prediction. The controller keeps up to 192 checks locally across restarts.
+
+Download the integration diagnostics to see `indoor_forecast_validation` for the current house parameters and `indoor_forecast_all_models` for the recent history. Positive bias means the plan predicted a warmer room than observed. MAE is the average size of the error in either direction. A missing score means there are no qualifying reports yet. Each room report counts once per horizon.
+
+The breakdown flags weather differences, unexpected warmth, changed commands, pump output differences and incomplete data. Flags can overlap. They indicate possible explanations. For example, an average BT1 forecast miss of 1.5°C flags weather. A mean difference of 0.35 kW in estimated heat output with matching controls flags pump response. Individual checks include the plan ID and the original predictions.
+
+If the house repeatedly ends up colder than predicted, Smart Control can start compressor recovery up to **0.25°C** above the usual minimum, capped at a quarter of the comfort range. For each room and horizon, the controller averages errors within each hour. After at least four distinct hours of evidence, it calculates the 75th percentile of those hourly averages. The largest positive result sets the margin. Changed controls, unexpected warmth and incomplete evidence are excluded from this adjustment. The inline-heater minimum stays separate.
+
+The overnight heat balance uses at least six earlier nights for fitting and two later nights for checking. It applies the limits on changes to heat loss and thermal mass and estimates background gains before scoring. When heat storage history supports it, the model also compares heating delays of 0, 0.5, 1, 2 and 4 hours. A candidate must improve the later temperature predictions without increasing the worst overestimate of how warm the colder room will be. See `learning.night_validation` for the reason, the comparison and the score of the model actually used. Ventilation losses remain separate from the reference heat-loss coefficient.
+
+**Update in Marketplace and restart Home Assistant.** Existing parameters are retained. The old validation score is retired. The controller checks available Recorder history and collects new forward predictions automatically. No new settings or helpers are needed.
+
 ## Heating output and COP by fan speed — v0.54.8
 
 The building, ventilation and compressor models now use the same airflow checks. With a known fan preset, Smart Control prefers live BS1 and can use a unit-bearing reference if BS1 is missing. A unitless BS1 value must agree with the installation’s empirical preset curve. A fan change or a gap in measured heat breaks the learning window. The forecast can use up to two hours of cached airflow from the same preset, then the preset curve. Neither fallback trains the model. The diagram keeps its last-known reading.
@@ -131,7 +145,7 @@ Recent usable Recorder history is imported automatically. Diagnostics include mo
 
 The building HLC is saved and expressed at a reference airflow of **150 m³/h**. The forecast adds **0.34 W/K per m³/h** of airflow above that reference and subtracts the same amount below it. The measured airflow affects the heat budget even when automatic ventilation control is off. Changes in airflow are also accounted for in the historical heat balance before it can change the stored coefficient.
 
-HLC learning uses complete 6–12 hour night balances with estimated delivered heat, indoor–outdoor temperature difference and room temperature change. Updating HLC requires at least eight nights with airflow data, a range of temperature differences and a successful check on two nights held out of fitting. An accepted update changes the coefficient by at most **5 W/K or 5% per new night**, whichever is smaller. Background heat gains adapt separately from recent night balances.
+HLC learning uses complete 6–12 hour night balances with estimated delivered heat, indoor–outdoor temperature difference and room temperature change. Updating HLC requires at least eight nights with airflow data, a range of temperature differences and a successful check on two later nights held out of fitting. An accepted update changes the coefficient by at most **5 W/K or 5%**, whichever is smaller. Only the earlier training nights contribute to the estimate of background heat gains.
 
 The upgrade uses the configured starting HLC and reuses the saved night and defrost history. It fills in airflow from Recorder where that history is available. Diagnostics show the reference coefficient, effective coefficient at the measured airflow, and evidence for the last accepted update.
 
