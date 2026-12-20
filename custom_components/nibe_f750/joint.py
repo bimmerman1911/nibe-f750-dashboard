@@ -18,6 +18,7 @@ from .native import (response_step, emitter_estimate, attainable_supply, primary
 from .adaptive import filtered_heat, sharing_response, shunt_evidence
 from .predictive import DEFAULTS, MARKET_HORIZON_SECONDS, thermal_step
 from .dhw import policy, charge, next_deadline
+from .defrost import overlap
 from .timing import improve as improve_timing
 from .work import ReservedBudget, has_time, seconds_left
 from .coordination import (COMMAND_SECONDS, COMMIT_SECONDS, COMPRESSOR_ONLY_DM_FLOOR,
@@ -101,6 +102,7 @@ class State:
     cold_deficit_degree_hours: float=0.
     delivered_kwh: float=0.
     dispatch_error: float=0.
+    frost_cycle: bool=False
 
 
 def plan(slots, states, now, model=None, response=None, min_hz=20., max_hz=84.,
@@ -426,7 +428,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             ('dhw_supply_c',55,10,100),('response_uncertainty_c',.2,0,5),
                             ('room_recovery_margin_c',0.,0,.25)):
         m.setdefault(key,default);numeric(key,lo,hi)
-    sample=inputs(states,now,m['compressor_heat_kw'])
+    frost = m.get('defrost')
+    sample=inputs(states,now,m['compressor_heat_kw'], planning=bool(frost and frost['active']))
     if sample is None:
         raise ValueError('Fresh degree minutes, supply and compressor readings are required for joint planning')
     if not slots or slots[0]['start']>now+1 or slots[-1]['end']<=now:
@@ -558,7 +561,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     first=State(room,water,sample['supply'],sample['heat'],stored_heat,
                 sample['dm'],sample['compressor_on'],sample['mode']=='Hot water' and sample['compressor_on'],
                 m.get('dhw_morning_pending',False),sample['offset'],native_mode.state,
-                temporary_warmth=initial_warmth)
+                temporary_warmth=initial_warmth, frost_cycle=bool(frost and frost['weight']))
     if m.get('dhw_morning_completed'):
         first.completed_day=datetime.fromtimestamp(now,zone).date().isoformat()
     first.offset_direction=m.get('c1_direction',0.);first.offset_changed=m.get('c1_changed',0.)
@@ -615,8 +618,12 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             dhw_model = ({**m, 'dhw_fraction': min(m['dhw_fraction'], hz_limit / reference_hz),
                           'dhw_heat_kw': chunk.get('ventilation_dhw_heat_kw', m['dhw_heat_kw'])}
                          if 'ventilation_max_hz' in chunk else m)
+            thaw = None
+            if first.frost_cycle and chunk['start'] < frost['end'] + 1800:
+                thaw = [overlap(frost, chunk['start'] + i*h*3600, chunk['start'] + (i+1)*h*3600)
+                        for i in range(n)]
             simulated_chunks.append((chunk, dt, h, warmth, heat_ratio(chunk), hz_limit,
-                                     native_capacity(chunk), dhw_model, efficiency_table(chunk)))
+                                     native_capacity(chunk), dhw_model, efficiency_table(chunk), thaw))
         first_ratio = simulated_chunks[0][4]
         first_hz = simulated_chunks[0][5]
         first_cap = simulated_chunks[0][6]
@@ -815,8 +822,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     delivered_energy = previous.delivered_kwh
                     dispatch_error = previous.dispatch_error
                     supply_stop = None
-                    for chunk, dt, h, warmth, thermal_ratio, hz_limit, chunk_cap, dhw_model, efficiency in simulated_chunks:
+                    frost_cycle = previous.frost_cycle
+                    for chunk, dt, h, warmth, thermal_ratio, hz_limit, chunk_cap, dhw_model, efficiency, thaw in simulated_chunks:
                         energy=extra_energy=0.;water_minutes=0.;activity=[]
+                        blocked_minutes = clear_minutes = 0.
                         space_heat = space_electric = learned_minutes = heating_minutes = high_minutes = 0.
                         allowed_aux = aux_limit if chunk.get('inline_allowed', True) else 0.
                         fan_kw = chunk.get('ventilation_fan_kw', 0.)
@@ -826,8 +835,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                         for k, extra_warmth in enumerate(warmth):
                             draw=profile[chunk['local_hour']]
                             observed_aux=min(allowed_aux,sample['inline']) if sample['mode']=='Hot water' else 0.
-                            qw,fraction,water_aux,charging=charge(w,mode!='Economy',charging,h,dhw_model,observed_aux,draw)
-                            dhw=fraction>0
+                            blocked, clear = thaw[k] if thaw and frost_cycle else (0., 0.)
+                            qw,fraction,water_aux,charging=charge(w,mode!='Economy',charging,h,dhw_model,observed_aux,draw,
+                                                                 blocked=blocked)
+                            dhw=fraction>0 or (charging and blocked > 0.)
                             if dm>=0:running=False
                             elif dm<=response.get('start_dm',-60):running=True
                             if running and not dhw and supply - required > max_supply_diff:
@@ -843,7 +854,14 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                   if running or dhw else 0.)
                             compressor=0. if dhw or not running else max(chunk_cap*min_hz/hz_limit,min(chunk_cap,heat))
                             extra=0. if dhw or dm>response.get('aux_dm',-700) else min(allowed_aux,max(0,heat-chunk_cap))
-                            q=compressor+extra
+                            if frost_cycle and (not thaw or (not running and not dhw and not frost['active']
+                                    and chunk['start']+k*h*3600 <= frost['start'])):
+                                # A candidate that ends the run cannot claim a later freshly thawed coil.
+                                frost_cycle = False
+                                blocked = clear = 0.
+                            blocked_minutes += h*60*blocked
+                            clear_minutes += h*60*clear
+                            q=compressor*(1.-blocked)+extra
                             next_dm = primary_degree_minutes_step(dm, supply, required, h)
                             if allowed_aux <= 0.:
                                 # A deficit observed below the compressor-only
@@ -860,13 +878,14 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             production=0.
                             if compressor > 0.:
                                 production, power, support = space_heating_estimate(
-                                    hz, bt12, compressor*thermal_ratio, chunk, efficiency)
-                                learned_minutes += h*60*support
+                                    hz, bt12, compressor*thermal_ratio, chunk, efficiency, blocked, clear)
+                                hz *= 1.-blocked
+                                learned_minutes += h*60*support*(1.-blocked)
                                 production *= space_heat_derate
                                 space_heat += production*h
                                 space_electric += power*h
-                                heating_minutes += h*60
-                                high_minutes += h*60*(hz >= .85*hz_limit)
+                                heating_minutes += h*60*(1.-blocked)
+                                high_minutes += h*60*(1.-blocked)*(compressor >= .85*chunk_cap)
                             stored,delivered=filtered_heat(stored,production+extra,h,m.get('heating_lag_hours',1.))
                             r,w=thermal_step(r,w,chunk['outdoor'],h,delivered,qw,m,draw,vent_delta,inlet_offset)
                             energy+=(power+extra+water_aux)*h;extra_energy+=(extra+water_aux)*h
@@ -931,6 +950,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             'compressor_kw':(energy-extra_energy)/dt,'inline_kw':extra_energy/dt,
                             'hz':hz,'degree_minutes':dm,'required_supply':required,
                             'supply':supply})
+                        if blocked_minutes or clear_minutes:
+                            pieces[-1].update(defrost_minutes=blocked_minutes,
+                                              defrost_share=blocked_minutes/(dt*60),
+                                              clear_share=clear_minutes/(dt*60))
                         if chunk['end'] == midnight:
                             pieces[-1]['reserve'] = {'building_c': r, 'tank_c': w,
                                                      'in_transit_kwh': stored * m['heating_lag_hours']}
@@ -957,7 +980,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                         temporary_warmth=extra_warmth, worst_deficit=worst, end_deficit=end_deficit,
                         last_deficit_hours=last_deficit,coldest_room_c=coldest_room,
                         cold_deficit_degree_hours=cold_deficit,delivered_kwh=delivered_energy,
-                        dispatch_error=dispatch_error))
+                        dispatch_error=dispatch_error, frost_cycle=frost_cycle))
         if not candidates:
             raise ValueError('No bounded joint plan found')
         if native_reference:
@@ -971,7 +994,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         diverse={}
         for n in candidates:
             key=(round(n.room*10),round(n.water*2),round(n.dm/150),round(n.supply/3),round(n.stored),round(n.heat),n.mode,n.running,n.charging,n.pending,n.offset,round(n.room_delta*20),n.offset_direction,n.offset_changed)
-            diverse.setdefault(key,n)
+            diverse.setdefault((key,n.frost_cycle),n)
         pool=list(diverse.values())
         # Preserve storage and degree-minute frontiers. Running/charging state
         # and pending commands are not interchangeable physical trajectories.
@@ -1019,6 +1042,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
             'activity':[{'start':a.start,'end':a.end,'action':a.action,'inline_kw':a.inline_kw}
                         for q in matches for a in q['activity']],
             'action':'dhw' if any(q['action']=='dhw' for q in matches) else 'heat' if any(q['action']=='heat' for q in matches) else 'off'})
+        if first.frost_cycle and s['start'] < frost['end']:
+            output[-1]['defrost_minutes'] = sum(q.get('defrost_minutes', 0.) for q in matches)
         if 'reserve' in last:
             output[-1]['reserve'] = last['reserve']
     space = {key:sum(q[key] for q in output) for key in efficiency_keys}

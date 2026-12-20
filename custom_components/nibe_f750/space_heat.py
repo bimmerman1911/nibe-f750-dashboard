@@ -204,7 +204,7 @@ class Table:
                 support + (1.-support) * steady_weight)
 
 
-def space_heating_estimate(hz, bt12, sustained_heat_kw, slot, table):
+def space_heating_estimate(hz, bt12, sustained_heat_kw, slot, table, blocked=0., clear=0.):
     """Share the same speed, temperature and defrost basis in both planners."""
     minutes = slot.get('defrost_minutes_per_hour')
     availability = (max(.3, 1. - minutes / 60.) if minutes is not None else None)
@@ -212,5 +212,26 @@ def space_heating_estimate(hz, bt12, sustained_heat_kw, slot, table):
         availability = slot['ventilation_duty']
     duty = availability if availability is not None else slot.get('ventilation_duty', 1.)
     if table is not None:
-        return table.estimate(hz, bt12, sustained_heat_kw, duty, availability)
-    return sustained_heat_kw, compressor_kw(hz, bt12) * duty, 0.
+        heat, power, support = table.estimate(hz, bt12, sustained_heat_kw, duty, availability)
+    else:
+        heat, power, support = sustained_heat_kw, compressor_kw(hz, bt12) * duty, 0.
+    if blocked or clear:
+        # Replace the sustained estimate in the explicitly resolved fraction:
+        # zero in defrost, active output immediately afterwards. The rest
+        # keeps the original measured cycle (including its usual downtime).
+        average = max(0., 1. - blocked - clear)
+        if clear:
+            rated = compressor_kw(hz, bt12)
+            heat_duty = availability if availability is not None else (
+                2./2.4 if slot.get('capacity_source') == 'Provisional sustained output' else duty)
+            # Cycle COP observations already include lost heat AND electricity.
+            # Their power ratio estimates the duty embedded in the blended heat.
+            if support and rated > 0.:
+                heat_duty = min(heat_duty, power / rated)
+            active_heat = heat / max(.8, min(1., heat_duty))
+            heat = average*heat + clear*active_heat
+            power = average*power + clear*rated
+        else:
+            heat *= average
+            power *= average
+    return heat, power, support

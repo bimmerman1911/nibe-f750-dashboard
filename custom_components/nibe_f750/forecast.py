@@ -18,6 +18,7 @@ from .native_curve import DEFAULT_OFFSET
 from .native_supply import calibrate_plant
 from .dhw import TANK_SENSORS, next_deadline, tank_temperature
 from .dhw_plan import plan as plan_dhw
+from .defrost import DefrostHistory, active as defrosting
 from .market import Market
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
@@ -50,6 +51,7 @@ class Predictor:
         self.space_heating_enabled = True
         self.ventilation = None
         self.day_reference = None
+        self.defrost_observation = (None, None)
         self.replay_entry = None
         self.locks = {}
         self.result={'status':'Waiting for forecast','message':'Loading prices and hourly weather.', 'steps':[]}
@@ -90,6 +92,22 @@ class Predictor:
     async def async_update(self, states, now):
         zone = ZoneInfo(getattr(getattr(self.hass, 'config', None), 'time_zone', 'Europe/Stockholm'))
         day_start, day_end = day_bounds(now, zone)
+        # A missing forecast can be intentional (a fan change or a sensor
+        # gap). Only construct a snapshot if no observer handled this tick.
+        observed_at, event = self.defrost_observation
+        if observed_at != now:
+            snapshot = DefrostHistory()
+            snapshot.observe(states, now)
+            event = snapshot.outlook
+        previous = (self.result.get('model') or {}).get('defrost') or {}
+        # A first credible warning or a real start/end should not wait for
+        # the next optimisation quarter. Never move the actuator write gate.
+        if self.last_refresh is not None and self.result.get('steps'):
+            if (bool(previous.get('active')) != bool(event and event['active'])
+                    or (bool(event and event['weight']) != bool(previous.get('weight'))
+                        and now-self.last_refresh >= 120)
+                    or (previous.get('weight') and previous['end'] <= now)):
+                self.last_refresh = None
         if self.last_refresh is not None and day_start <= self.last_refresh and now-self.last_refresh < self.retry_after:
             if now < self.command_not_before or not self._primary_target_drifted(states, now):
                 return self.result
@@ -166,6 +184,8 @@ class Predictor:
             model={**DEFAULTS, **{k:v for k,v in self.options.items() if k in DEFAULTS}, **self.adaptive_model}
             model['room2_target_c'] = self.options.get('room2_target_c', model['room_target_c'])
             model['timezone']=zone.key
+            if event:
+                model['defrost'] = event
             for slot in slots:
                 slot['local_hour']=datetime.fromtimestamp(slot['start'],zone).hour
                 slot['dhw_deadline']=slot['start']<next_deadline(slot['start'],model['timezone'])<=slot['end']
@@ -262,7 +282,7 @@ class Predictor:
                 if not rows:
                     return None
                 ref_states = states if start == now else restore_readings(daily['readings'])
-                initial = inputs(ref_states, start, active_kw)
+                initial = inputs(ref_states, start, active_kw, planning=True)
                 if initial is None:
                     return None
                 normal_flow = PRESETS[0][1] if context else flow
@@ -278,6 +298,9 @@ class Predictor:
                                    'auxiliary_limit_kw': requested_kw if inline_allowed and can_plan_inline else 0.}
                 inventory_source = 'live'
                 if start < now:
+                    # The live coil state cannot be attributed to an independent
+                    # native controller that has been running since midnight.
+                    reference_model.pop('defrost', None)
                     # The present heat inventory belongs to the live plan. Keep
                     # the original day's inventory even when the pump is off.
                     stored = daily.get('stored_heat_kw')
@@ -482,8 +505,7 @@ class Predictor:
                 'outside_c': measured, 'compressor_hz': journal_hz,
                 'available_hz': model['frequency_reference_hz'],
                 'priority': priority.state if fresh(priority, now) else None,
-                'defrosting': any('defrost' in states[e].state.lower() for e in
-                                   ('sensor.vp_status', 'sensor.vp_status_compressor') if fresh(states.get(e), now)),
+                'defrosting': defrosting(states, now),
                 'current_price': next((row['price'] for row in market if row['start'] <= now < row['end']), None),
                 'today_price': today_price,
                 'today_low_price': min(today_rates, default=None),

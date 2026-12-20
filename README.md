@@ -23,6 +23,18 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Defrost prediction — v0.55.0
+
+Smart Control checks each minute whether the F750 is likely to start defrosting **within the next 15 minutes**. It uses `sensor.vp_decrease_from_reference_value` when available. It can also calculate the drop from measured BS1 and reference airflow at a stable fan speed. The model ignores airflow changes for ten minutes after a fan adjustment. It also checks outgoing air (BT21), evaporator temperature (BT16), compressor frequency, run time and whether the pump is heating rooms or water.
+
+The controller learns from completed defrosts and comparable runs without a defrost. A gap in readings or an interrupted run discards an unfinished check. The model can use up to 28 days of local observations. Its initial duration estimate is 10½ minutes, refined using similar completed cycles and the time already spent defrosting.
+
+A probability of at least 60% with airflow evidence or 70% without it lets the planner account for a possible interruption. The planner weights the interruption by its probability and drops it if a candidate would stop the compressor before the expected start. A confirmed defrost takes precedence. The simulation pauses compressor output, continues degree-minute accounting and models the impact on room temperature, tank charging and electricity use. It returns to cycle-average output after the short post-defrost period. Smart Control never triggers a defrost. Replanning leaves the normal myUplink write interval and inline heater controls unchanged.
+
+Download the integration diagnostics and look under `defrost_prediction` for current evidence, estimated timing and results from completed 15-minute checks. A lower `brier_score` means the probabilities were closer to observed outcomes. `forecast_model.defrost` records the estimate used for the last plan. In `forecast_steps`, `defrost_minutes` shows expected compressor downtime in each affected interval, weighted by probability for unconfirmed events.
+
+**Update in Marketplace and restart Home Assistant.** Smart Control automatically checks up to nine days of available Recorder history and continues learning locally. No new helpers or settings are required.
+
 ## Checking the indoor forecast — v0.54.9
 
 Smart Control retains the first active heating plan in each quarter hour and checks what it predicted for upstairs and downstairs **1, 4 and 12 hours ahead**. Each check needs a room report within five minutes of its target. A later plan cannot replace the original prediction. The controller keeps up to 192 checks locally across restarts.

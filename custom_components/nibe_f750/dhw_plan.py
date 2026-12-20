@@ -5,6 +5,7 @@ from math import ceil, isfinite
 from zoneinfo import ZoneInfo
 
 from .coordination import COMMAND_SECONDS
+from .defrost import overlap
 from .dhw import charge, charging_now, next_deadline, policy, tank_step, tank_temperature
 from .engine import DHW, HEATING_OFF_OFFSET, fresh
 from .market import Market, simulation_slots
@@ -25,6 +26,7 @@ class TankState:
     parent: object = None
     command: dict | None = None
     steps: list | None = None
+    frost_cycle: bool = False
 
 
 def plan(slots, states, now, model, command_not_before, budget):
@@ -51,6 +53,8 @@ def plan(slots, states, now, model, command_not_before, budget):
     initial = TankState(water, native.state, charging_now(states, now),
                         model.get('dhw_morning_pending', False),
                         today if model.get('dhw_morning_completed') else None)
+    frost = model.get('defrost')
+    initial.frost_cycle = bool(frost and frost['weight'])
 
     def rank(candidate):
         remaining = max(0., full - candidate.water) * model['tank_capacity_kwh_per_k']
@@ -85,12 +89,17 @@ def plan(slots, states, now, model, command_not_before, budget):
             for mode in modes:
                 node = TankState(previous.water, mode, previous.charging, reserve['dhw_morning_override'],
                                  previous.completed, previous.cost, previous.deficit, previous.morning_shortfall,
-                                 previous.switches + int(mode != previous.mode), previous, steps=[])
+                                 previous.switches + int(mode != previous.mode), previous, steps=[],
+                                 frost_cycle=previous.frost_cycle)
                 for row, start, until in slices:
                     elapsed = (until - start) / 3600.
                     draw = profile[datetime.fromtimestamp(start, zone).hour]
+                    blocked = overlap(frost, start, until)[0] if node.frost_cycle else 0.
                     heat, fraction, _, node.charging = charge(node.water, mode != 'Economy', node.charging,
-                                                              elapsed, model, draw=draw)
+                                                              elapsed, model, draw=draw, blocked=blocked)
+                    if node.frost_cycle and not node.charging and not frost['active'] and start <= frost['start']:
+                        node.frost_cycle = False
+                        blocked = 0.
                     node.water = tank_step(node.water, elapsed, heat, model, draw)
                     power = compressor_kw(hz * fraction, supply) if fraction > 0 else 0.
                     node.cost += elapsed * power * row['price']
@@ -106,6 +115,8 @@ def plan(slots, states, now, model, command_not_before, budget):
                                        'offset': HEATING_OFF_OFFSET, 'dhw_mode': mode,
                                        'action': 'dhw' if fraction > 0 else 'off', 'hz': hz * fraction,
                                        'water': node.water, 'room': None, 'compressor_kw': power, 'inline_kw': 0.})
+                    if blocked:
+                        node.steps[-1]['defrost_minutes'] = blocked * elapsed * 60.
                 action = 'dhw' if any(r['action'] == 'dhw' for r in node.steps) else 'off'
                 if not locked and mode == 'Normal' and reserve['dhw'] == 'Economy' and action == 'off':
                     continue
@@ -116,7 +127,7 @@ def plan(slots, states, now, model, command_not_before, budget):
                 expanded += 1
         diverse = {}
         for node in sorted(candidates, key=rank):
-            key = (round(node.water, 1), node.mode, node.charging, node.pending, node.completed)
+            key = (round(node.water, 1), node.mode, node.charging, node.pending, node.completed, node.frost_cycle)
             diverse.setdefault(key, node)
         beam = list(diverse.values())[:18]
         cursor = stop

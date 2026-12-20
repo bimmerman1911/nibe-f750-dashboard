@@ -12,6 +12,7 @@ from .dhw import policy, charge
 from .native import emitter_estimate, primary_degree_minutes_step
 from .native_curve import planning_curve
 from .air_limit import AirLimit
+from .defrost import active as defrosting
 
 DM='sensor.vp_degree_minutes_2'
 NUMERIC_ACTUATOR_READINGS = (C1, REQUIRED, SUPPLY, DM, 'sensor.vp_current_compressor_frequency',
@@ -183,7 +184,7 @@ class OffsetLearner:
                 'dm_ceiling': self.dm_ceiling}
 
 
-def inputs(states,now,capacity):
+def inputs(states,now,capacity, *, planning=False):
     values=[number(states[e].state) if fresh(states.get(e),now) else None for e in NUMERIC_ACTUATOR_READINGS]
     mode=states.get(PRIORITY)
     if None in values or not fresh(mode,now):
@@ -191,8 +192,10 @@ def inputs(states,now,capacity):
     offset,required,supply,dm,hz,maximum,inline,outside=values
     if not (0<maximum<=150 and 0<=hz<=150 and -3000<=dm<=1000 and 5<=required<=80 and 5<=supply<=90 and 0<=inline<=10):
         return None
-    if any('defrost' in states[e].state.lower() for e in ('sensor.vp_status','sensor.vp_status_compressor') if e in states):
-        return None
+    if defrosting(states, now):
+        if not planning:
+            return None
+        hz = 0.
     return {'time':now,'measurement_time':min(states[e].last_reported.timestamp() for e in (SUPPLY,'sensor.vp_current_compressor_frequency','sensor.vp_max_compressor_frequency')),'offset':offset,'required':required,'supply':supply,'dm':dm,
             'heat':capacity*min(1,hz/maximum)+inline if mode.state=='Heating' else 0.,
             # A stopped F750 can report a residual 1 Hz with priority Off.

@@ -220,6 +220,7 @@ class Controller:
     async def _save_learning(self):
         await self.learning_store.async_save({**self.learner.dump(), 'building': self.building.dump(),
                                               'ventilation': self.ventilation.dump()})
+        self.building.frost.dirty = False
 
     def _house_parameters(self, now):
         fit = self.building.heat_balance
@@ -560,6 +561,11 @@ class Controller:
             self.last_sample = now
         measured_heat = None
         try:
+            self.building.frost.observe(states, now)
+        except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError):
+            self.building.frost.outlook = None
+            _LOGGER.warning('Defrost observation unavailable', exc_info=True)
+        try:
             temporary_before = self.learner.temporary_heat.active
             air_limit = self.offset_learner.air_limit
             measured_heat = building_reading(states, now, air_limit=air_limit)
@@ -580,7 +586,7 @@ class Controller:
                                        learn_emitter=not self.learner.temporary_heat.learning_hold)
             if revision!=self.offset_learner.revision:
                 await self.offset_store.async_save(self.offset_learner.dump())
-            if (self.learner.revision != self.saved_learning_revision or self.building.revision != building_revision
+            if (self.building.frost.dirty or self.learner.revision != self.saved_learning_revision or self.building.revision != building_revision
                     or self.ventilation.revision != ventilation_revision):
                 await self._save_learning()
                 self.saved_learning_revision = self.learner.revision
@@ -612,6 +618,7 @@ class Controller:
                     raise ValueError('Missing thermal model for this forecast')
                 self.predictor.adaptive_model = {**learned, 'building_heat_loss': building,'c1_direction':self.data['c1_direction'],'c1_changed':self.data['c1_changed'],'dhw_morning_pending':self.data['dhw_morning_pending'],'dhw_morning_completed':self._morning_completed(now)}
                 self.predictor.learning = self.learning_diagnostics()
+                self.predictor.defrost_observation = (now, self.building.frost.outlook)
                 self.predictor.offset_response = self.offset_learner.parameters()
                 self.predictor.air_limit = self.offset_learner.air_limit
                 next_inline = self._next_inline_window(now)

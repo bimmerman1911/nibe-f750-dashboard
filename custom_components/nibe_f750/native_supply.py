@@ -108,7 +108,7 @@ def fit_supply_response(windows):
 def calibrate_plant(states, now, model, response, history, default_offset):
     """Freeze one physical response in this cycle's private copy of the fit."""
     anchor = curve_reading(states, now)
-    sample = inputs(states, now, model['compressor_heat_kw'])
+    sample = inputs(states, now, model['compressor_heat_kw'], planning=True)
     if not anchor or not sample:
         return None
     history = history or {}

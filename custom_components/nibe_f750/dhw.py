@@ -76,7 +76,7 @@ def policy(tank, charging, scheduled, now, model, *, allow_pause=False):
             'dhw_full_c':full,'dhw_morning_override':morning or overdue,'dhw_economic_pause':economic_pause}
 
 
-def charge(tank, enabled, charging, dt, model, inline=0., draw=None):
+def charge(tank, enabled, charging, dt, model, inline=0., draw=None, *, blocked=0.):
     """Normal permits native hysteresis charging; it does not force full speed."""
     stop=model['tank_max_c']
     start=min(stop-.5,model.get('dhw_start_c',model['tank_target_c']))
@@ -88,5 +88,7 @@ def charge(tank, enabled, charging, dt, model, inline=0., draw=None):
     demand=model.get('dhw_draw_kw',.15) if draw is None else draw
     needed=max(0.,(stop-tank)*model.get('tank_capacity_kwh_per_k',.209)/dt+demand+.0015*(tank-20))
     extra=min(inline,max(0.,needed-q))
-    delivered=min(q,needed)
+    # Defrost removes compressor time only. Never infer extra resistance
+    # heat or clear the native charge request because the coil is thawing.
+    delivered=min(q * (1.-blocked),needed)
     return delivered+extra,fraction*delivered/q,extra,True

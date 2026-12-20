@@ -16,7 +16,8 @@ MAX_DECODED = 8 * 1024 * 1024
 INPUTS = tuple(dict.fromkeys((*TELEMETRY, 'sensor.vp_status', 'sensor.vp_status_compressor',
     'sensor.vp_heating_curve', 'number.vp_start_compressor', 'number.vp_start_diff_additional_heat',
     'sensor.vp_exhaust_air_bt20', 'sensor.vp_extract_air_bt21', 'sensor.vp_exhaust_air_fan_speed',
-    'sensor.vp_value_air_velocity_sensor_bs1', 'sensor.utetemperatur_smhi', 'sensor.vp_evaporator_bt16')))
+    'sensor.vp_value_air_velocity_sensor_bs1', 'sensor.vp_decrease_from_reference_value',
+    'sensor.utetemperatur_smhi', 'sensor.vp_evaporator_bt16')))
 REPORTS = (C1, C2, DHW, PRIORITY, ROOM1, ROOM2, SUPPLY, REQUIRED, 'sensor.vp_degree_minutes_2',
            'sensor.vp_current_compressor_frequency', 'select.vp_set_max_electrical_add',
            'sensor.vp_power_internal_add_heat', 'sensor.vp_exhaust_air_fan_speed',

@@ -23,6 +23,7 @@ jobs:
       - run: python tests/adaptive_test.py
       - run: python tests/building_test.py
       - run: python tests/house_test.py
+      - run: python tests/defrost_test.py
       - run: python tests/space_heat_test.py
       - run: python tests/performance_test.py
       - run: python tests/dispatch_test.py

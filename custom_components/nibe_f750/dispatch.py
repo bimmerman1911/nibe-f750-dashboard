@@ -184,7 +184,9 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
                 condenser = min(75., max(20., water_lag*(row['supply']+1.5) + (1.-water_lag)*equilibrium))
                 output = row.get('sustained_heat_kw', model['compressor_heat_kw']*limit/max_hz)*speed/limit
                 table = model.get('_space_heat_tables',{}).get(row.get('ventilation_airflow_m3h',model.get('_space_heat_flow')))
-                output, watts, _ = space_heating_estimate(speed, condenser, output, row, table)
+                output, watts, _ = space_heating_estimate(
+                    speed, condenser, output, row, table,
+                    row.get('defrost_share', 0.), row.get('clear_share', 0.))
                 heat += output*dt
                 power += watts*row['price']*dt/3600.
             levels.append((heat/duration,power))

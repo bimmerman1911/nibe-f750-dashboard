@@ -11,6 +11,7 @@ async def async_get_config_entry_diagnostics(hass, entry):
             'heating_resume_pending': controller.data['heating_resume'],
             'learning':controller.learning_diagnostics(),
             'building_history':controller.building.dump(),
+            'defrost_prediction': controller.building.frost.diagnostics(),
             'local_weather':controller.forecast.get('local_weather', {}),
             'ventilation':controller.control.get('ventilation'),
             'ventilation_history':controller.ventilation.dump(),

@@ -8,6 +8,7 @@ from statistics import median
 from zoneinfo import ZoneInfo
 
 from .adaptive import LAGS, filtered_heat
+from .defrost import DROP, DefrostHistory
 from .air_limit import AirLimit, IDS as AIR_IDS, INLET
 from .airflow import BS1, FAN_SPEED, FLOW, airflow, observed_mode, snapshot_at
 from .engine import PRIORITY, ROOM1, ROOM2, SUPPLY, fresh, number
@@ -24,14 +25,14 @@ INLINE = 'sensor.vp_power_internal_add_heat'
 DM = 'sensor.vp_degree_minutes_2'
 STATUS = ('sensor.vp_status', 'sensor.vp_status_compressor')
 IDS = (*AIR_IDS, ROOM1, ROOM2, OUTLET, CONDENSER, BT1, MAXIMUM, INLINE,
-       FAN_SPEED, BS1, 'sensor.vp_hot_gas_bt14', *STATUS)
+       FAN_SPEED, BS1, DROP, 'sensor.vp_hot_gas_bt14', *STATUS)
 TEMPERATURES = (INLET, OUTLET, CONDENSER)
 HEARTBEAT = (*TEMPERATURES, FREQUENCY, DM, SUPPLY)
 SUSTAINED_COMPRESSOR_HEAT_KW = 2.0
 SUSTAINED_REFERENCE_HZ = 70.
 AIR_HEAT = .00034  # kW per (m³/h × K)
 REFERENCE_FLOW = 150.  # The persistent HLC is expressed at this airflow.
-HISTORY_VERSION = 6
+HISTORY_VERSION = 7
 
 
 @dataclass(frozen=True)
@@ -355,6 +356,7 @@ class BuildingModel:
         self.nights = deque(maxlen=45)
         self.capacity = deque(maxlen=96)
         self.space_heat = SpaceHeatHistory()
+        self.frost = DefrostHistory()
         self.history_checked = False
         self.previous = None
         self.missing_since = None
@@ -368,12 +370,13 @@ class BuildingModel:
     def dump(self):
         return {'nights': [asdict(n) for n in self.nights], 'capacity': [asdict(c) for c in self.capacity],
                 'history_version': HISTORY_VERSION, 'history_checked': self.history_checked,
-                'heat_balance': asdict(self.heat_balance),
+                'heat_balance': asdict(self.heat_balance), 'defrost': self.frost.dump(),
                 'space_heat_runs': [asdict(r) for r in self.space_heat.runs]}
 
     def restore(self, data):
         if not data:
             return
+        self.frost.restore(data.get('defrost') if isinstance(data, dict) else None)
         try:
             nights = []
             for row in data['nights']:
@@ -444,6 +447,7 @@ class BuildingModel:
         self.capacity.clear()
         self.capacity.extend(sorted(cycles.values(), key=lambda c: c.end))
         self.space_heat.merge(history.space_heat)
+        self.frost.merge(history.frost)
         self.heat_balance = self.heat_balance.learn(list(self.nights))
         self.history_checked = True
         self.revision += 1
@@ -633,6 +637,7 @@ def replay(recorded, start, end, zone):
             continue
         reported = datetime.fromtimestamp(now, timezone.utc)
         states = snapshot_at(snapshot, reported)
+        model.frost.observe(states, now, historical=True)
         sample = reading(states, now, air_limit=air_limit)
         air_limit.update(states, now)
         if sample is None:
