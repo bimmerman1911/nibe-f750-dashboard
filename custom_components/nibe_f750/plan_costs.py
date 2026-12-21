@@ -50,6 +50,28 @@ def reserve_at(steps, midnight):
     return next((step.get('reserve') for step in steps if step['end'] == midnight), None)
 
 
+def normalize_usage(rows, cutoff=None):
+    """Repair overlaps saved when Recorder ran past the first live sample.
+
+    Rows were saved in append order. The first live tick can overlap several
+    Recorder fragments split at minute and tariff boundaries. Give the newer
+    run priority over them all, keeping earlier data wherever it fills a gap.
+    """
+    earlier = []
+    current = []
+    for row in rows:
+        a, b = row[:2]
+        if cutoff is not None:
+            b = min(b, cutoff)
+        if b <= a:
+            continue
+        if current and a < current[-1][1]:
+            earlier = merge_usage(current, earlier) if earlier else current
+            current = []
+        current.append((a, b, *row[2:]))
+    return merge_usage(current, earlier) if earlier else current
+
+
 def merge_usage(live, recovered):
     """Fill holes with Recorder intervals while keeping direct observations."""
     # Pre-upgrade electricity rows have no load split. Attach Recorder's

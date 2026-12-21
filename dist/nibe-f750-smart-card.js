@@ -275,7 +275,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const currentJournal=plan_journal?.[0];
       const journalRevision=currentJournal?`${currentJournal.time}:${currentJournal.narrated}`:'';
       const electricity=this.electricityData(),daily=electricity?.daily;
-      const signature=[b.id,b.state?.state,b.status,b.state?.attributes?.control?.inline_heat?.state,b.inline?.[0],b.inline?.[1]?.state,b.heating?.[0],b.heating?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,electricity?.updated_at,daily?.start,daily?.smart_sek,daily?.default_sek,daily?.smart_partial,daily?.default_partial,daily?.smart_kwh,daily?.default_kwh,daily?.comparison?.basis].join('/');
+      const signature=[b.id,b.state?.state,b.status,b.state?.attributes?.control?.inline_heat?.state,b.inline?.[0],b.inline?.[1]?.state,b.heating?.[0],b.heating?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,electricity?.updated_at,daily?.start,daily?.smart_sek,daily?.default_sek,daily?.smart_partial,daily?.default_partial,daily?.smart_kwh,daily?.default_kwh,daily?.comparison?.basis,daily?.comparison_reason].join('/');
       if(signature!==this._controlSignature){this._controlSignature=signature;this.render();}
     }
     connectedCallback(){this._timer=setInterval(()=>{this.refresh();this.refreshIndoorHistory();this.render();},60000);this._resize=new ResizeObserver(entries=>{const width=Math.round(entries[0].contentRect.width);if(width!==this._width){this._width=width;this.render();}});this._resize.observe(this);}
@@ -644,12 +644,14 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
         return `${formatter.format(value)} kr${note?`<small>${note}</small>`:''}`;
       };
       const timing=costs.comparison?.basis==='timing only';
+      const defaultNote=Number.isFinite(costs.default_sek)
+        ?(timing?'Timing only':''):costs.comparison_reason;
       const defaultBasis=timing?'Same electricity use at the average rate paid by the fixed-curve schedule.'
         :'Estimated cost of equivalent heating and hot water using the fixed F750 curve and Normal hot water.';
       return `<div class="fact cost-fact">
         <div class="label">Estimated cost today</div>
         <dl><div title="Estimated compressor and inline electricity so far plus the rest of the plan"><dt>Smart Control</dt><dd>${amount(costs.smart_sek,costs.smart_partial,costs.smart_kwh)}</dd></div>
-        <div title="${defaultBasis}"><dt>Default</dt><dd>${amount(costs.default_sek,costs.default_partial,costs.default_kwh)}${timing?'<small>Timing only</small>':''}</dd></div></dl>
+        <div title="${defaultBasis}"><dt>Default</dt><dd>${amount(costs.default_sek,costs.default_partial,costs.default_kwh)}${defaultNote?`<small>${escapeHTML(defaultNote)}</small>`:''}</dd></div></dl>
       </div>`;
     }
 

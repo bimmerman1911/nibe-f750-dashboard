@@ -297,6 +297,19 @@ try {
   assert.equal(await costCard.getByText('Partial',{exact:true}).count(),1);
   assert.match(await costCard.locator('dd').first().textContent(),/^14\.10 kr/);
   assert.equal(await costCard.locator('dd').last().textContent(),'—');
+  for(const reason of ['Incomplete history','Incomplete plan','Waiting for Default']){
+    await page.evaluate(reason=>{
+      window.smartHass.states['sensor.nibe_electricity_history'].attributes.electricity.daily.comparison_reason=reason;
+      document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
+    },reason);
+    assert.equal(await costCard.locator('dd').last().locator('small').textContent(),reason);
+  }
+  await page.evaluate(()=>{
+    const daily=window.smartHass.states['sensor.nibe_electricity_history'].attributes.electricity.daily;
+    Object.assign(daily,{smart_partial:false,default_sek:14.5,comparison_reason:null});
+    document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
+  });
+  assert.equal(await costCard.locator('dd').last().textContent(),'14.50 kr12.3 kWh');
   assert.doesNotMatch(await costCard.textContent(),/Until |less|more|saving/i);
   assert.equal(await card.locator('.weekly-costs').count(),0);
   await page.evaluate(()=>{

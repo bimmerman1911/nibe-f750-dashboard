@@ -37,6 +37,75 @@ def bill(native, smart, start=START, end=END):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_restart_recorder_and_first_live_tick_have_one_billing_boundary(self):
+        first = START + 3*3600 + 51*60 + .25
+        now = first + 60
+        forecast = {'generated_at':now, 'steps':[step(now,END,1.)],
+                    'daily_default_cost':reference([step(START,END,1.)])}
+        results = []
+        for overlap, late in [(0,False), (15,False), (15,True)]:
+            live = accounting.Accounting()
+            live.observe(readings(first),first,{}, {})
+            old = accounting.Accounting()
+            old.observation_day = '2026-11-04'
+            old.observations = [(START,first-20,1.,2.,False,0.,None,0.),
+                                (first-20,first+overlap,.8,2.,False,0.,None,0.)]
+            if not late:
+                live.merge_day(old)
+            live.observe(readings(now),now,{}, {})
+            if late:
+                live.merge_day(old)
+            result = live.daily_cost(now,forecast,True,False)
+            self.assertEqual(live.observations[-2][1], first)
+            self.assertAlmostEqual(result['recorded_sek'], (first-20-START+.8*20+1.805*60)*2/3600)
+            self.assertEqual(result['comparison']['basis'], 'matched heat')
+            self.assertIsNone(result['comparison_reason'])
+            results.append(result)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], results[2])
+
+    def test_restore_repairs_overlap_across_tariff_boundary_without_losing_services(self):
+        before = accounting.Accounting()
+        before.observation_day = '2026-11-04'
+        before.observations = [(START,BASE-4,.5,1.,False,0.,2.5,0.),
+                               (BASE-4,BASE,.5,1.,False,0.,2.5,0.),
+                               (BASE,BASE+5,.5,3.,False,0.,2.5,0.),
+                               (BASE-10,BASE,2.,1.,True,0.,None,0.),
+                               (BASE,BASE+50,2.,3.,True,0.,None,0.)]
+        now = BASE+50
+        forecast = {'generated_at':now, 'steps':[step(now,END,1.)],
+                    'daily_default_cost':reference([step(START,END,1.)])}
+        fixed = accounting.Accounting()
+        fixed.restore(json.loads(json.dumps(before.dump())))
+        self.assertEqual(fixed.observations, [(START,BASE-10,*before.observations[0][2:]),
+                                              *before.observations[3:]])
+        result = fixed.daily_cost(now,forecast,True,False)
+        self.assertAlmostEqual(result['recorded_sek'], ((BASE-10-START)*.5+2*10+2*50*3)/3600)
+        self.assertAlmostEqual(result['comparison']['smart_water_kwh'], 2*60/3600)
+        self.assertIsNotNone(result['default_sek'])
+        fixed.restore(json.loads(json.dumps(fixed.dump())))
+        self.assertEqual(fixed.daily_cost(now,forecast,True,False), result)
+
+    def test_duplicate_seconds_cannot_mask_a_real_gap_and_recovery_fills_it(self):
+        before = accounting.Accounting()
+        before.observation_day = '2026-11-04'
+        before.observations = [(START,BASE-60,1.,2.),(BASE-120,BASE-60,1.,2.)]
+        before.days[before.observation_day] = {'seconds':BASE-START,'actual':24.}
+        fixed = accounting.Accounting()
+        fixed.restore(before.dump())
+        forecast = {'generated_at':BASE, 'steps':[step(BASE,END,1.)],
+                    'daily_default_cost':reference([step(START,END,1.)])}
+        partial = fixed.daily_cost(BASE,forecast,True,False)
+        self.assertIsNone(partial['default_sek'])
+        self.assertEqual(partial['comparison_reason'], 'Incomplete history')
+        self.assertTrue(partial['smart_partial'])
+        self.assertEqual(fixed.recorded_today(START,BASE)[1], BASE-START-60)
+        before.observations = [(START,BASE,1.,2.)]
+        fixed.merge_day(before)
+        complete = fixed.daily_cost(BASE,forecast,True,False)
+        self.assertAlmostEqual(complete['default_sek'], 48.)
+        self.assertAlmostEqual(complete['smart_kwh'], 24.)
+
     def test_temperature_drift_and_unmatched_native_volume_cannot_change_bill(self):
         default = step(START,END,.55)
         smart = step(START,END,1.)
@@ -113,9 +182,12 @@ class ComparisonTests(unittest.TestCase):
         self.assertLess(base['default_sek'],used['default_sek'])
         self.assertLess(used['default_kwh'],used['smart_kwh'])
         for t,active in [(BASE,False),(BASE+1201,True)]:
-            self.assertIsNone(a.daily_cost(t,forecast,active,False)['default_sek'])
+            incomplete = a.daily_cost(t,forecast,active,False)
+            self.assertIsNone(incomplete['default_sek'])
+            self.assertEqual(incomplete['comparison_reason'], 'Incomplete plan')
         forecast['daily_default_cost']['seconds']-=120.
         self.assertIsNone(a.daily_cost(BASE,forecast,True,False)['default_sek'])
+        self.assertEqual(a.daily_cost(BASE,forecast,True,False)['comparison_reason'], 'Waiting for Default')
         forecast['daily_default_cost']['seconds']+=120.
         a.observations[0] = (START+600,*a.observations[0][1:])
         partial=a.daily_cost(BASE,forecast,True,False)

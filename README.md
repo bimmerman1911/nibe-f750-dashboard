@@ -23,7 +23,7 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
-## Estimated cost today — v0.56.0
+## Estimated cost today — v0.56.1
 
 The card shows kr and kWh for the local calendar day, including 23- and 25-hour days. Both estimates cover the compressor and inline heater. The fan and circulation pumps are outside the displayed totals.
 
@@ -35,7 +35,8 @@ The comparison works out how much heat each service contributes by midnight. It 
 
 - The calculation uses differences in space-heating COP only to the extent supported on both sides. Evidence comes from the pump's air-side heat estimate for observed operation and the learned map of complete compressor cycles for forecasts. Remaining compressor operation uses a common efficiency for each service. Inline heating counts at COP 1.
 - When Default never runs a particular service, the comparison carries over that service's Smart Control cost without crediting a saving. With a complete electricity record but no usable heating and hot-water split, **Timing only** compares the same kWh at the fixed curve's energy-weighted price.
-- A gap in recorded or planned electricity marks Smart Control **Partial**. Default stays blank until both sides cover the day and have enough information for a comparison. The controller checks available Recorder history automatically.
+- After a restart, Smart Control counts each second once where Recorder history meets live readings. The integration repairs saved overlaps automatically on startup.
+- A gap in recorded or planned electricity marks Smart Control **Partial**. If Default is unavailable, the card explains which data is missing. The controller checks available Recorder history automatically and restores the comparison when both sides cover the day.
 
 Download the integration diagnostics to see `daily_cost_comparison`. It includes recorded and forecast costs, the raw fixed-curve simulation cost, both kWh estimates and the cost difference split into `timing_sek` and `heat_matching_sek`. Positive values mean Default costs more. The underlying simulation and its curve, supply response and predicted temperatures remain under `daily_default_cost`. The two independent midnight temperature predictions no longer generate a charge or credit.
 

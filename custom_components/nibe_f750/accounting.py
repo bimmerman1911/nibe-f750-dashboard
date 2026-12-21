@@ -8,7 +8,7 @@ from .building import AIR_HEAT
 from .cost_comparison import compare
 from .predictive import DEFAULTS, thermal_step, prices
 from .adaptive import filtered_heat
-from .plan_costs import DailyReference, day_bounds, merge_usage, usage
+from .plan_costs import DailyReference, day_bounds, merge_usage, normalize_usage, usage
 
 
 def power(hz, bt12):
@@ -20,21 +20,6 @@ def quarter_parts(start, end):
     while quarter < end:
         yield quarter, max(start, quarter), min(end, quarter + 900)
         quarter += 900
-
-
-def usage_history(rows, start, end):
-    """Observed kWh for exactly this interval, tolerating one second of poll jitter."""
-    cursor, gap, energy = start, 0., 0.
-    for a, b, kw, *_ in rows:
-        a, b = max(a, start), min(b, end)
-        if b <= a:
-            continue
-        if a < cursor or kw < 0 or not math.isfinite(kw):
-            return None
-        gap += a - cursor
-        energy += (b-a) / 3600. * kw
-        cursor = b
-    return energy if gap + end - cursor <= 1. else None
 
 
 def published_prices(state):
@@ -72,8 +57,9 @@ class Accounting:
             self.observation_day = daily_usage.get('day')
             details = daily_usage.get('services', [])
             rows = daily_usage.get('observations', [])
-            self.observations = [tuple(row) + (tuple(details[i]) if len(details) == len(rows) else ())
-                                 for i, row in enumerate(rows)]
+            self.observations = normalize_usage(
+                tuple(row) + (tuple(details[i]) if len(details) == len(rows) else ())
+                for i, row in enumerate(rows))
         # Do not bridge unobserved downtime or claim a continuous reference run.
         self.previous=self.reference=None
 
@@ -124,6 +110,8 @@ class Accounting:
         self.revision+=1
 
     def observe(self, states, now, learned, forecast, tariffs=None, *, measured_heat=None):
+        if self.previous and now < self.previous['time']:
+            return
         def value(e):
             s=states.get(e)
             return number(s.state) if fresh(s,now) else None
@@ -277,31 +265,46 @@ class Accounting:
         self.daily_reference.merge(old.daily_reference)
         if old.observation_day is None:
             return
+        # A live sample already owns the interval up to the next tick, even
+        # though that interval hasn't been appended to observations yet.
+        cutoff = self.previous['time'] if self.previous else None
+        recovered = normalize_usage(old.observations, cutoff)
+        if not recovered:
+            return
         if self.observation_day is None or old.observation_day > self.observation_day:
-            self.observation_day, self.observations = old.observation_day, list(old.observations)
+            self.observation_day, self.observations = old.observation_day, recovered
         elif self.observation_day == old.observation_day:
-            self.observations = merge_usage(self.observations, old.observations)
+            self.observations = merge_usage(self.observations, recovered)
 
-    def recorded_today(self, start, cutoff):
+    def _recorded_totals(self, start, cutoff):
+        """Use the same intervals for the bill, its coverage and the comparison."""
         date = datetime.fromtimestamp(start, self.zone).date().isoformat()
+        rows = self.observations if self.observation_day == date else []
+        if rows or cutoff <= start:
+            cost = covered = energy = 0.
+            for a, b, kw, price, *_ in rows:
+                seconds = min(cutoff, b) - max(start, a)
+                if seconds > 0 and kw >= 0 and math.isfinite(kw) and math.isfinite(price):
+                    kwh = seconds / 3600. * kw
+                    cost += kwh * price
+                    energy += kwh
+                    covered += seconds
+            return cost if covered else None, covered, energy, rows
+        # Legacy summaries can still supply the Smart bill but lack kWh.
         observed = self.days.get(date, {})
         past = min(cutoff - start, observed.get('seconds', 0.))
         actual = observed.get('actual') if past > 0 else None
-        if self.observation_day == date:
-            recovered_cost = recovered_seconds = 0.
-            for a, b, kw, price, *_ in self.observations:
-                seconds = min(cutoff, b) - max(start, a)
-                if seconds > 0:
-                    recovered_cost += seconds / 3600. * kw * price
-                    recovered_seconds += seconds
-            if recovered_seconds > 0 and recovered_seconds >= past:
-                actual, past = recovered_cost, recovered_seconds
-        return actual, past
+        return actual, past, None, []
+
+    def recorded_today(self, start, cutoff):
+        actual, past, energy, _ = self._recorded_totals(start, cutoff)
+        # Request Recorder history even if a legacy SEK summary covers the day.
+        return actual, past if energy is not None else 0.
 
     def daily_cost(self, now, forecast, active, inline_allowed):
         start, end = day_bounds(now, self.zone)
         cutoff = min(now, max(start, self.previous['time'])) if self.previous else now
-        actual, past = self.recorded_today(start, cutoff)
+        actual, past, observed, recorded = self._recorded_totals(start, cutoff)
         steps = []
         if active and -5 <= now - forecast.get('generated_at', 0) <= 1200:
             inline = forecast.get('inline_plan') if inline_allowed else None
@@ -313,23 +316,27 @@ class Accounting:
             reference = {}
         smart = None if actual is None and future is None else (actual or 0.) + (future or 0.)
         future_partial = projected['seconds'] < end - cutoff - 1.
-        smart_partial = past < cutoff - start - 1. or future_partial
+        history_partial = past < cutoff - start - 1.
+        smart_partial = history_partial or future_partial
         default_partial = reference.get('seconds', 0.) < end - start - 1.
         raw = reference.get('sek')
         # A raw simulation is not an alternative price for a partial day.
         # Require a full, non-overlapping electricity ledger including kWh.
-        date = datetime.fromtimestamp(start, self.zone).date().isoformat()
-        recorded = self.observations if self.observation_day == date else []
-        observed = usage_history(recorded, start, cutoff)
         match = smart_kwh = None
-        if not smart_partial and observed is not None:
+        if history_partial or observed is None:
+            reason = 'Incomplete history'
+        elif future_partial:
+            reason = 'Incomplete plan'
+        else:
             smart_kwh = observed + projected['kwh']
+            reason = 'Waiting for Default'
             if raw is not None and not default_partial:
                 match = compare(reference, steps, recorded, start, cutoff, end, smart_kwh, smart)
+                reason = None if match else 'No comparable usage'
         return {'start': start, 'end': end, 'smart_sek': smart, 'smart_kwh': smart_kwh,
                 'recorded_sek': actual, 'projected_sek': future,
                 'default_sek': match['sek'] if match else None, 'default_kwh': match['kwh'] if match else None,
-                'default_raw_sek': raw, 'comparison': match,
+                'default_raw_sek': raw, 'comparison': match, 'comparison_reason': reason,
                 'smart_partial': smart_partial, 'default_partial': default_partial}
 
     def view(self, now):
