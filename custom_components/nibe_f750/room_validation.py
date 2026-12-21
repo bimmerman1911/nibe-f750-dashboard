@@ -1,10 +1,13 @@
 """Verify issued indoor forecasts against later, distinct room readings."""
 from collections import defaultdict
+from datetime import datetime
 from math import ceil, isfinite
 
+from .adaptive import filtered_heat
 from .airflow import observed_mode
 from .building import BT1
 from .engine import C1, DHW, ROOM1, ROOM2, fresh, number
+from .predictive import GAIN_BLOCK_HOURS
 
 HORIZONS = (1, 4, 12)
 ROOMS = (ROOM1, ROOM2)
@@ -41,13 +44,14 @@ def _forecast(plan):
         return None
     finish = origin + max(map(int, targets)) * 3600
     commands = [[c['end'], c['offset'], c['dhw_mode']] for c in plan['commands'] if c['start'] < finish]
-    warmth = plan.get('planning', {}).get('initial_state', {}).get('temporary_heat', ())
+    warm = any(v[0] for v in plan.get('planning', {}).get('initial_state', {}).get('temporary_heat', ()))
     return {'at': origin, 'plan_id': plan['plan_id'], 'targets': targets,
             'parameters': {key: plan['model'][key] for key in PARAMETERS},
-            'steps': steps, 'commands': commands, 'last': origin, 'warm': any(v[0] for v in warmth),
+            'issued_gains': list(plan['model'].get('background_gain_kw', ())),
+            'steps': steps, 'commands': commands, 'last': origin, 'warm': warm,
             'tracking': {'weather': 0., 'weather_seconds': 0., 'heat': 0., 'heat_seconds': 0.,
-                         'mismatch': 0., 'longest_mismatch': 0.,
-                         'controls': 0., 'different': 0., 'unexpected_heat': False}}
+                         'stored_error': 0., 'delivered_error': 0., 'unexpected_heat': warm,
+                         'mismatch': 0., 'longest_mismatch': 0., 'controls': 0., 'different': 0.}}
 
 
 def _track(record, states, now, heat, warming, enabled):
@@ -73,6 +77,8 @@ def _track(record, states, now, heat, warming, enabled):
     if not slot or not command:
         return
     _, outdoor, predicted_kw, fan, inline = slot
+    if inline > .05 or (heat is not None and heat.inline > .05):
+        track['inline'] = True
     outside = states.get(BT1)
     value = number(outside.state) if fresh(outside, now) else None
     if value is not None and -55 <= value <= 50:
@@ -94,6 +100,11 @@ def _track(record, states, now, heat, warming, enabled):
         # match. A single defrost or start is not a response failure.
         track['heat'] += elapsed * (predicted_kw - heat.heat)
         track['heat_seconds'] += elapsed
+        if 'stored_error' in track:
+            track['stored_error'], delivered = filtered_heat(
+                track['stored_error'], predicted_kw - heat.heat, elapsed / 3600,
+                record['parameters']['heating_lag_hours'])
+            track['delivered_error'] += elapsed * delivered
 
 
 def _context(track, duration):
@@ -111,7 +122,10 @@ def _context(track, duration):
         tags.append('weather')
     if heat is not None and abs(heat) >= .35:
         tags.append('pump_response')
+    usable = (not tags and not track.get('inline') and 'delivered_error' in track
+              and min(track['weather_seconds'], track['heat_seconds']) >= .9 * duration)
     return {'flags': tags, 'outdoor_bias_c': weather, 'output_bias_kw': heat,
+            'delivered_bias_kw': track['delivered_error'] / track['heat_seconds'] if usable else None,
             'different_command_minutes': round(track['different'] / 60., 1)}
 
 
@@ -127,6 +141,9 @@ def _valid(row):
         return False
     if not all(isfinite(row['parameters'][k]) for k in PARAMETERS):
         return False
+    gains = row.get('issued_gains')
+    if gains and (len(gains) != 24 // GAIN_BLOCK_HOURS or not all(-3 <= g <= 4 for g in gains)):
+        return False
     for h, p in row['targets'].items():
         if h not in ('1', '4', '12') or len(p['predicted']) != 2 or len(p['actual']) != 2:
             return False
@@ -139,8 +156,13 @@ def _valid(row):
                     return False
         if p.get('done') and not all(isinstance(flag, str) for flag in p['flags']):
             return False
+        if p.get('delivered_bias_kw') is not None and not all(
+                isfinite(p[k]) for k in ('delivered_bias_kw', 'outdoor_bias_c')):
+            return False
     if 'tracking' in row:
         track = row['tracking']
+        if 'stored_error' in track and not all(isfinite(track[k]) for k in ('stored_error', 'delivered_error')):
+            return False
         if not (isfinite(row['last']) and isinstance(row['warm'], bool)
                 and isinstance(track['unexpected_heat'], bool)
                 and all(isfinite(track[k]) for k in ('controls', 'different', 'mismatch', 'longest_mismatch',
@@ -217,6 +239,36 @@ class RoomValidation:
             if all(p.get('done') for p in record['targets'].values()):
                 for key in ('tracking', 'steps', 'commands', 'last'):
                     del record[key]
+
+    def gain_feedback(self, now, parameters, zone):
+        """Recover the implied gain from distinct, matched one-hour forecasts."""
+        result = defaultdict(list)
+        end = float('-inf')
+        for r in self.records:
+            origin = r['at']
+            if (origin < end or not 3600 <= now - origin <= 48 * 3600
+                    or r['parameters'] != parameters or not r.get('issued_gains')):
+                continue
+            point = r['targets'].get('1')
+            if (not point or not point.get('done') or point['flags'] or not all(point['actual'])
+                    or point.get('delivered_bias_kw') is None):
+                continue
+            block = datetime.fromtimestamp(origin, zone).hour // GAIN_BLOCK_HOURS
+            if datetime.fromtimestamp(origin + 3599, zone).hour // GAIN_BLOCK_HOURS != block:
+                continue
+            errors = [actual - predicted for (actual, stamp), predicted in zip(point['actual'], point['predicted'])
+                      if stamp <= now and abs(stamp - origin - 3600) <= 120]
+            if len(errors) != 2 or errors[0] * errors[1] < 0:
+                continue
+            # Bias inputs are forecast minus actual. Remove their effect from
+            # the room miss. A positive remainder means too little gain.
+            residual = (sum(errors) / 2 * parameters['thermal_capacity_kwh_per_k']
+                        + point['outdoor_bias_c'] * parameters['heat_loss_kw_per_k']
+                        + point['delivered_bias_kw'])
+            if abs(residual) <= 2.:
+                result[block].append(r['issued_gains'][block] + residual)
+                end = origin + 3600
+        return result
 
     def summary(self, now, parameters=None):
         """One score per room report and horizon. Positive means too warm."""

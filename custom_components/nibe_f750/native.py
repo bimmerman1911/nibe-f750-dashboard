@@ -4,6 +4,10 @@ These helpers predict native behaviour. They never issue pump commands and do
 not infer metered thermal power or COP from a frequency-based heat proxy.
 """
 import math
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from .predictive import background_gain
 
 
 def _finite(value):
@@ -92,7 +96,10 @@ def emitter_estimate(sample, room, model, previous=None):
         return dict(prior)
     # Startup prior only. It is not evidence of current attainable supply.
     h=model.get('heat_loss_kw_per_k',.1)
-    gain=model.get('internal_gain_kw',0.)
+    hour = None
+    if model.get('background_gain_kw') and _finite(sample.get('time')):
+        hour = datetime.fromtimestamp(sample['time'], ZoneInfo(model.get('timezone', 'Europe/Stockholm'))).hour
+    gain=background_gain(model, hour)
     load=max(.1,h*(room-outside)-gain) if _finite(outside) and _finite(h) and _finite(gain) else capacity*.5
     conductance=min(2.,max(.04,load/max(5.,delta or 5.)))
     return {'conductance_kw_per_k':conductance,'observations':0,'source':'Initial emitter estimate','confidence':'Initial'}

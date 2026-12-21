@@ -8,7 +8,7 @@ from .economics import electricity_kwh, interval_kwh
 from .space_heat import compressor_kw as power
 from .building import AIR_HEAT
 from .cost_comparison import compare
-from .predictive import DEFAULTS, thermal_step, prices
+from .predictive import DEFAULTS, background_gain, thermal_step, prices
 from .adaptive import filtered_heat
 from .plan_costs import DailyReference, day_bounds, merge_usage, normalize_usage, power_steps, usage
 
@@ -230,7 +230,7 @@ class Accounting:
                 qw+=extra
         else:
             # Ordinary fixed 20°C thermostat, with no price anticipation.
-            load=m['heat_loss_kw_per_k']*(20-sample['outside'])-m.get('internal_gain_kw',0)+(20-r['room'])*m['thermal_capacity_kwh_per_k']/2
+            load=m['heat_loss_kw_per_k']*(20-sample['outside'])-background_gain(m, hour)+(20-r['room'])*m['thermal_capacity_kwh_per_k']/2
             qh=min(m['compressor_heat_kw'],max(0.,load)) if r['room']<20.2 else 0.
             if qh>0:
                 qh=max(qh,m['compressor_heat_kw']*sample['min_hz']/sample['max_hz'])
@@ -241,7 +241,7 @@ class Accounting:
         hz=sample['max_hz']*min(1.,fraction)
         r['heat'],delivered=filtered_heat(r['heat'],qh,dt,m.get('heating_lag_hours',0.))
         draw=m.get('dhw_profile',[m['dhw_draw_kw']]*24)[hour]
-        r['room'],r['tank']=thermal_step(r['room'],r['tank'],sample['outside'],dt,delivered,qw,m,draw)
+        r['room'],r['tank']=thermal_step(r['room'],r['tank'],sample['outside'],dt,delivered,qw,m,draw,hour=hour)
         return power(hz,bt12)+extra
 
     def _prune(self, now):

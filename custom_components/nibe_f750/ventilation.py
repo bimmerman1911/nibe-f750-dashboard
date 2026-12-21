@@ -9,7 +9,7 @@ from statistics import mean, median
 from .air_limit import AirLimit, IDS as AIR_IDS, INLET
 from .airflow import BS1, FAN_SPEED, FLOW, PRESETS, airflow, airflow_curve, fan_power_kw, observed_mode, snapshot_at
 from .building import MAXIMUM, planning_capacity
-from .predictive import ACTIVE_COMPRESSOR_HEAT_KW
+from .predictive import ACTIVE_COMPRESSOR_HEAT_KW, background_gain
 from .space_heat import compressor_kw
 from .building import AIR_HEAT, BT1, CONDENSER, FREQUENCY, HEARTBEAT, OUTLET, STATUS
 from .economics import Recovery, plan_limits, room_heat_shortfall, selection_key
@@ -483,7 +483,7 @@ def plan_slots(slots, context, now, earliest, model, min_hz, air_limit, evaluate
             for row in variants[depth][idx]:
                 lift = max(0., context['room'] - row['outdoor'])
                 loss = base_loss * lift + row['ventilation_loss_delta'] * (lift + row['ventilation_inlet_offset'])
-                load = max(0., loss - model.get('internal_gain_kw', 0.))
+                load = max(0., loss - background_gain(model, row.get('local_hour')))
                 capacity = row['sustained_heat_kw']
                 power = .015 * row['ventilation_max_hz'] * row['ventilation_duty']
                 energy = row['ventilation_fan_kw'] + power * min(1., load/capacity) + max(0., load-capacity)

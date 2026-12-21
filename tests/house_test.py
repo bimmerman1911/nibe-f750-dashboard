@@ -7,7 +7,7 @@ import unittest
 
 from integration_test import engine
 from adaptive_test import states_at
-from joint_scenarios_test import MODEL, NOW, joint, readings, timeline
+from joint_scenarios_test import MODEL, NOW, HeatingCurve, joint, readings, timeline, work
 from _nibe_test import adaptive, building, room_validation
 
 
@@ -43,6 +43,175 @@ def check(history, now, hours=1, error=.2, *, changed=False, outside=4., warming
 
 
 class BuildingValidationTests(unittest.TestCase):
+    def test_sparse_cold_nights_do_not_install_a_constant_extra_load(self):
+        samples = [replace(n, heat_kwh=.1*n.degree_hours+9*n.change+5.) for n in nights()]
+        fit = building.HeatBalance(.1, 9.)
+        for count in range(3, 6):
+            fit = fit.learn(samples[:count])
+            self.assertEqual(fit.internal_gain_kw, 0.)
+        fit = fit.learn(samples[:6])
+        self.assertAlmostEqual(fit.internal_gain_kw, -.15)
+
+    def test_retired_extra_loss_rechecked_once_without_changing_physics(self):
+        fit = building.HeatBalance(.1, 9., -.504, evaluated_day=8,
+                                   validation={'reason': 'Previous score retired, awaiting later nights'})
+        history = building.BuildingModel('Europe/Stockholm')
+        history.heat_balance = fit
+        for i, n in enumerate(nights()):
+            # The recent two nights are atypical. Include non-reference airflow.
+            loss = .1 + building.AIR_HEAT * 25
+            q = loss * n.degree_hours + 9 * n.change + (1.2 if i >= 6 else .08) * n.hours
+            history.nights.append(replace(n, heat_kwh=q, airflow_degree_hours=n.degree_hours * 175))
+        restored = building.BuildingModel('Europe/Stockholm')
+        legacy = history.dump()
+        del legacy['gain_windows']
+        restored.restore(legacy)
+        self.assertAlmostEqual(restored.heat_balance.internal_gain_kw, -.08)
+        self.assertEqual(restored.heat_balance.coefficients()[:2], (.1, 9.))
+        self.assertEqual(restored.heat_balance.evaluated_day, 8)
+        self.assertAlmostEqual(restored.heat_balance.validation['provisional_margin_c'], .25)
+        self.assertFalse(restored.estimate(NOW)['validated'])
+        again = building.BuildingModel('Europe/Stockholm')
+        again.restore(restored.dump())
+        self.assertEqual(restored.heat_balance, again.heat_balance)
+        history.heat_balance = replace(fit, validated_day=8)
+        again = building.BuildingModel('Europe/Stockholm')
+        legacy['heat_balance']['validated_day'] = 8
+        again.restore(legacy)
+        self.assertEqual(again.heat_balance, history.heat_balance)
+
+    def test_bad_mass_fit_can_still_identify_loss(self):
+        # A spurious negative relationship between drift and delivered energy
+        # must not disable the independent temperature-lift fit.
+        rows = [building.Night(i, 9., 9 * lift, (.13 * lift - .2) * 9 - change,
+                               change, change, 150 * 9 * lift)
+                for i, (lift, change) in enumerate(
+                    [(10., -.4), (10., .4), (20., -.4), (20., .4), (30., -.4), (30., .4)])]
+        h, c, _ = building._fit(rows, .1, 9.)
+        self.assertAlmostEqual(h, .13, delta=.01)
+        self.assertEqual(c, 9.)
+
+    def test_local_balance_uses_delivery_and_airflow_without_changing_hlc(self):
+        history = building.BuildingModel('Europe/Stockholm')
+        for day in range(4):
+            flow = 150. + day * 10
+            heat = 2. + building.AIR_HEAT * (flow - 150.) * 20 - .8
+            start = NOW + day * 86400
+            for minute in range(-65, 241):
+                history.observe(building.Reading(start + minute*60, (20., 20.), 0., heat, 0.,
+                                60., 80., flow, 30., True, False, False))
+        self.assertEqual(len(history.gain_windows), 4)
+        self.assertEqual(history.heat_balance.coefficients(), (.1, 9., 0.))
+        at = NOW + 4*86400
+        profile = history.background(at, {})
+        self.assertAlmostEqual(profile[3]['gain_kw'], .8 * 3 / 5)
+        self.assertTrue(all(b['gain_kw'] == 0. for b in profile if b['from_hour'] != 12))
+        # A new baseline should absorb a previous bias, never count it twice.
+        history.heat_balance = replace(history.heat_balance, internal_gain_kw=.8)
+        self.assertAlmostEqual(history.background(at, {})[3]['gain_kw'], .8)
+        restored = building.BuildingModel('Europe/Stockholm')
+        restored.restore(json.loads(json.dumps(history.dump())))
+        restored.merge(history)
+        self.assertEqual(restored.gain_windows, history.gain_windows)
+        self.assertEqual(restored.background(at + 22*86400, {})[3]['days'], 0)
+
+    def test_reject_contaminated_windows_and_unsupported_gains(self):
+        model = building.BuildingModel('Europe/Stockholm')
+        for day, problem in enumerate(('inline', 'gap', 'fire', 'flow')):
+            for minute in range(-65, 241):
+                bad = 100 <= minute < 120
+                reading = building.Reading(NOW+day*86400+minute*60, (20.,20.), 0., 1.,
+                    1. if bad and problem == 'inline' else 0., 40., 80.,
+                    None if bad and problem == 'flow' else 150., 30., True, False, False)
+                model.observe(None if bad and problem == 'gap' else reading, bad and problem == 'fire')
+        self.assertFalse(model.gain_windows)
+        today = datetime.fromtimestamp(NOW, model.zone).date().toordinal()
+        for d, heat in enumerate((5., 5., 9.)):
+            model.gain_windows.append(building.GainWindow(today-3+d, 3, 4., 80., 0., 0.,
+                                                           (heat,) * len(adaptive.LAGS)))
+        # A colder later day cannot confirm an optimistic gain.
+        self.assertEqual(model.background(NOW, {})[3]['gain_kw'], 0.)
+        model.gain_windows.clear()
+        for d in range(6):
+            model.gain_windows.append(building.GainWindow(today-6+d, 3, 4., 80., 0., 0.,
+                                                           (12.,) * len(adaptive.LAGS)))
+        self.assertAlmostEqual(model.background(NOW, {})[3]['gain_kw'], -.65)
+
+    def test_matched_forecasts_correct_both_ways_without_stacking(self):
+        for error in (-.08, .08):
+            model = building.BuildingModel('Europe/Stockholm')
+            checks = room_validation.RoomValidation()
+            for i in range(4):
+                start = NOW + i * 3600
+                issued = forecast(start, 1)
+                issued['model']['background_gain_kw'] = [0.] * 6
+                checks.capture(issued)
+                for minute in range(1, 61):
+                    now = start + minute * 60
+                    states = states_at(now, outdoor=4.)
+                    states[engine.ROOM1].state = str(20.1-error)
+                    states[engine.ROOM2].state = str(18.9-error)
+                    checks.observe(states, now, SimpleNamespace(heat=2., inline=0.), False, True)
+            saved = room_validation.RoomValidation()
+            saved.restore(json.loads(json.dumps(checks.records)))
+            params = model.heat_balance.parameters()
+            feedback = saved.gain_feedback(now, params, model.zone)
+            self.assertEqual(len(feedback[3]), 4)
+            self.assertAlmostEqual(model.background(now, feedback)[3]['gain_kw'], .12 if error < 0 else -.12)
+            # A correction already in the issued prediction is part of the level.
+            for row in saved.records:
+                row['issued_gains'][3] = 9*error
+            self.assertAlmostEqual(saved.gain_feedback(now, params, model.zone)[3][0], 0.)
+            for row in saved.records:
+                row['targets']['1']['flags'] = ['changed_commands']
+            self.assertFalse(saved.gain_feedback(now, params, model.zone))
+
+    def test_weather_and_output_errors_are_removed_from_feedback(self):
+        model = building.BuildingModel('Europe/Stockholm')
+        params = model.heat_balance.parameters()
+        checks = room_validation.RoomValidation()
+        issued = forecast(NOW, 1)
+        issued['model']['background_gain_kw'] = [0.] * 6
+        checks.capture(issued)
+        # A cooler outdoor temperature and a weaker compressor explain the
+        # whole room miss once the heating system's one-hour lag is included.
+        _, shortfall = adaptive.filtered_heat(0., .2, 1., 1.)
+        error = (.1 * .5 + shortfall) / 9.
+        for minute in range(1, 61):
+            now = NOW + minute*60
+            states = states_at(now, outdoor=3.5)
+            states[engine.ROOM1].state = str(20.1-error)
+            states[engine.ROOM2].state = str(18.9-error)
+            checks.observe(states, now, SimpleNamespace(heat=1.8, inline=0.), False, True)
+        self.assertAlmostEqual(checks.gain_feedback(now, params, model.zone)[3][0], 0.)
+        self.assertFalse(checks.gain_feedback(now+49*3600, params, model.zone))
+
+    def test_gain_history_rejects_bad_rows_and_repeated_local_day(self):
+        history = building.BuildingModel('Europe/Stockholm')
+        d = datetime.fromtimestamp(NOW, history.zone).date().toordinal() - 1
+        history.gain_windows.append(building.GainWindow(d, 1, 4., 80., 0., 0.,
+                                                          (8.,) * len(adaptive.LAGS)))
+        data = history.dump()
+        row, = data['gain_windows']
+        data['gain_windows'] = [row, row, dict(row, block=6), dict(row, delivered=[float('nan')]*5),
+                                dict(row, block=0, hours=5.), dict(row, block=0, hours=3.)]
+        restored = building.BuildingModel('Europe/Stockholm')
+        restored.restore(data)
+        self.assertEqual(restored.gain_windows, history.gain_windows)
+
+    def test_planner_and_native_curve_use_the_same_local_gain(self):
+        states = readings(room=20., tank=52., q=2.)
+        curve = HeatingCurve(0., 34., .6, 1.6, 30, 6., True)
+        for strategy in ('steady', curve):
+            def run(**options):
+                return joint._search(timeline(count=8), states, NOW, {**MODEL, **options},
+                                     budget=work.PlanningBudget(2.), width=1, strategy=strategy)
+            corrected = run(background_gain_kw=[0.,0.,0.,.6,0.,0.])
+            equivalent = run(internal_gain_kw=.6)
+            self.assertAlmostEqual(corrected['terminal_state']['room_c'], equivalent['terminal_state']['room_c'])
+            self.assertAlmostEqual(corrected['model_cost'], equivalent['model_cost'])
+            self.assertLess(corrected['heat_balance']['net_heat_loss_kwh'], run()['heat_balance']['net_heat_loss_kwh'])
+
     def test_exact_bounded_parameters_on_two_later_nights(self):
         rows = nights()
         fit = building.HeatBalance(.1, 9.).learn(rows)

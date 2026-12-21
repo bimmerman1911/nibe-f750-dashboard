@@ -230,7 +230,13 @@ class Controller:
         bank = next(b for b in self.learner.banks if b['lag'] == fit.heating_lag_hours)
         model['initial_heat_kw'] = bank['heat']
         validated = self.room_checks.summary(now, fit.parameters())
-        model['room_recovery_margin_c'] = validated['recovery_margin_c']
+        provisional = (fit.validation or {}).get('provisional_margin_c', 0.)
+        if not isinstance(provisional, (int, float)) or not 0 <= provisional <= .25:
+            provisional = 0.
+        model['room_recovery_margin_c'] = max(provisional, validated['recovery_margin_c'])
+        feedback = self.room_checks.gain_feedback(now, fit.parameters(), self.building.zone)
+        profile = self.building.background(now, feedback)
+        model['background_gain_kw'] = [row['gain_kw'] for row in profile]
         return model
 
     def learning_diagnostics(self):
@@ -238,6 +244,9 @@ class Controller:
         diagnostics['model'] = self._house_parameters(self.clock())
         diagnostics['bank_training_error_c'] = diagnostics.pop('response_error_c')
         diagnostics['night_validation'] = self.building.heat_balance.validation
+        feedback = self.room_checks.gain_feedback(self.clock(), self.building.heat_balance.parameters(),
+                                                  self.building.zone)
+        diagnostics['background_heat'] = self.building.background(self.clock(), feedback)
         hourly = self.room_checks.summary(self.clock(), self.building.heat_balance.parameters())['horizons']['1h']
         count = sum(row['reports'] for row in hourly.values())
         diagnostics['response_error_c'] = (round(sum(row['reports'] * (row['mae_c'] or 0.) for row in hourly.values())

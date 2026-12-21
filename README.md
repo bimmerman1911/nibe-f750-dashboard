@@ -23,6 +23,18 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Learning when the house warms or cools — v0.58.0
+
+**Update in Marketplace and restart Home Assistant.** Smart Control reuses saved observations and checks up to nine days of available Recorder history. No new sensors, options or changes to the pump are needed.
+
+The building heat-loss coefficient still changes slowly, using overnight measurements and two later nights to check each change. If the observations cannot reliably identify both heat loss and thermal mass, the controller retries with the mass held fixed. An old, unvalidated extra loss is checked once against the median of the saved airflow-qualified nights. When fewer than six are available, the unsupported extra loss is retired. A temporary compressor recovery margin of up to 0.25°C protects the colder room until two new qualifying nights are evaluated. The inline-heater minimum stays separate.
+
+Smart Control also measures how much warmer or colder the rooms end up than expected for the outdoor temperature, airflow and estimated heat delivered. It accounts for heat still in the heating system. Every four hours of local time has a separate estimate. At least three days of observations are needed for a recurring adjustment, with the most recent day or two reserved to check it. Gaps, unusual warming and inline heat interrupt learning. These estimates include unmeasured sources of heat and possible errors in estimated heat delivery.
+
+The controller checks earlier one-hour forecasts against both room sensors. Three or more independent, comparable hours can refine the estimate by up to 0.12 kW in either direction. The total adjustment is capped at 0.65 kW and at the equivalent of 0.3°C per four hours. Heating, ventilation and the Default comparison share the same estimates.
+
+Download diagnostics to inspect `learning.background_heat` for each time period and `learning.night_validation` for the overnight model. Positive background gains reduce the predicted heating requirement. Forecast accuracy still depends on weather, available sensor history and how closely the heat pump follows the plan.
+
 ## Estimated cost today — v0.57.0
 
 The planner and dashboard count the compressor, inline heater and exhaust fan at each interval's electricity price. Circulation pump power is outside both estimates. The planner uses the full available forecast. The card covers the local calendar day, including 23- and 25-hour days.

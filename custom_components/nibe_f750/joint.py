@@ -16,7 +16,7 @@ from .offset import inputs
 from .native import (response_step, emitter_estimate, attainable_supply, primary_degree_minutes_step,
                      modulating_supply)
 from .adaptive import filtered_heat, sharing_response, shunt_evidence
-from .predictive import DEFAULTS, MARKET_HORIZON_SECONDS, thermal_step
+from .predictive import DEFAULTS, MARKET_HORIZON_SECONDS, background_gain, thermal_step
 from .dhw import policy, charge, next_deadline
 from .defrost import overlap
 from .timing import improve as improve_timing
@@ -499,10 +499,11 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     def efficiency_table(chunk):
         return tables.get(chunk.get('ventilation_airflow_m3h', measured_flow))
 
-    def heat_loss(chunk, room):
+    def net_load(chunk, room):
         delta = chunk.get('ventilation_loss_delta', 0.)
         return (max(.001, m['heat_loss_kw_per_k'] + delta) * (room - chunk['outdoor'])
-                + delta * chunk.get('ventilation_inlet_offset', 0.))
+                + delta * chunk.get('ventilation_inlet_offset', 0.)
+                - background_gain(m, chunk['local_hour']))
 
     stored_heat = (m['initial_heat_kw'] if m.get('active_compressor_heat_kw') is not None
                    else m['initial_heat_kw'] * heat_ratio(slots[0]))
@@ -571,7 +572,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     # Value the same deficit identically even if a candidate changes the
     # fan preset during the last minutes before the forecast ends.
     tail_price = market.terminal_price
-    last_slot = market.recovery
+    last_slot = {**market.recovery, 'local_hour': datetime.fromtimestamp(end - .001, zone).hour}
     reference_heat = native_capacity(last_slot)*heat_ratio(last_slot)
     reference_speed = last_slot.get('ventilation_max_hz', max_hz)
     # Charge scales both water output and compressor Hz by the same fraction.
@@ -584,7 +585,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     recovery_space_cop = max(1.5, reference_heat / max(.1, reference_power))
     heat_price = tail_price / recovery_space_cop
     def heat_in_transit(n):
-        load=max(0,heat_loss(last_slot,n.room)-m.get('internal_gain_kw',0.))
+        load=max(0,net_load(last_slot,n.room))
         return max(0,n.stored-load)*m.get('heating_lag_hours',0.)
     def terminal(n):
         deficit=max(0,(recovery_room_min-cold_room(n))*m['thermal_capacity_kwh_per_k']-heat_in_transit(n))
@@ -667,7 +668,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 cheap=chunks[0]['price']<=market.bands(cursor)[1]
                 preferred=m['room_target_c'] if cheap else m['room_min_c']+uncertainty+.3
                 relative_room = cold_room(previous, setpoint_difference if cheap else 0.)
-                load=heat_loss(chunks[0],preferred)-m.get('internal_gain_kw',0.)
+                load=net_load(chunks[0],preferred)
                 need=max(0.,min(first_cap,(load+(preferred-relative_room)*m['thermal_capacity_kwh_per_k']/2)/first_ratio))
                 desired_supply=indoor_mean+need/conductance+1.5
                 wanted=(desired_supply-base)/gain
@@ -685,7 +686,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 cheap=value>=.5
                 delay=max(.5,m.get('heating_lag_hours',1.))
                 measured_cold = cold_room(previous)
-                load=max(0.,heat_loss(chunks[0],measured_cold)-m.get('internal_gain_kw',0.))
+                load=max(0.,net_load(chunks[0],measured_cold))
                 stored_delta = (previous.stored-load)*delay/m['thermal_capacity_kwh_per_k']
                 projected = measured_cold + stored_delta
                 projected_for_target = cold_room(previous, value * setpoint_difference) + stored_delta
@@ -721,7 +722,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 available, _, _ = space_heating_estimate(
                     first_hz, previous.supply+1.5, available, chunks[0], first_efficiency)
             if (strategy == 'steady' or dispatch_target) and not holding:
-                load = max(0., heat_loss(chunks[0], indoor_mean) - m['internal_gain_kw'])
+                load = max(0., net_load(chunks[0], indoor_mean))
                 target_room = min(m['room_target_c'], m['room_min_c'] + uncertainty + .45)
                 delay = min(1., m['heating_lag_hours'])
                 projected = cold + (previous.stored-load)*delay/m['thermal_capacity_kwh_per_k']
@@ -759,8 +760,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                 >= (max(lowest, after_reduction) if v < previous.offset else lowest)]
                     options = eligible or levels[-1:]
                     offsets = sorted(options, key=lambda v: abs(base+gain*v-desired))[:3 if dispatch_target and not limited else 1]
-            load_at_minimum = max(0., heat_loss(chunks[0],m['room_min_c'])
-                                   - m['internal_gain_kw'])
+            load_at_minimum = max(0., net_load(chunks[0],m['room_min_c']))
             protect = (not native_reference and not holding and 'sustained_heat_kw' in chunks[0] and available <= load_at_minimum
                        and cold <= m['room_min_c'] + .6 and warm <= m['room_max_c'])
             drive_capacity = False
@@ -769,7 +769,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 # model, driven by available heat and room headroom. It must
                 # complete even if the optional price search runs out of time.
                 delay = max(.5, m['heating_lag_hours'])
-                load = heat_loss(chunks[0], indoor_mean) - m['internal_gain_kw']
+                load = net_load(chunks[0], indoor_mean)
                 headroom = m['room_max_c'] - uncertainty - warm
                 warming = max(0., previous.stored - load) * delay / m['thermal_capacity_kwh_per_k']
                 room_heat = min(available, max(0., load + (headroom - warming) * m['thermal_capacity_kwh_per_k'] / delay))
@@ -893,7 +893,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                 heating_minutes += h*60*(1.-blocked)
                                 high_minutes += h*60*(1.-blocked)*(compressor >= .85*chunk_cap)
                             stored,delivered=filtered_heat(stored,production+extra,h,m.get('heating_lag_hours',1.))
-                            r,w=thermal_step(r,w,chunk['outdoor'],h,delivered,qw,m,draw,vent_delta,inlet_offset)
+                            r,w=thermal_step(r,w,chunk['outdoor'],h,delivered,qw,m,draw,vent_delta,inlet_offset,
+                                             chunk['local_hour'])
                             energy+=(power+extra+water_aux)*h;extra_energy+=(extra+water_aux)*h
                             water_aux_energy += water_aux*h
                             water_heat += (qw - water_aux) * h

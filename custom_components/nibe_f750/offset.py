@@ -7,7 +7,7 @@ import math
 from statistics import median
 from .engine import C1, REQUIRED, SUPPLY, PRIORITY, fresh, number, offset_levels
 from .adaptive import bounded, filtered_heat
-from .predictive import DEFAULTS, thermal_step
+from .predictive import DEFAULTS, background_gain, thermal_step
 from .dhw import policy, charge
 from .native import emitter_estimate, primary_degree_minutes_step
 from .native_curve import planning_curve
@@ -224,7 +224,7 @@ def plan_offsets(result,states,now,response,min_hz,max_hz,budget=None):
     room=result['initial_room'];water=result['initial_water']
     room_ids=('sensor.ovanvaning_temperature','sensor.nedervaning_temperature')
     spread=max(abs(float(states[e].state)-room) for e in room_ids)
-    base_load=max(.1,m['heat_loss_kw_per_k']*(room-sample['outside'])-m.get('internal_gain_kw',0))
+    base_load=max(.1,m['heat_loss_kw_per_k']*(room-sample['outside'])-background_gain(m, slots[0].get('local_hour')))
     # Effective emitter conductance: prevents instantaneous water/room response.
     conductance=bounded(base_load/max(5,sample['supply']-room),.05,1.)
     initial={'room':room,'water':water,'dm':sample['dm'],'supply':sample['supply'],
@@ -278,7 +278,7 @@ def plan_offsets(result,states,now,response,min_hz,max_hz,budget=None):
                     supply=bounded(supply+bounded((equilibrium-supply)*(1-math.exp(-h/.5)),-120*h,120*h),15,80)
                     stored,delivered=filtered_heat(stored,q,h,m.get('heating_lag_hours',1))
                     draw=m.get('dhw_profile',[m['dhw_draw_kw']]*24)[slot.get('local_hour',0)]
-                    r,w=thermal_step(r,w,slot['outdoor'],h,delivered,water_heat,m,draw)
+                    r,w=thermal_step(r,w,slot['outdoor'],h,delivered,water_heat,m,draw,hour=slot.get('local_hour'))
                     hz=max_hz*water_fraction if dhw else max_hz*compressor/cap
                     bt12=m.get('dhw_supply_c',55) if dhw else supply
                     extra=water_inline if dhw else auxiliary

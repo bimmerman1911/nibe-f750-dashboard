@@ -12,6 +12,7 @@ DEFAULTS = {'heat_loss_kw_per_k': .10, 'thermal_capacity_kwh_per_k': 9.,
 
 # DEFAULTS also defines the units of the existing native offset simulation.
 ACTIVE_COMPRESSOR_HEAT_KW = 2.4
+GAIN_BLOCK_HOURS = 4
 # Two published market dates can cover 49 real hours at the autumn clock change.
 MARKET_HORIZON_SECONDS = 49 * 3600.
 
@@ -115,13 +116,20 @@ def timeline_from_points(price_rows, forecast, now, *, end_at=None, max_weather_
     return slots
 
 
+def background_gain(model, hour):
+    profile = model.get('background_gain_kw')
+    if profile and hour is not None:
+        return profile[hour // GAIN_BLOCK_HOURS]
+    return model.get('internal_gain_kw', 0.)
+
+
 def thermal_step(room, tank, outdoor, dt, heat, water_heat, model, draw=None,
-                 ventilation_delta=0., inlet_offset=0.):
+                 ventilation_delta=0., inlet_offset=0., hour=None):
     h,c=model['heat_loss_kw_per_k'],model['thermal_capacity_kwh_per_k']
     h=max(.001,h + ventilation_delta)
     heat -= ventilation_delta * inlet_offset
     decay=math.exp(-h/c*dt)
-    room=outdoor+(room-outdoor)*decay+(heat+model.get('internal_gain_kw',0))/h*(1-decay)
+    room=outdoor+(room-outdoor)*decay+(heat+background_gain(model, hour))/h*(1-decay)
     demand=model['dhw_draw_kw'] if draw is None else draw
     return room,tank_step(tank,dt,water_heat,model,demand)
 
@@ -200,7 +208,8 @@ def plan(slots, room, tank, max_hz=84., model=None, beam=64, min_hz=20., budget=
                         continue
                     stored,delivered=filtered_heat(prev.heat,qh,s['dt'],m.get('heating_lag_hours',0.))
                     draw=profile[s.get('local_hour',0)] if profile is not None else m['dhw_draw_kw']
-                    nr,nw=thermal_step(prev.room,prev.water,s['outdoor'],s['dt'],delivered,qw,m,draw)
+                    nr,nw=thermal_step(prev.room,prev.water,s['outdoor'],s['dt'],delivered,qw,m,draw,
+                                       hour=s.get('local_hour'))
                     if not (min(room,16.) if recovery else min(room,m['room_min_c']))-1e-7<=nr<=max(room,m['room_max_c'])+1e-7:
                         continue
                     if not (min(tank,30.) if recovery else min(tank,m['tank_min_c']))-1e-7<=nw<=max(tank,m['tank_max_c'])+1e-7:

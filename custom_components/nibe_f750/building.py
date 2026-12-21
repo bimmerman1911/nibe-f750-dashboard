@@ -12,7 +12,7 @@ from .defrost import DROP, DefrostHistory
 from .air_limit import AirLimit, IDS as AIR_IDS, INLET
 from .airflow import BS1, FAN_SPEED, FLOW, airflow, observed_mode, snapshot_at
 from .engine import PRIORITY, ROOM1, ROOM2, SUPPLY, fresh, number
-from .predictive import ACTIVE_COMPRESSOR_HEAT_KW, DEFAULTS
+from .predictive import ACTIVE_COMPRESSOR_HEAT_KW, DEFAULTS, GAIN_BLOCK_HOURS
 from .space_heat import SpaceHeatHistory, compressor_kw
 
 OUTLET = 'sensor.vp_extract_air_bt21'
@@ -32,7 +32,9 @@ SUSTAINED_COMPRESSOR_HEAT_KW = 2.0
 SUSTAINED_REFERENCE_HZ = 70.
 AIR_HEAT = .00034  # kW per (m³/h × K)
 REFERENCE_FLOW = 150.  # The persistent HLC is expressed at this airflow.
-HISTORY_VERSION = 7
+HISTORY_VERSION = 8
+GAIN_DAYS = 21
+GAIN_BLOCKS = 24 // GAIN_BLOCK_HOURS
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,33 @@ class Night:
 
 
 @dataclass(frozen=True)
+class GainWindow:
+    """Observed energy balance over one local time block, independent of any plan."""
+    day: int
+    block: int
+    hours: float
+    degree_hours: float
+    ventilation_kwh: float
+    change: float
+    delivered: tuple[float, ...]
+
+    def residual_kw(self, fit):
+        # A positive residual means that, given the *actual* weather and
+        # estimated delivered heat, the rooms ended up warmer than modelled.
+        loss = fit.heat_loss_kw_per_k * self.degree_hours + self.ventilation_kwh
+        heat = self.delivered[LAGS.index(fit.heating_lag_hours)]
+        return (loss + fit.thermal_capacity_kwh_per_k * self.change - heat) / self.hours - fit.internal_gain_kw
+
+    def valid(self):
+        return (type(self.day) is int and 0 < self.day <= 3652059
+                and type(self.block) is int and 0 <= self.block < GAIN_BLOCKS
+                and 3.5 <= self.hours <= 4.25 and 5 <= self.degree_hours / self.hours <= 65
+                and -100 <= self.ventilation_kwh / self.degree_hours / AIR_HEAT <= 350
+                and abs(self.change) <= 2. and len(self.delivered) == len(LAGS)
+                and all(0 <= q <= 8 * self.hours for q in self.delivered))
+
+
+@dataclass(frozen=True)
 class Capacity:
     end: float
     hours: float
@@ -145,11 +174,11 @@ class Capacity:
     reported_limit: float | None = None
 
 
-def _fit(nights, prior_h, prior_c):
+def _fit(nights, prior_h, prior_c, *, fixed_mass=False):
     """Fit Q = H × degree-hours + C × temperature change − gains × hours."""
     lift = [n.degree_hours / n.hours for n in nights]
     rates = [n.change / n.hours for n in nights]
-    fit_mass = max(rates) - min(rates) >= .06
+    fit_mass = not fixed_mass and max(rates) - min(rates) >= .06
     center = median(lift)
     rows = [(1., (d - center) / 10.) for d in lift]
     prior = (prior_h * center, 10. * prior_h)
@@ -186,6 +215,10 @@ def _fit(nights, prior_h, prior_c):
         weights = [min(1., .25 / max(error, 1e-6)) for error in errors]
     if .02 <= h <= .6 and (not fit_mass or 3 <= c <= 70) and -1.5 <= gain <= 2.5:
         return h, c, gain
+    if fit_mass:
+        # Room drift can be strongly correlated with the weather. If the
+        # joint fit is unphysical, try the slope at the existing mass.
+        return _fit(nights, prior_h, prior_c, fixed_mass=True)
     return None
 
 
@@ -228,6 +261,33 @@ class HeatBalance:
                 'thermal_capacity_kwh_per_k': self.thermal_capacity_kwh_per_k,
                 'internal_gain_kw': self.internal_gain_kw, 'heating_lag_hours': self.heating_lag_hours}
 
+    def retire_legacy_loss(self, nights):
+        """Retire the old five-night extra load without changing the saved HLC."""
+        check = self.validation or {}
+        if self.validated_day or self.internal_gain_kw >= 0 or check.get('accepted'):
+            return self
+        # Negative gains can compensate for missing losses or errors in
+        # estimated heat. Keep only the amount supported by the full history.
+        usable = [n for n in nights if n.airflow_degree_hours is not None
+                  and (n.delivered_by_lag is not None or self.heating_lag_hours == 1.)]
+        levels = [(self.heat_loss_kw_per_k * n.degree_hours +
+                   self.thermal_capacity_kwh_per_k * n.change -
+                   n.with_lag(self.heating_lag_hours).reference_heat_kwh) / n.hours for n in usable]
+        level = min(0., median(levels)) if len(levels) >= 6 else 0.
+        if level <= self.internal_gain_kw:
+            return self
+        cutoff = max([self.evaluated_day] + [n.day for n in usable])
+        revised = replace(self, internal_gain_kw=level, evaluated_day=cutoff, holdout_mae_c=None)
+        # This is an in-sample check, never a validation. Protect the colder
+        # room until the next two unseen nights have tested the deployed fit.
+        margin = .25
+        if len(usable) >= 6:
+            change = _night_score(usable, revised)['cold_risk_c'] - _night_score(usable, self)['cold_risk_c']
+            margin = min(.25, max(0., change))
+        return replace(revised, validation={'reason': 'Rebased legacy extra loss, awaiting later nights',
+                       'previous_gain_kw': self.internal_gain_kw, 'airflow_nights': len(levels),
+                       'provisional_margin_c': margin})
+
     def _bounded(self, train, fit, lag):
         old_loss, old_mass, gain = self.coefficients()
         loss = _toward(old_loss, fit[0], min(.005, old_loss * .05))
@@ -256,7 +316,11 @@ class HeatBalance:
             # night untouched so it can form the first unseen pair.
             if len(known) == 7 or self.validation and self.validation.get('holdout_days'):
                 return self
-            seeded = self._bounded(ordered, self.coefficients(), 1.)
+            seeded = self._bounded(known if len(known) >= 3 else ordered, self.coefficients(), 1.)
+            # A few cold nights must not create another persistent extra load.
+            if len(known) < 6 and seeded.internal_gain_kw < 0:
+                seeded = replace(seeded, internal_gain_kw=max(seeded.internal_gain_kw,
+                                                               min(0., self.internal_gain_kw)))
             return replace(seeded, evaluated_day=day,
                            validation={'reason': 'Waiting for eight airflow-qualified nights'})
         train, test = known[:-2], known[-2:]
@@ -278,23 +342,26 @@ class HeatBalance:
             training_error = _night_score(train, trial)['mae_c']
             candidates.append((training_error, abs(lag - self.heating_lag_hours), trial))
         selected = self
+        fitted_loss = enough_span and bool(candidates)
         if not candidates:
-            check['reason'] = 'Training fit outside physical bounds'
+            # A poorly identified slope must not freeze the background
+            # indefinitely. Leave the physical parameters and lag alone.
+            rows = [n.with_lag(self.heating_lag_hours) for n in train]
+            candidate = self._bounded(rows, self.coefficients(), self.heating_lag_hours)
         else:
             candidate = min(candidates, key=lambda row: row[:2])[2]
-            score = _night_score(test, candidate)
-            check.update(challenger=score, challenger_parameters=candidate.parameters(),
-                         heat_loss_span_sufficient=enough_span)
-            if score['mae_c'] > .5 or score['worst_c'] > .6 or abs(score['bias_c']) > .25:
-                check['reason'] = 'Later temperature error exceeds limits'
-            elif score['mae_c'] >= previous['mae_c'] - 1e-6:
-                check['reason'] = 'No improvement on later nights'
-            elif score['cold_risk_c'] > previous['cold_risk_c'] + 1e-8:
-                check['reason'] = 'Greater risk of overpredicting the colder room'
-            else:
-                selected = replace(candidate, validated_day=test[-1].day if enough_span else self.validated_day)
-                check.update(accepted=True, reason='Accepted' if enough_span else
-                             'Insufficient temperature range for heat loss, updated background only')
+        score = _night_score(test, candidate)
+        check.update(challenger=score, challenger_parameters=candidate.parameters(),
+                     heat_loss_span_sufficient=enough_span, fitted_loss=fitted_loss)
+        if score['mae_c'] > .5 or score['worst_c'] > .6 or abs(score['bias_c']) > .25:
+            check['reason'] = 'Later temperature error exceeds limits'
+        elif score['mae_c'] >= previous['mae_c'] - 1e-6:
+            check['reason'] = 'No improvement on later nights'
+        elif score['cold_risk_c'] > previous['cold_risk_c'] + 1e-8:
+            check['reason'] = 'Greater risk of overpredicting the colder room'
+        else:
+            selected = replace(candidate, validated_day=test[-1].day if fitted_loss else self.validated_day)
+            check.update(accepted=True, reason='Accepted' if fitted_loss else 'Updated background only')
         check['deployed'] = _night_score(test, selected)
         return replace(selected, evaluated_day=test[-1].day,
                        holdout_mae_c=check['deployed']['mae_c'], validation=check)
@@ -354,6 +421,8 @@ class BuildingModel:
         self.heat_balance = HeatBalance(*(options.get(key, DEFAULTS[key])
                                          for key in ('heat_loss_kw_per_k', 'thermal_capacity_kwh_per_k')))
         self.nights = deque(maxlen=45)
+        self.gain_windows = deque(maxlen=GAIN_DAYS * GAIN_BLOCKS)
+        self.window = None
         self.capacity = deque(maxlen=96)
         self.space_heat = SpaceHeatHistory()
         self.frost = DefrostHistory()
@@ -369,6 +438,7 @@ class BuildingModel:
 
     def dump(self):
         return {'nights': [asdict(n) for n in self.nights], 'capacity': [asdict(c) for c in self.capacity],
+                'gain_windows': [asdict(w) for w in self.gain_windows],
                 'history_version': HISTORY_VERSION, 'history_checked': self.history_checked,
                 'heat_balance': asdict(self.heat_balance), 'defrost': self.frost.dump(),
                 'space_heat_runs': [asdict(r) for r in self.space_heat.runs]}
@@ -377,6 +447,16 @@ class BuildingModel:
         if not data:
             return
         self.frost.restore(data.get('defrost') if isinstance(data, dict) else None)
+        if isinstance(data, dict) and isinstance(data.get('gain_windows'), list):
+            windows = {}
+            for row in data['gain_windows'][-self.gain_windows.maxlen:]:
+                try:
+                    w = GainWindow(**row)
+                    if w.valid():
+                        windows[w.day, w.block] = replace(w, delivered=tuple(w.delivered))
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+            self.gain_windows.extend(windows[key] for key in sorted(windows))
         try:
             nights = []
             for row in data['nights']:
@@ -424,7 +504,7 @@ class BuildingModel:
                     and fit.heating_lag_hours in LAGS
                     and (fit.validation is None or isinstance(fit.validation, dict))
                     and (fit.holdout_mae_c is None or isfinite(fit.holdout_mae_c) and fit.holdout_mae_c >= 0)):
-                self.heat_balance = fit
+                self.heat_balance = fit if 'gain_windows' in data else fit.retire_legacy_loss(self.nights)
                 return
         except (KeyError, TypeError, ValueError):
             pass
@@ -444,6 +524,9 @@ class BuildingModel:
                 cycles[key] = c
         self.nights.clear()
         self.nights.extend(sorted(nights.values(), key=lambda n: n.day))
+        windows = {(w.day, w.block): w for source in (history, self) for w in source.gain_windows}
+        self.gain_windows.clear()
+        self.gain_windows.extend(windows[key] for key in sorted(windows))
         self.capacity.clear()
         self.capacity.extend(sorted(cycles.values(), key=lambda c: c.end))
         self.space_heat.merge(history.space_heat)
@@ -458,6 +541,7 @@ class BuildingModel:
             self.cycle = None
             if disturbed:
                 self.night = None
+                self.window = None
             if self.missing_since is None and self.previous is not None:
                 self.missing_since = self.previous.time
             return
@@ -480,6 +564,7 @@ class BuildingModel:
             self.recent_capacity = (current.time, heat)
         if previous is None or not 30 <= current.time - previous.time <= 600:
             self._finish_night()
+            self.window = None
             self.cycle = None
             self.space_heat.reset_windows()
             self.continuous_hours = 0.
@@ -496,42 +581,75 @@ class BuildingModel:
             self._capacity(previous, current, hours)
             if self.space_heat.observe(previous, current):
                 self.revision += 1
-        self._overnight(previous, current, hours, old_heat, disturbed)
+        self._balance(previous, current, hours, old_heat, disturbed)
 
-    def _overnight(self, previous, current, hours, old_heat, disturbed):
+    def _balance(self, previous, current, hours, old_heat, disturbed):
         local = datetime.fromtimestamp(current.time, self.zone)
         day = (local.date() - timedelta(days=local.hour < 12)).toordinal()
         if self.night is not None and (self.night['day'] != day or 7 <= local.hour < 22):
             self._finish_night()
-        if 7 <= local.hour < 22 or self.continuous_hours < 1.:
+        if self.continuous_hours < 1.:
             return
         if (disturbed or max(previous.inline, current.inline) > .05
                 or max(abs(a - b) for a, b in zip(previous.rooms, current.rooms)) > .3
                 or abs(previous.outside - current.outside) > 3):
             # The balance cannot bridge a large unobserved input or an inline run.
             self.night = None
+            self.window = None
             return
         room = sum(current.rooms) / 2
         previous_room = sum(previous.rooms) / 2
         lift = (room + previous_room - current.outside - previous.outside) / 2
         if not 5 <= lift <= 65:
             self.night = None
+            self.window = None
             return
-        if self.night is None:
-            self.night = {'day': day, 'hours': 0., 'degree_hours': 0., 'heat_kwh': 0.,
-                          'airflow_degree_hours': 0.,
-                          'start_room': previous_room, 'start_heat': old_heat,
-                          'start_coldest': min(previous.rooms)}
-        self.night['hours'] += hours
-        self.night['degree_hours'] += lift * hours
-        self.night['heat_kwh'] += (previous.heat + current.heat) / 2 * hours
-        if previous.flow is None or current.flow is None:
-            self.night['airflow_degree_hours'] = None
-        elif self.night['airflow_degree_hours'] is not None:
-            self.night['airflow_degree_hours'] += (previous.flow + current.flow) / 2 * lift * hours
-        self.night['room'] = room
-        self.night['coldest'] = min(current.rooms)
-        self.night['end_heat'] = self.heat_by_lag
+
+        def integrate(row, date):
+            if row is None:
+                row = {'day': date, 'hours': 0., 'degree_hours': 0., 'heat_kwh': 0.,
+                       'airflow_degree_hours': 0., 'start_room': previous_room,
+                       'start_heat': old_heat, 'start_coldest': min(previous.rooms)}
+            row['hours'] += hours
+            row['degree_hours'] += lift * hours
+            row['heat_kwh'] += (previous.heat + current.heat) / 2 * hours
+            if previous.flow is None or current.flow is None:
+                row['airflow_degree_hours'] = None
+            elif row['airflow_degree_hours'] is not None:
+                row['airflow_degree_hours'] += (previous.flow + current.flow) / 2 * lift * hours
+            row['room'] = room
+            row['coldest'] = min(current.rooms)
+            row['end_heat'] = self.heat_by_lag
+            return row
+
+        if not 7 <= local.hour < 22:
+            self.night = integrate(self.night, day)
+
+        # Attribute the interval ending on a boundary to the previous block.
+        # Never stretch a short day or squeeze a long DST day into four hours.
+        start = datetime.fromtimestamp(previous.time, self.zone)
+        date, block = start.date().toordinal(), start.hour // GAIN_BLOCK_HOURS
+        if hours > 3 / 60 or previous.flow is None or current.flow is None:
+            self.window = None
+            return
+        if self.window and (self.window['day'], self.window['block']) != (date, block):
+            self.window = None
+        self.window = integrate(self.window, date)
+        self.window['block'] = block
+        if (date, block) != (local.date().toordinal(), local.hour // GAIN_BLOCK_HOURS):
+            row, self.window = self.window, None
+            ventilation = AIR_HEAT * (row['airflow_degree_hours'] - REFERENCE_FLOW * row['degree_hours'])
+            window = GainWindow(date, block, row['hours'], row['degree_hours'], ventilation,
+                                room - row['start_room'], self._delivered(row))
+            if window.valid() and (not self.gain_windows or
+                    (date, block) > (self.gain_windows[-1].day, self.gain_windows[-1].block)):
+                self.gain_windows.append(window)
+                self.revision += 1
+
+    @staticmethod
+    def _delivered(row):
+        return tuple(max(0., row['heat_kwh'] + lag * (row['start_heat'][lag] - row['end_heat'][lag]))
+                     for lag in LAGS)
 
     def _finish_night(self):
         row, self.night = self.night, None
@@ -539,8 +657,7 @@ class BuildingModel:
             return
         # Delivered energy = production plus the change in stored energy.
         # Keep the one-hour field for stores recorded before lag validation.
-        delivered = tuple(max(0., row['heat_kwh'] + lag * (row['start_heat'][lag] - row['end_heat'][lag]))
-                          for lag in LAGS)
+        delivered = self._delivered(row)
         night = Night(row['day'], row['hours'], row['degree_hours'], delivered[LAGS.index(1.)],
                       row['room'] - row['start_room'], row['coldest'] - row['start_coldest'],
                       row['airflow_degree_hours'], delivered)
@@ -593,6 +710,50 @@ class BuildingModel:
                                           cycle['frequency'] / active, cycle['heat'] / active,
                                           mode, cycle['reported'] / active))
             self.revision += 1
+
+    def background(self, now, feedback):
+        """Learn residual gains separately from the slower reference heat loss.
+
+        Recompute from the original observations whenever the baseline changes.
+        Feedback estimates the same absolute level, so subtract the correction
+        already explained by the energy balance before applying either signal.
+        """
+        local = datetime.fromtimestamp(now, self.zone)
+        today = local.date().toordinal()
+        fit = self.heat_balance
+        blocks = [[] for _ in range(GAIN_BLOCKS)]
+        for w in self.gain_windows:
+            if (0 <= today - w.day < GAIN_DAYS and
+                    (w.day < today or w.block < local.hour // GAIN_BLOCK_HOURS)):
+                blocks[w.block].append(w.residual_kw(fit))
+        # Limit the change to at most 0.3 K per block even for a light house.
+        limit = min(.65, .3 * fit.thermal_capacity_kwh_per_k / GAIN_BLOCK_HOURS)
+        result = []
+        for block, samples in enumerate(blocks):
+            correction = 0.
+            if len(samples) >= 3:
+                # Require repeated evidence on separate days. Test the shrunk
+                # estimate on later days that did not contribute to the median.
+                count = 2 if len(samples) >= 6 else 1
+                train, check = samples[:-count], samples[-count:]
+                level = median(train)
+                stable = sum(x * level > 0 for x in train) * 3 >= 2 * len(train)
+                proposed = _toward(0., level * len(train) / (len(train) + 2), limit)
+                if stable and sum(abs(x-proposed) for x in check) < sum(map(abs, check)):
+                    correction = proposed
+            recent = feedback.get(block, [])
+            adjustment = 0.
+            if len(recent) >= 3:
+                differences = [x - fit.internal_gain_kw - correction for x in recent]
+                delta = median(differences)
+                if sum(x * delta > 0 for x in differences) * 3 >= 2 * len(differences):
+                    adjustment = _toward(0., .25 * delta, .12)
+            net = _toward(0., correction + adjustment, limit)
+            result.append({'from_hour': block * GAIN_BLOCK_HOURS, 'days': len(samples),
+                           'balance_adjustment_kw': correction, 'matched_hours': len(recent),
+                           'forecast_adjustment_kw': net - correction,
+                           'gain_kw': fit.internal_gain_kw + net})
+        return result
 
     def estimate(self, now):
         nights = list(self.nights)
