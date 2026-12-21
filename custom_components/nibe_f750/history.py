@@ -10,7 +10,7 @@ from .plan_costs import REFERENCE_ENTITIES, day_bounds
 
 
 def replay(recorded, start, end, zone, model, daily_only=False, offset_attributes=None, tariffs=None):
-    result=Accounting(zone)
+    result=Accounting(zone, model.get('ventilation_fan_power_w'))
     events=[]
     for entity,states in recorded.items():
         for state in states:

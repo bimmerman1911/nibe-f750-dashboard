@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from math import exp, inf, isfinite
 
 from .native import attainable_supply
+from .economics import interval_kwh
 from .native_curve import HeatingCurve
 from .space_heat import space_heating_estimate
 
@@ -164,7 +165,7 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
         # Locked consumption, DHW, fan and addition stay on their actual
         # tariff. Only unlocked space-compressor electricity is replaceable.
         problem.fixed_cost += sum(row['price'] * (
-            (row['compressor_kw'] + row['inline_kw'] + row.get('ventilation_fan_kw', 0.)) * row['dt']
+            interval_kwh(row, row['dt'])
             - (row['space_electric_kwh'] if unlocked else 0.)) for row in pieces)
         bt12 = sum((row['supply']+1.5)*dt for row,dt in rows)/duration
         base_loss = loss + sum(row.get('ventilation_loss_delta',0.)*dt for row,dt in rows)/duration

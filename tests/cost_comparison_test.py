@@ -6,6 +6,7 @@ import unittest
 from accounting_test import BASE, readings, history
 from types import SimpleNamespace
 from _nibe_test import accounting, cost_comparison as cost, plan_costs
+from _nibe_test.airflow import FAN_SPEED, fan_power_kw
 from _nibe_test.native_curve import HeatingCurve
 from joint_scenarios_test import MODEL, joint, readings as native_readings, timeline
 
@@ -27,7 +28,7 @@ def step(start, end, kw, price=2., *, cop=2.5, support=1., water=False, aux=0.):
 def reference(steps, start=START, end=END):
     return {'day':start, **plan_costs.usage(steps,start,end),
             'profile':cost.native_profile(steps, PARAMS, start, end),
-            'recovery':{'space_cop':2.5,'tank_cop':2.}, 'reserve':steps[-1].get('reserve')}
+            'recovery':{'space_cop':2.5,'tank_cop':2.,'price':2.}, 'reserve':steps[-1].get('reserve')}
 
 
 def bill(native, smart, start=START, end=END):
@@ -123,10 +124,11 @@ class ComparisonTests(unittest.TestCase):
         less_efficient = bill(native,[step(START,END,1.,cop=2.)])
         self.assertAlmostEqual(less_efficient['default_sek'],32.)
         self.assertEqual(less_efficient['smart_sek'],48.)
-        for unsupported in ('smart','native'):
-            a = step(START,END,1.,cop=3.,support=float(unsupported!='native'))
-            b = step(START,END,1.,cop=2.,support=float(unsupported!='smart'))
-            self.assertAlmostEqual(bill([a],[b])['default_sek'],48.)
+        # Removing the cycle diagnostics must not remove the detailed plant's COP.
+        for side in ('smart','native'):
+            a = step(START,END,1.,cop=3.,support=float(side!='native'))
+            b = step(START,END,1.,cop=2.,support=float(side!='smart'))
+            self.assertAlmostEqual(bill([a],[b])['default_sek'],32.)
 
     def test_timing_and_heat_loss_effects_add_to_the_visible_difference(self):
         native = [step(START,BASE,.5,-1.),step(BASE,END,1.,3.)]
@@ -231,11 +233,17 @@ class ComparisonTests(unittest.TestCase):
     def test_native_plant_roundtrip_including_dhw_and_a_price_change(self):
         states=native_readings(START,room=19.,tank=40.)
         slots=timeline(START,count=96)
+        for i, row in enumerate(slots):
+            row['ventilation_fan_kw'] = fan_power_kw(68 if i < 32 else 85)
         curve=HeatingCurve(0.,34.,.6,1.6,30,6.,True)
         plan=joint.native_curve_plan(slots,states,START,MODEL,{},20.,84.,curve,None,None)
         self.assertTrue(any(row['action']=='dhw' for row in plan['steps']))
         self.assertTrue(any(row['action']=='heat' for row in plan['steps']))
+        self.assertGreater(sum(row['dhw_heat_kwh'] for row in plan['steps']),0.)
         result=bill(plan['steps'],plan_costs.power_rows(plan['steps']))
+        self.assertAlmostEqual(result['smart_sek'],plan['model_cost'])
+        self.assertAlmostEqual(result['comparison']['reserve_sek'],0.)
+        self.assertAlmostEqual(result['comparison']['volume_sek'],0.)
         self.assertAlmostEqual(result['default_sek'],result['smart_sek'])
         self.assertAlmostEqual(result['default_raw_sek'],result['smart_sek'])
 
@@ -268,14 +276,118 @@ class ComparisonTests(unittest.TestCase):
         self.assertTrue(water[4])
         self.assertIsNone(water[6])
 
-    def test_only_paired_cycle_evidence_can_change_the_cop(self):
+    def test_use_entire_replay_without_reweighting_cycle_evidence(self):
         a = step(START,END,1.,cop=3.,support=.5)
         b = step(START,END,1.,cop=2.,support=.25)
-        b['space_heat_kwh'] = 100.  # unsupported output must not enter the comparison
+        b['cycle_heat_kwh'] = 100.  # A conflicting subset cannot override total production.
         result = bill([a],[b])
-        self.assertEqual(result['comparison']['space']['paired_cop_support'],.25)
-        self.assertAlmostEqual(result['default_sek'],48.*2.375/2.625)
+        self.assertAlmostEqual(result['comparison']['space']['smart_cop'],2.)
+        self.assertAlmostEqual(result['comparison']['space']['native_cop'],3.)
+        self.assertAlmostEqual(result['default_sek'],48.*2./3.)
         self.assertAlmostEqual(bill([a],[a])['default_sek'],48.)
+
+    def test_fan_is_paid_at_its_own_tariffs_even_while_coasting(self):
+        fixed = [dict(step(START,BASE,0.,-1.),ventilation_fan_kw=.08),
+                 dict(step(BASE,END,1.,3.),ventilation_fan_kw=.08)]
+        smart = [dict(fixed[0],ventilation_fan_kw=.06),
+                 dict(fixed[1],ventilation_fan_kw=.12)]
+        result = bill(fixed,smart)
+        self.assertAlmostEqual(result['smart_sek'],12*(-.06+1.12*3))
+        self.assertAlmostEqual(result['default_sek'],12*(-.08+1.08*3))
+        self.assertAlmostEqual(result['smart_fan']['kwh'],12*.18)
+        self.assertAlmostEqual(result['comparison']['fan_difference_sek'],result['default_sek']-result['smart_sek'])
+        self.assertAlmostEqual(result['comparison']['heat_matching_sek'],0.)
+        self.assertAlmostEqual(result['comparison']['timing_sek'],0.)
+        self.assertAlmostEqual(bill([fixed[0],dict(fixed[1],compressor_kw=0.,space_heat_kwh=0.)],
+                                    [dict(step(START,END,0.),ventilation_fan_kw=.06)])['default_kwh'],24*.08)
+
+    def test_mixed_history_upgrade_and_locked_inline_include_configured_fan_once(self):
+        before = accounting.Accounting(fan_max_w=180.)
+        now = START+60
+        for at in (START,now):
+            states = readings(at,kw_inline=0.)
+            states['sensor.vp_current_compressor_frequency'].state='0'
+            states[FAN_SPEED] = SimpleNamespace(state='68',attributes={},
+                last_reported=states['sensor.vp_priority'].last_reported)
+            before.observe(states,at,{}, {})
+        data=json.loads(json.dumps(before.dump()))
+        self.assertEqual(len(data['daily_usage']['services'][0]),4)
+        self.assertEqual(data['daily_usage']['fan_percent'],[68.])
+        fan = fan_power_kw(78,180.)
+        normal = dict(step(START,END,1.),ventilation_fan_kw=fan)
+        inline = dict(step(now,END,1.,aux=.5),ventilation_fan_kw=fan_power_kw(92,180.))
+        forecast = {'generated_at':now,'steps':[normal], 'daily_default_cost':reference([normal]),
+                    'inline_plan':{'power_steps':plan_costs.power_rows([inline])}}
+        for legacy in (False,True):
+            if legacy:
+                data['daily_usage'].pop('fan_percent')
+            restored=accounting.Accounting(fan_max_w=180.)
+            restored.restore(data)
+            actual=restored.daily_cost(now,forecast,True,True)
+            self.assertAlmostEqual(actual['recorded_sek'],(fan if legacy else fan_power_kw(68,180.))*2/60)
+            self.assertEqual(actual['smart_fan']['fallback_seconds'],60 if legacy else 0)
+            self.assertAlmostEqual(actual['projected_sek'],(24-1/60)*(1.5+fan_power_kw(92,180.))*2)
+            self.assertAlmostEqual(actual['comparison']['fan_kwh'],fan*24)
+            self.assertAlmostEqual(restored.daily_cost(now,forecast,True,False)['projected_sek'],
+                                   (24-1/60)*(1.+fan)*2)
+            if legacy:
+                restored.merge_day(before)
+                self.assertEqual(restored.daily_cost(now,forecast,True,True)['smart_fan']['fallback_seconds'],0)
+
+    def test_reserve_adjustment_uses_only_remaining_heat_and_shared_terminal_rates(self):
+        fixed = [step(START,BASE,1.,price=4.),step(BASE,END,0.,price=1.)]
+        smart = [step(START,BASE,0.,price=4.),step(BASE,END,1.,price=1.)]
+        ref = reference(fixed)
+        ref['recovery'].update(price=1.,space_cop=3.)
+        result = accounting.Accounting().daily_cost(START,{'generated_at':START,'steps':smart,
+            'daily_default_cost':ref},True,False)
+        reserve = 30.*(cost.retained(.1/9,1.,0.,12.)-cost.retained(.1/9,1.,12.,12.))
+        self.assertAlmostEqual(result['comparison']['reserve_sek'],reserve/3)
+        self.assertAlmostEqual(result['default_sek'],48.+reserve/3)
+        self.assertAlmostEqual(result['smart_sek'],12.)
+        self.assertAlmostEqual(result['comparison']['volume_sek'],0.)
+
+    def test_graph_uses_same_fan_and_inline_totals_as_bill(self):
+        readings_at = readings(START, kw_inline=0.)
+        readings_at[FAN_SPEED] = SimpleNamespace(state='85',attributes={},
+            last_reported=readings_at['sensor.vp_priority'].last_reported)
+        normal = dict(step(START,END,1.),ventilation_fan_kw=.085,action='heat')
+        inline = dict(normal,inline_kw=.5)
+        forecast = {'steps':[normal],'inline_plan':{'power_steps':plan_costs.power_rows([inline])}}
+        for allowed in (False,True):
+            daily=accounting.Accounting(fan_max_w=160.)
+            daily.forecast(forecast,START,allowed)
+            daily.observe(readings_at,START,{}, {})
+            daily.observe(readings(START+60),START+60,{}, {})
+            point=daily.view(START+60)['history'][0]
+            self.assertAlmostEqual(point['actual_kw'],50*.0161+fan_power_kw(85,160.))
+            self.assertAlmostEqual(point['predicted_kw'],1.085+(.5 if allowed else 0.))
+            self.assertAlmostEqual(daily.recorded_today(START,START+60)[0],point['actual_kw']*2/60)
+
+    def test_timing_only_does_not_scale_fan_with_heating_kwh(self):
+        daily = accounting.Accounting(fan_max_w=140.)
+        daily.observation_day='2026-11-04'
+        daily.observations=[(START,BASE,.5,1.)]
+        normal = [dict(step(START,BASE,1.,1.),ventilation_fan_kw=.1),
+                  dict(step(BASE,END,1.,3.),ventilation_fan_kw=.1)]
+        forecast={'generated_at':BASE,'steps':[normal[-1]],'daily_default_cost':reference(normal)}
+        result=daily.daily_cost(BASE,forecast,True,False)
+        self.assertEqual(result['comparison']['basis'],'timing only')
+        self.assertAlmostEqual(result['default_sek'],18*2+12*.1*(1+3))
+        self.assertAlmostEqual(result['default_kwh'],18+24*.1)
+        self.assertAlmostEqual(result['smart_sek'],6+fan_power_kw(78)*12+1.1*12*3)
+
+    def test_hot_water_uses_predicted_output_and_keeps_fan_separate(self):
+        fixed = dict(step(START,END,1.,water=True),dhw_heat_kwh=60.,ventilation_fan_kw=.1)
+        smart = dict(fixed,dhw_heat_kwh=48.)
+        result=bill([fixed],plan_costs.power_rows([smart]))
+        self.assertAlmostEqual(result['default_kwh'],24*.8+2.4)
+        self.assertAlmostEqual(result['comparison']['water']['native_cop'],2.5)
+        self.assertAlmostEqual(result['comparison']['water']['smart_cop'],2.)
+        self.assertAlmostEqual(result['default_raw_sek'],52.8)
+        details=result['comparison']
+        self.assertAlmostEqual(result['default_raw_sek']+details['volume_sek']+details['reserve_sek'],
+                               result['default_sek'])
 
 
 if __name__=='__main__':

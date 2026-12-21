@@ -7,7 +7,7 @@ from math import isfinite
 from statistics import mean, median
 
 from .air_limit import AirLimit, IDS as AIR_IDS, INLET
-from .airflow import BS1, FAN_SPEED, FLOW, PRESETS, airflow, airflow_curve, observed_mode, snapshot_at
+from .airflow import BS1, FAN_SPEED, FLOW, PRESETS, airflow, airflow_curve, fan_power_kw, observed_mode, snapshot_at
 from .building import MAXIMUM, planning_capacity
 from .predictive import ACTIVE_COMPRESSOR_HEAT_KW
 from .space_heat import compressor_kw
@@ -338,7 +338,7 @@ def preset_performance(source, context, model, now, min_hz, mode, cap, observati
         known_flows = [row['flow'] for row in context['capacity_samples']]
         reference_flow = median(known_flows) if known_flows else NORMAL_FLOW
         inlet_offset = inlet - context['room']
-    fan_max_kw = context['options'].get('ventilation_fan_power_w', 140.) / 1000.
+    fan_kw = fan_power_kw(percent, context['options'].get('ventilation_fan_power_w', 140.))
     rows, fits = [], []
     for slot in source:
         supply = max(24., min(55., context['supply'] + .8 * (context['outside'] - slot['outdoor'])))
@@ -363,7 +363,7 @@ def preset_performance(source, context, model, now, min_hz, mode, cap, observati
             duty = (1. - weight) * duty + weight * availability
             source_name = 'Observed ventilation performance'
         row = {**slot, 'ventilation_mode': mode, 'ventilation_airflow_m3h': flow,
-               'ventilation_fan_kw': .025 + max(0., fan_max_kw - .025) * (percent / 100.)**3,
+               'ventilation_fan_kw': fan_kw,
                'ventilation_loss_delta': AIR_HEAT * (flow - reference_flow),
                'ventilation_inlet_offset': inlet_offset, 'ventilation_max_hz': cap,
                'ventilation_duty': duty, 'sustained_heat_kw': max(.1, output),

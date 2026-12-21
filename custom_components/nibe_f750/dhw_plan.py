@@ -8,6 +8,7 @@ from .coordination import COMMAND_SECONDS
 from .defrost import overlap
 from .dhw import charge, charging_now, next_deadline, policy, tank_step, tank_temperature
 from .engine import DHW, HEATING_OFF_OFFSET, fresh
+from .economics import electricity_kwh
 from .market import Market, simulation_slots
 from .space_heat import compressor_kw
 
@@ -102,7 +103,7 @@ def plan(slots, states, now, model, command_not_before, budget):
                         blocked = 0.
                     node.water = tank_step(node.water, elapsed, heat, model, draw)
                     power = compressor_kw(hz * fraction, supply) if fraction > 0 else 0.
-                    node.cost += elapsed * power * row['price']
+                    node.cost += electricity_kwh(power * elapsed, row.get('ventilation_fan_kw', 0.), elapsed) * row['price']
                     node.deficit += elapsed * max(0., model['tank_min_c'] - node.water)**2
                     if until == deadline:
                         node.morning_shortfall += max(0., full - node.water)

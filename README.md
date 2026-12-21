@@ -23,24 +23,26 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
-## Estimated cost today — v0.56.1
+## Estimated cost today — v0.57.0
 
-The card shows kr and kWh for the local calendar day, including 23- and 25-hour days. Both estimates cover the compressor and inline heater. The fan and circulation pumps are outside the displayed totals.
+The planner and dashboard count the compressor, inline heater and exhaust fan at each interval's electricity price. Circulation pump power is outside both estimates. The planner uses the full available forecast. The card covers the local calendar day, including 23- and 25-hour days.
 
-**Smart Control** keeps the recorded electricity estimate from midnight to the latest observation. The calculation uses compressor frequency and BT12 plus reported inline power, since the F750 has no dedicated compressor electricity meter here. It adds the remaining plan up to midnight, including the planned inline heater only when permitted.
+**Smart Control** adds estimated electricity use so far to the cost of the remaining plan through midnight. The F750 has no dedicated compressor electricity meter here, so compressor power comes from frequency and BT12. Inline power comes from the pump. The planned inline heater counts only when allowed. The fan estimate uses the reported percentage and the same cubic power curve and maximum wattage as the planner. Recorder can restore missing fan readings after an upgrade. Where readings are still missing, the estimate uses Normal speed. Historical power predictions already issued keep their original values.
 
-**Default** estimates what equivalent room heating and hot water would cost using a fixed F750 heating curve and Normal hot water. It simulates NIBE degree-minute control from the day's starting readings, with observed outdoor temperatures followed by the same forecast and tariffs. The reference curve offset is configurable and defaults to zero. This simulation supplies the timing, electricity prices, operating efficiency and inline share for each service.
+**Default** simulates fixed-curve degree-minute control with Normal hot water from the same midnight starting conditions, using observed weather followed by the forecast. The curve offset is configurable and defaults to zero. This simulation remains independent of the planner's choices.
 
-The comparison works out how much heat each service contributes by midnight. It accounts for the time heat spends in the heating system, building and tank losses, and ventilation changes. It prices the Smart Control contribution using Default's simulated cost per unit of retained heat. This is a cost estimate at equivalent output. It does not assert that the unmodified pump would end the day at exactly the same temperatures.
+Open **Cost details** to see how the comparison works.
 
-- The calculation uses differences in space-heating COP only to the extent supported on both sides. Evidence comes from the pump's air-side heat estimate for observed operation and the learned map of complete compressor cycles for forecasts. Remaining compressor operation uses a common efficiency for each service. Inline heating counts at COP 1.
-- When Default never runs a particular service, the comparison carries over that service's Smart Control cost without crediting a saving. With a complete electricity record but no usable heating and hot-water split, **Timing only** compares the same kWh at the fixed curve's energy-weighted price.
-- After a restart, Smart Control counts each second once where Recorder history meets live readings. The integration repairs saved overlaps automatically on startup.
-- A gap in recorded or planned electricity marks Smart Control **Partial**. If Default is unavailable, the card explains which data is missing. The controller checks available Recorder history automatically and restores the comparison when both sides cover the day.
+- **So far** and **Remaining** add up to the Smart Control estimate. Neither includes a charge or credit for stored heat.
+- **Fixed curve** is the original simulated electricity bill. Both simulations supply their full heat and electricity output, including modulation, defrost and the planner's learned COP corrections. For past heating, the comparison uses available air-side heat estimates. Where heat output is unknown, it uses the fixed curve's conversion rate for that service.
+- **Heat quantity** adjusts Default's space heating and hot water separately to supply the same total heat as Smart Control. This preserves the simulated timing and the mix of compressor and inline heat. Fan electricity stays separate. If the fixed curve never supplies a service, that service keeps its Smart Control cost.
+- **Midnight reserve** accounts for differences in heat left from that production after building and tank losses, emitter delay and ventilation. It values the difference at the planner's cost to replace heat, using separate heating and hot-water COPs and the nonnegative median tariff over the last six hours of the comparison. The planner uses the same valuation for reserve shortfalls at the end of its own horizon. The two endpoints may differ.
 
-Download the integration diagnostics to see `daily_cost_comparison`. It includes recorded and forecast costs, the raw fixed-curve simulation cost, both kWh estimates and the cost difference split into `timing_sek` and `heat_matching_sek`. Positive values mean Default costs more. The underlying simulation and its curve, supply response and predicted temperatures remain under `daily_default_cost`. The two independent midnight temperature predictions no longer generate a charge or credit.
+These are estimates. Default's adjusted cost can be higher or lower than Smart Control. **Timing only** means a complete electricity record lacks the heating and hot-water split. In that case the same heating kWh are priced at Default's average heating rate, with fan costs kept separate. If recorded or planned electricity is missing, the card explains the gap and the integration checks Recorder automatically.
 
-**Update in Marketplace and restart Home Assistant.** Existing electricity history, learned settings and control behaviour are retained. The comparison never sends commands to the F750.
+The integration diagnostics include `daily_cost_comparison`. The unadjusted `default_raw_sek` plus `comparison.volume_sek` and `comparison.reserve_sek` gives the displayed Default cost when matching heat. The difference between Default and Smart Control splits into timing, heat matching and fan electricity. `smart_fan.fallback_seconds` records how long Normal speed was assumed for missing past readings.
+
+**Update in Marketplace and restart Home Assistant.** Existing history, settings and learned data are retained. The comparison never sends commands to the F750.
 
 ## Defrost prediction — v0.55.0
 

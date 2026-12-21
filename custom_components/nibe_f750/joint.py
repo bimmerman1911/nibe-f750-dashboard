@@ -26,6 +26,7 @@ from .coordination import (COMMAND_SECONDS, COMMIT_SECONDS, COMPRESSOR_ONLY_DM_F
                            sustaining_supply_target)
 from .temporary_heat import EVENT_SECONDS, NO_HEAT, cooler_room_needs_heat, forecast_warmth, limit_offset_drop
 from .economics import Recovery, plan_limits, publish_recovery, recovery_limits, room_heat_shortfall, selection_key
+from .economics import electricity_kwh, recovery_kwh
 from .space_heat import compressor_kw, space_heating_estimate
 from .dispatch import HeatSchedule, dispatch, transfers as dispatch_transfers
 from .native_curve import HeatingCurve, planning_curve
@@ -573,8 +574,11 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     last_slot = market.recovery
     reference_heat = native_capacity(last_slot)*heat_ratio(last_slot)
     reference_speed = last_slot.get('ventilation_max_hz', max_hz)
-    reference_power = compressor_kw(reference_speed, 38.)
-    water_heat_price = tail_price/max(1.5,reference_heat/max(.1, reference_power))
+    # Charge scales both water output and compressor Hz by the same fraction.
+    # Use the tank supply temperature here, not the space-heating operating point.
+    recovery_water_cop = max(1., last_slot.get('ventilation_dhw_heat_kw', m['dhw_heat_kw'])
+                             / compressor_kw(reference_hz, m['dhw_supply_c']))
+    water_heat_price = tail_price / recovery_water_cop
     reference_heat, reference_power, _ = space_heating_estimate(
         reference_speed, 38., reference_heat, last_slot, efficiency_table(last_slot))
     recovery_space_cop = max(1.5, reference_heat / max(.1, reference_power))
@@ -585,7 +589,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
     def terminal(n):
         deficit=max(0,(recovery_room_min-cold_room(n))*m['thermal_capacity_kwh_per_k']-heat_in_transit(n))
         water_deficit=max(0,m['tank_min_c']-n.water)*m['tank_capacity_kwh_per_k']
-        return heat_price*deficit + water_heat_price*water_deficit
+        return tail_price * recovery_kwh(deficit, water_deficit, recovery_space_cop, recovery_water_cop)
     def metrics(n, hours, morning):
         return Recovery.measured(n.violation, hours, n.worst_deficit, n.end_deficit, n.last_deficit_hours, morning)
     def state_rank(n, recovery, limits):
@@ -824,7 +828,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     supply_stop = None
                     frost_cycle = previous.frost_cycle
                     for chunk, dt, h, warmth, thermal_ratio, hz_limit, chunk_cap, dhw_model, efficiency, thaw in simulated_chunks:
-                        energy=extra_energy=water_aux_energy=0.;water_minutes=0.;activity=[]
+                        energy=extra_energy=water_aux_energy=water_heat=0.;water_minutes=0.;activity=[]
                         blocked_minutes = clear_minutes = 0.
                         cycle = [0., 0.]
                         space_heat = space_electric = learned_minutes = heating_minutes = high_minutes = 0.
@@ -892,6 +896,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             r,w=thermal_step(r,w,chunk['outdoor'],h,delivered,qw,m,draw,vent_delta,inlet_offset)
                             energy+=(power+extra+water_aux)*h;extra_energy+=(extra+water_aux)*h
                             water_aux_energy += water_aux*h
+                            water_heat += (qw - water_aux) * h
                             water_minutes+=h*60 if dhw else 0
                             activity_start=chunk['start']+k*h*3600
                             activity_end=chunk['start']+(k+1)*h*3600
@@ -942,10 +947,10 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             if moment-h*3600<crossed_deadline<=moment+1e-5:
                                 short=max(0,m['tank_max_c']-.5-w)
                                 miss+=short;penalty+=300*short*short
-                        cost+=(energy+fan_kw*dt)*chunk['price'];auxiliary_energy+=extra_energy
+                        cost+=electricity_kwh(energy,fan_kw,dt)*chunk['price'];auxiliary_energy+=extra_energy
                         pieces.append({**chunk,'activity':activity,'offset':offset,'dhw_mode':mode,
                             'space_heat_kwh':space_heat,'space_electric_kwh':space_electric,
-                            'dhw_inline_kwh':water_aux_energy,
+                            'dhw_inline_kwh':water_aux_energy, 'dhw_heat_kwh':water_heat,
                             'cycle_heat_kwh':cycle[0], 'cycle_electric_kwh':cycle[1],
                             'space_heating_minutes':heating_minutes,'space_high_minutes':high_minutes,
                             'space_learned_minutes':learned_minutes,
@@ -1043,6 +1048,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         output.append({**s,**{k:last[k] for k in ('offset','dhw_mode','dhw_reason','room','room1','room2','water','hz','degree_minutes','required_supply','supply')},
             **{key:sum(q[key] for q in matches) for key in efficiency_keys},
             'dhw_inline_kwh':sum(q['dhw_inline_kwh'] for q in matches),
+            'dhw_heat_kwh':sum(q['dhw_heat_kwh'] for q in matches),
             'cycle_heat_kwh':sum(q['cycle_heat_kwh'] for q in matches),
             'cycle_electric_kwh':sum(q['cycle_electric_kwh'] for q in matches),
             'compressor_kw':sum(q['compressor_kw']*(q['end']-q['start']) for q in matches)/duration,
@@ -1093,7 +1099,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                 'secondary':{'offset':C2,'target':'sensor.vp_calculated_supply_climate_system_2','role':'mixing-valve target; indirect load on primary circuit'}},
             'search_limited':limited,'comfort_margin_c':uncertainty,'known_hours':(end-now)/3600,'frequency_limit':m.get('air_limit'),'available_compressor_heat_kw':cap,'frequency_reference_hz':reference_hz,'short_horizon':end-now<21600,
             'native_tank_goal_limited':native_goal_limited,'requested_tank_target_c':requested_tank_target,'terminal_heat_value_sek_per_kwh':heat_price,
-            'terminal_market_price': tail_price, 'terminal_water_heat_value_sek_per_kwh': water_heat_price, 'terminal_space_cop': recovery_space_cop,
+            'terminal_market_price': tail_price, 'terminal_water_heat_value_sek_per_kwh': water_heat_price,
+            'terminal_space_cop': recovery_space_cop, 'terminal_water_cop': recovery_water_cop,
             'heat_basis':building.get('capacity_source', building.get('source')) if validated or building.get('sustained_heat_kw') is not None else 'Frequency-based nominal heat; not metered',
             'building_heat_loss':building, 'space_heat':space,
             'available_building_heat_kw':native_capacity(slots[0])*heat_ratio(slots[0])},

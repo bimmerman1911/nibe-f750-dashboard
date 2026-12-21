@@ -7,6 +7,21 @@ RECOVERY_TIME_MARGIN_H = .5
 MORNING_MARGIN_C = .1
 
 
+def electricity_kwh(pump_kwh, fan_kw, hours):
+    """Compressor and inline energy plus the fan, even during compressor stops."""
+    return pump_kwh + fan_kw * hours
+
+
+def interval_kwh(row, hours):
+    return electricity_kwh((row['compressor_kw'] + row['inline_kw']) * hours,
+                           row.get('ventilation_fan_kw', 0.), hours)
+
+
+def recovery_kwh(space_heat, water_heat, space_cop, water_cop):
+    """Marginal electricity for a change in retained room and tank heat."""
+    return space_heat / space_cop + water_heat / water_cop
+
+
 @dataclass(frozen=True, slots=True)
 class Recovery:
     rms_deficit_c: float

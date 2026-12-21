@@ -307,8 +307,10 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(default['reserve']['tank_c'], default['end_tank_c'])
         midpoint = next(step for step in result['steps'] if step['end'] == end)
         self.assertEqual(midpoint['water'], midpoint['reserve']['tank_c'])
-        self.assertAlmostEqual(sum(default['profile'][name]['kwh'] for name in ('space','water')), default['kwh'])
-        self.assertAlmostEqual(sum(default['profile'][name]['sek'] for name in ('space','water')), default['sek'])
+        self.assertGreater(default['fan_kwh'], 0.)
+        self.assertAlmostEqual(result['model_cost'], costs.usage(result['steps'], BASE, result['horizon_end'])['sek'])
+        self.assertAlmostEqual(sum(default['profile'][name]['kwh'] for name in ('space','water'))+default['fan_kwh'], default['kwh'])
+        self.assertAlmostEqual(sum(default['profile'][name]['sek'] for name in ('space','water'))+default['fan_sek'], default['sek'])
         self.assertNotIn('reserve', result['steps'][-1])
         slots, initial, time, _, _, _, _, curve, *_ = native_plan.call_args.args
         self.assertEqual((slots[0]['start'], slots[-1]['end'], time), (start, end, start))

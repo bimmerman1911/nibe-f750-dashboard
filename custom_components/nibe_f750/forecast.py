@@ -23,12 +23,11 @@ from .defrost import DefrostHistory, active as defrosting
 from .market import Market
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
-from .airflow import airflow, observed_mode
+from .airflow import airflow, fan_percent, fan_power_kw, observed_mode
 from .local_weather import anchor_smhi, correct_outdoor
 from .ventilation import (INLET, PRESETS, apply_coasting, plan_slots as ventilation_slots,
                           preset_performance, read_number)
 from .cop_map import fit_cop_map
-from .space_heat import compressor_kw
 from .temporary_heat import NO_HEAT
 from .plan_story import window_price
 from .pump_validation import prediction
@@ -185,9 +184,13 @@ class Predictor:
             model={**DEFAULTS, **{k:v for k,v in self.options.items() if k in DEFAULTS}, **self.adaptive_model}
             model['room2_target_c'] = self.options.get('room2_target_c', model['room_target_c'])
             model['timezone']=zone.key
+            fan_max_w = self.options.get('ventilation_fan_power_w', 140.)
+            current_fan_kw = fan_power_kw(fan_percent(states, now), fan_max_w)
             if event:
                 model['defrost'] = event
             for slot in slots:
+                # Preset trials override this when ventilation is managed.
+                slot['ventilation_fan_kw'] = current_fan_kw
                 slot['local_hour']=datetime.fromtimestamp(slot['start'],zone).hour
                 slot['dhw_deadline']=slot['start']<next_deadline(slot['start'],model['timezone'])<=slot['end']
             model['auxiliary_limit_kw'] = model['auxiliary_step_kw'] = 0.
@@ -288,6 +291,8 @@ class Predictor:
                     return None
                 normal_flow = PRESETS[0][1] if context else flow
                 normal_hz = max_hz
+                for row in rows:
+                    row['ventilation_fan_kw'] = current_fan_kw
                 prepare_capacity(rows, flow, max_hz)
                 if context:
                     observed = [run for run in context['runs'] if run.mode == 0]
@@ -318,18 +323,14 @@ class Predictor:
                                               min_hz, normal_hz, curve, comparison_budget, response.get('emitter'))
                 steps = reference['steps']
                 reference_model = reference['model']
-                dhw_fraction = reference_model['dhw_fraction']
-                dhw_power = compressor_kw(reference_model['frequency_reference_hz'] * dhw_fraction,
-                                          reference_model['dhw_supply_c'])
-                # Common compressor efficiencies for intervals without paired
-                # evidence. The average tariff is retained for diagnostics only.
+                # Cut the recovery market at local midnight, even with tomorrow's prices.
+                endpoint = reference['planning']
                 recovery = {
-                    'price': sum(row['price'] * (row['end'] - row['start']) for row in rows) / (rows[-1]['end'] - start),
+                    'price': endpoint['terminal_market_price'],
                     'building_kwh_per_c': reference_model['thermal_capacity_kwh_per_k'],
                     'tank_kwh_per_c': reference_model['tank_capacity_kwh_per_k'],
-                    'space_cop': reference['planning']['terminal_space_cop'],
-                    'tank_cop': max(1., rows[-1].get('ventilation_dhw_heat_kw', reference_model['dhw_heat_kw'])
-                                    * dhw_fraction / max(.1, dhw_power)),
+                    'space_cop': endpoint['terminal_space_cop'],
+                    'tank_cop': endpoint['terminal_water_cop'],
                 }
                 return {'day': day_start, **usage(steps, day_start, day_end), 'curve': asdict(curve),
                         'profile': native_profile(steps, reference_model, day_start, day_end),
@@ -483,6 +484,12 @@ class Predictor:
                                                 preferred=previous) if due else None)
                     result['inline_plan'] = imminent or compare_windows(
                         planned_slots, baseline, now, earliest, requested_kw, replay, budget)
+                if daily_estimate and result.get('horizon_end') == day_end:
+                    # For identical endpoints use the selected plan's common recovery
+                    # conditions, independent of Default's last ventilation setting.
+                    endpoint = result['planning']
+                    daily_estimate['recovery'].update(price=endpoint['terminal_market_price'],
+                        space_cop=endpoint['terminal_space_cop'], tank_cop=endpoint['terminal_water_cop'])
                 result['daily_default_cost'] = daily_estimate
                 if point := prediction(result):
                     result['planning']['response_prediction'] = point

@@ -310,6 +310,18 @@ try {
     document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
   assert.equal(await costCard.locator('dd').last().textContent(),'14.50 kr12.3 kWh');
+  await page.evaluate(()=>{
+    const daily=window.smartHass.states['sensor.nibe_electricity_history'].attributes.electricity.daily;
+    Object.assign(daily,{recorded_sek:5.1,projected_sek:9,default_raw_sek:15,
+      comparison:{basis:'matched heat',volume_sek:-.7,reserve_sek:.2}});
+    document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
+  });
+  const costDetails=costCard.locator('.cost-details');
+  assert.equal(await costDetails.evaluate(e=>e.open),false);
+  await costDetails.locator('summary').click();
+  assert.deepEqual(await costDetails.locator('span').allTextContents(),
+    ['So far 5.10 kr','Remaining 9.00 kr','Fixed curve 15.00 kr','Heat quantity -0.70 kr','Midnight reserve +0.20 kr']);
+  await costDetails.locator('summary').click();
   assert.doesNotMatch(await costCard.textContent(),/Until |less|more|saving/i);
   assert.equal(await card.locator('.weekly-costs').count(),0);
   await page.evaluate(()=>{

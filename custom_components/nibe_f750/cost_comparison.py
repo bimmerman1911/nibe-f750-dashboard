@@ -1,4 +1,4 @@
-"""Price the same useful heat at the fixed-curve controller's unit costs.
+"""Compare equivalent heat using the replay's electricity, heat and reserve rates.
 
 The two policies start with the same stored energy. Weather, background gains
 and hot-water draws cancel in their *difference*. Integrate only the effect
@@ -10,6 +10,7 @@ from math import exp, expm1, isfinite
 
 from .airflow import PRESETS
 from .building import AIR_HEAT
+from .economics import recovery_kwh
 
 
 def _decay(rate, remaining, hours):
@@ -39,23 +40,28 @@ def retained(rate, lag, remaining, hours):
 
 @dataclass
 class Load:
+    """One service. Inline heat is counted exactly once at COP 1."""
     kwh: float = 0.
     sek: float = 0.
-    compressor: float = 0.
-    inline: float = 0.
-    supported: float = 0.
-    heat: float = 0.
+    compressor_kwh: float = 0.
+    heat_kwh: float = 0.
+    inline_kwh: float = 0.
+    unknown_electric_kwh: float = 0.
+    retained_kwh: float = 0.
+    unknown_kwh: float = 0.
 
-    def add(self, compressor, inline, price, retention, cop=None, support=0.):
-        """Inputs in kWh. Only energy used for matching is discounted."""
+    def add(self, compressor, inline, price, retention, heat):
         self.kwh += compressor + inline
         self.sek += (compressor + inline) * price
-        self.compressor += compressor * retention
-        self.inline += inline * retention
-        if cop is not None and 1. <= cop <= 8.:
-            evidence = compressor * retention * min(1., max(0., support))
-            self.supported += evidence
-            self.heat += evidence * cop
+        self.inline_kwh += inline
+        self.retained_kwh += inline * retention
+        if heat is None:
+            self.unknown_electric_kwh += compressor
+            self.unknown_kwh += compressor * retention
+        else:
+            self.compressor_kwh += compressor
+            self.heat_kwh += heat
+            self.retained_kwh += heat * retention
 
 
 class Day:
@@ -67,15 +73,15 @@ class Day:
         self.ventilation = 0.
         self.unclassified = 0.
 
-    def add(self, a, b, price, space, water, space_aux, water_aux, cop, support, ventilation):
+    def add(self, a, b, price, space, water, space_aux, water_aux, space_heat, water_heat, ventilation):
         hours = (b-a) / 3600.
         left = (self.end-b) / 3600.
         rate = self.rates['space_loss_rate']
         if space or space_aux:
             keep = retained(rate, self.rates['lag_hours'], left, hours)
-            self.space.add(space, space_aux, price, keep, cop, support)
+            self.space.add(space, space_aux, price, keep, space_heat)
         if water or water_aux:
-            self.water.add(water, water_aux, price, _decay(self.rates['water_loss_rate'], left, hours))
+            self.water.add(water, water_aux, price, _decay(self.rates['water_loss_rate'], left, hours), water_heat)
         # Extra ventilation loses room heat immediately, before the emitter lag.
         self.ventilation += ventilation * hours * _decay(rate, left, hours)
 
@@ -95,13 +101,15 @@ class Day:
                 continue
             space = min(electric, row['space_electric_kwh'] * share)
             water_aux = min(aux, row.get('dhw_inline_kwh', 0.) * share)
-            evidence = row.get('cycle_electric_kwh', 0.)
-            cop = row['cycle_heat_kwh'] / evidence if evidence else None
-            support = evidence * share / space if space else 0.
+            # The replay already blended learned COP, duty, defrost and modulation.
+            # The cycle-only diagnostics are a subset, never a second COP model.
+            space_heat = row['space_heat_kwh'] * share if 'space_heat_kwh' in row else None
+            water_heat = row['dhw_heat_kwh'] * share if 'dhw_heat_kwh' in row else None
             extra_flow = row.get('ventilation_airflow_m3h', PRESETS[0][1]) - PRESETS[0][1]
-            vent = AIR_HEAT * extra_flow * (row['room'] - row['outdoor']) if extra_flow else 0.
+            vent = AIR_HEAT * extra_flow * (row['room'] + row.get('ventilation_inlet_offset', 0.)
+                                            - row['outdoor']) if extra_flow else 0.
             self.add(a, b, row['price'], space, electric-space, aux-water_aux, water_aux,
-                     cop, support, vent)
+                     space_heat, water_heat, vent)
 
     def recorded(self, rows, start, cutoff):
         for a, b, kw, price, *detail in rows:
@@ -109,18 +117,22 @@ class Day:
             if a >= b:
                 continue
             hours = (b-a) / 3600.
-            if not detail or detail[0] is None:
+            if not detail:
                 self.unclassified += kw * hours
                 continue
-            water, inline, cop, ventilation = detail
+            water, inline, cop, ventilation = detail[:4]
+            if water is None and kw > 0.:
+                self.unclassified += kw * hours
+                continue
             aux = min(kw, inline) * hours
             compressor = kw * hours - aux
+            heat = compressor * cop if cop is not None and 1. <= cop <= 8. else None
             self.add(a, b, price, 0. if water else compressor, compressor if water else 0.,
-                     0. if water else aux, aux if water else 0., cop, 1., ventilation)
+                     0. if water else aux, aux if water else 0., heat, None, ventilation)
 
 
 def native_profile(steps, model, start, end):
-    """Freeze the actual timing, efficiencies and inline share of the native replay."""
+    """Freeze the heat and electricity of the actual fixed-curve replay."""
     rates = {
         'space_loss_rate': max(.001, model['heat_loss_kw_per_k'] + steps[0].get('ventilation_loss_delta', 0.))
                            / model['thermal_capacity_kwh_per_k'],
@@ -129,61 +141,80 @@ def native_profile(steps, model, start, end):
     }
     day = Day(end, rates)
     day.plan(steps, start)
-    return {'rates': rates, 'space': asdict(day.space), 'water': asdict(day.water)}
+    return {'rates': rates, 'space': asdict(day.space), 'water': asdict(day.water),
+            'ventilation': day.ventilation, 'unclassified': day.unclassified}
 
 
-def _match(smart, native, shared_cop, extra_loss=0.):
-    """Return Default electricity at equal retained heat for one service.
+def _settle(smart, native, rates, *, water=False, ventilation=0.):
+    """Compare equal production, then price only the resulting reserve difference."""
+    fallback = rates['tank_cop' if water else 'space_cop']
+    # Unmetered past heat uses the same service's simulated conversion rate.
+    # This never changes the recorded electricity or the planned heat.
+    cop = native.heat_kwh / native.compressor_kwh if native.compressor_kwh > 1e-8 else fallback
+    def output(load):
+        return load.heat_kwh + load.inline_kwh + load.unknown_electric_kwh * cop
+    native_heat = output(native)
+    if native_heat < 1e-8 or native.kwh < 1e-8:
+        # No fixed-curve price for this service. Do not invent a saving or
+        # assign the service to a different tariff.
+        return {'kwh': smart.kwh, 'sek': smart.sek, 'timing_sek': 0., 'basis': 'unchanged',
+                'raw_kwh': native.kwh, 'raw_sek': native.sek, 'reserve_kwh': 0., 'reserve_sek': 0.}
+    scale = output(smart) / native_heat
+    difference = (smart.retained_kwh + smart.unknown_kwh * cop
+                  - scale * (native.retained_kwh + native.unknown_kwh * cop) - ventilation)
+    adjustment = recovery_kwh(0. if water else difference, difference if water else 0.,
+                               rates['space_cop'], rates['tank_cop'])
+    # A surplus cannot displace more than this service consumed.
+    adjustment = max(-native.kwh * scale, adjustment)
+    value = adjustment * rates['price']
+    timing = smart.kwh * native.sek / native.kwh - smart.sek
+    return {'kwh': native.kwh * scale + adjustment, 'sek': native.sek * scale + value,
+            'basis': 'matched heat', 'production_ratio': scale,
+            'raw_kwh': native.kwh, 'raw_sek': native.sek, 'timing_sek': timing,
+            'retained_difference_kwh': difference, 'reserve_kwh': adjustment, 'reserve_sek': value,
+            'smart_cop': smart.heat_kwh / smart.compressor_kwh if smart.compressor_kwh > 1e-8 else None,
+            'native_cop': native.heat_kwh / native.compressor_kwh if native.compressor_kwh > 1e-8 else None,
+            'fallback_cop': cop if smart.unknown_kwh > 1e-8 else None}
 
-    Use a common COP where either policy lacks evidence. Supported differences
-    are weighted by the share of compressor energy with evidence on both sides.
-    Inline electricity delivers one unit of heat per unit of electricity.
-    """
-    if native.kwh < 1e-8:
-        # No observed native price for this service. Credit neither policy.
-        return {'kwh': smart.kwh, 'sek': smart.sek, 'timing_sek': 0., 'basis': 'unchanged'}
-    paired = 0.
-    if smart.supported and native.supported:
-        paired = min(smart.supported / smart.compressor, native.supported / native.compressor)
-    def heat(load):
-        cop = shared_cop
-        if paired:
-            cop += paired * (load.heat / load.supported - shared_cop)
-        return load.compressor * cop + load.inline
-    target = max(0., heat(smart) + extra_loss)
-    unit = heat(native) / native.kwh
-    equivalent = target / unit
-    return {'kwh': equivalent, 'sek': equivalent * (native.sek / native.kwh),
-            'smart_supported_cop': smart.heat / smart.supported if smart.supported else None,
-            'native_supported_cop': native.heat / native.supported if native.supported else None,
-            'timing_sek': smart.kwh * (native.sek / native.kwh) - smart.sek,
-            'retained_heat_kwh': target, 'native_heat_per_kwh': unit,
-            'paired_cop_support': paired, 'basis': 'matched heat'}
 
-
-def compare(reference, steps, observations, start, cutoff, end, smart_kwh, smart_sek):
+def compare(reference, steps, observations, start, cutoff, end, smart_kwh, smart_sek, fan):
     """Compare complete days only. Never change the actual Smart Control bill."""
     profile = reference.get('profile')
     raw_kwh = reference.get('kwh')
-    if not raw_kwh or raw_kwh < 1e-8:
+    if raw_kwh is None:
         return None
-    rate = reference['sek'] / raw_kwh
-    timing = smart_kwh * rate
-    result = {'basis': 'timing only', 'kwh': smart_kwh, 'sek': timing, 'timing_sek': timing - smart_sek}
-    if profile:
+    fan_kwh, fan_sek = reference.get('fan_kwh', 0.), reference.get('fan_sek', 0.)
+    smart_pump = smart_kwh - fan['kwh']
+    fan_delta = fan_sek - fan['sek']
+    result = None
+    if profile and 'retained_kwh' in profile['space'] and not profile['unclassified']:
         smart = Day(end, profile['rates'])
         smart.recorded(observations, start, cutoff)
         smart.plan(steps, cutoff)
-        if smart.unclassified < 1e-6 and abs(smart.space.kwh + smart.water.kwh - smart_kwh) < 1e-5:
+        if smart.unclassified < 1e-6 and abs(smart.space.kwh + smart.water.kwh - smart_pump) < 1e-5:
             rates = reference['recovery']
-            space = _match(smart.space, Load(**profile['space']), rates['space_cop'], -smart.ventilation)
-            water = _match(smart.water, Load(**profile['water']), rates['tank_cop'])
+            vent = smart.ventilation - profile['ventilation']
+            space = _settle(smart.space, Load(**profile['space']), rates, ventilation=vent)
+            water = _settle(smart.water, Load(**profile['water']), rates, water=True)
+            reserve = space['reserve_sek'] + water['reserve_sek']
+            volume = space['sek'] + water['sek'] - reserve - (reference['sek'] - fan_sek)
             result = {'basis': 'matched heat', 'space': space, 'water': water,
                       'timing_sek': space['timing_sek'] + water['timing_sek'],
                       'smart_space_kwh': smart.space.kwh, 'smart_water_kwh': smart.water.kwh,
-                      'ventilation_loss_difference_kwh': smart.ventilation,
-                      'kwh': space['kwh'] + water['kwh'], 'sek': space['sek'] + water['sek']}
+                      'ventilation_loss_difference_kwh': vent, 'reserve_sek': reserve,
+                      'reserve_price': rates['price'], 'volume_sek': volume,
+                      'kwh': space['kwh'] + water['kwh'] + fan_kwh,
+                      'sek': space['sek'] + water['sek'] + fan_sek}
+    if result is None:
+        # Legacy unclassified consumption can only support a timing comparison.
+        # Keep fan electricity on its own schedule even in this fallback.
+        if raw_kwh - fan_kwh < 1e-8:
+            return None
+        timing = smart_pump * (reference['sek'] - fan_sek) / (raw_kwh - fan_kwh)
+        result = {'basis': 'timing only', 'kwh': smart_pump + fan_kwh, 'sek': timing + fan_sek,
+                  'timing_sek': timing - (smart_sek - fan['sek'])}
     if not all(isfinite(result[key]) for key in ('sek', 'kwh')):
         return None
-    result['heat_matching_sek'] = result['sek'] - smart_sek - result['timing_sek']
+    result.update(fan_sek=fan_sek, fan_kwh=fan_kwh, fan_difference_sek=fan_delta)
+    result['heat_matching_sek'] = result['sek'] - smart_sek - result['timing_sek'] - fan_delta
     return result

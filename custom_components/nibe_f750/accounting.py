@@ -3,16 +3,14 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import math
 from .engine import fresh, number, ROOM1, ROOM2, PRICE, PRIORITY
-from .airflow import PRESETS, observed_mode
+from .airflow import PRESETS, fan_percent, fan_power_kw, observed_mode
+from .economics import electricity_kwh, interval_kwh
+from .space_heat import compressor_kw as power
 from .building import AIR_HEAT
 from .cost_comparison import compare
 from .predictive import DEFAULTS, thermal_step, prices
 from .adaptive import filtered_heat
-from .plan_costs import DailyReference, day_bounds, merge_usage, normalize_usage, usage
-
-
-def power(hz, bt12):
-    return hz*(.0161+.000208*(bt12-45))
+from .plan_costs import DailyReference, day_bounds, merge_usage, normalize_usage, power_steps, usage
 
 
 def quarter_parts(start, end):
@@ -35,8 +33,9 @@ def published_prices(state):
 
 
 class Accounting:
-    def __init__(self, timezone_name='Europe/Stockholm'):
+    def __init__(self, timezone_name='Europe/Stockholm', fan_max_w=None):
         self.zone=ZoneInfo(timezone_name)
+        self.fan_max_w=fan_max_w
         self.bins={}
         self.days={}
         self.previous=None
@@ -56,9 +55,11 @@ class Accounting:
             daily_usage = data.get('daily_usage') or {}
             self.observation_day = daily_usage.get('day')
             details = daily_usage.get('services', [])
+            speeds = daily_usage.get('fan_percent', [])
             rows = daily_usage.get('observations', [])
             self.observations = normalize_usage(
                 tuple(row) + (tuple(details[i]) if len(details) == len(rows) else ())
+                + ((speeds[i],) if len(speeds) == len(rows) and speeds[i] is not None else ())
                 for i, row in enumerate(rows))
         # Do not bridge unobserved downtime or claim a continuous reference run.
         self.previous=self.reference=None
@@ -68,15 +69,16 @@ class Accounting:
                 'history_checked':self.history_checked,'daily_reference':self.daily_reference.dump(),
                 # Preserve the four-column bill for upgrades and rollback.
                 'daily_usage': {'day': self.observation_day, 'observations': [r[:4] for r in self.observations],
-                                'services': [r[4:] for r in self.observations]}}
+                                'services': [r[4:8] for r in self.observations],
+                                'fan_percent': [r[8] if len(r) > 8 else None for r in self.observations]}}
 
-    def forecast(self, result, now):
+    def forecast(self, result, now, inline_allowed=False):
         estimates = {}
         for part in (result.get('inline_plan') or {}).get('activity', []):
             for quarter, start, end in quarter_parts(part['start'], part['end']):
                 estimates.setdefault(quarter, []).append({**part, 'start': start, 'end': end})
         predicted = {}
-        for step in result.get('steps', []):
+        for step in power_steps(result, inline_allowed):
             if any(not isinstance(step.get(k), (int, float)) or not math.isfinite(step[k])
                    for k in ('start', 'end', 'compressor_kw', 'inline_kw', 'price')):
                 continue
@@ -84,7 +86,7 @@ class Accounting:
                 continue
             events = step.get('activity')
             if not isinstance(events, list):
-                events = [{k: step[k] for k in ('start', 'end', 'action', 'inline_kw')}]
+                events = [{k: step.get(k) for k in ('start', 'end', 'action', 'inline_kw')}]
             for quarter, start, end in quarter_parts(step['start'], step['end']):
                 if quarter < now - 43200 or quarter > now + 86400:
                     continue
@@ -92,9 +94,9 @@ class Accounting:
                                                        'inline_seconds': 0., 'activity': []})
                 seconds = end - start
                 block['seconds'] += seconds
-                block['power_seconds'] += (step['compressor_kw'] + step['inline_kw']) * seconds
+                block['power_seconds'] += interval_kwh(step, seconds / 3600.) * 3600.
                 block['inline_seconds'] += step['inline_kw'] * seconds
-                block.update(price=step['price'], action=step['action'])
+                block.update(price=step['price'], action=step.get('action'))
                 for event in events:
                     a, b = max(start, event['start']), min(end, event['end'])
                     if a < b:
@@ -157,6 +159,10 @@ class Accounting:
         if fan and current['room'] is not None and outside is not None:
             ventilation = AIR_HEAT * (PRESETS[fan][1] - PRESETS[0][1]) * (current['room'] - outside)
         current['service'] = (water, inline, cop, ventilation)
+        percent = fan_percent(states, now)
+        current['fan_kw'] = fan_power_kw(percent, self.fan_max_w) if self.fan_max_w is not None else 0.
+        if percent is not None:
+            current['service'] += (percent,)
         prev=self.previous;self.previous=current
         if prev is None or not 0<now-prev['time']<=180:
             self.reference=None
@@ -178,7 +184,9 @@ class Accounting:
                 row['price']=tariff
             if prev['kw'] is not None:
                 row['observed_start']=min(cursor,row.get('observed_start',cursor))
-                row['energy']=row.get('energy',0)+prev['kw']*dt
+                # The chart shows total power. Keep the underlying bill separate
+                # so Recorder can recover missing fan speeds after an upgrade.
+                row['energy']=row.get('energy',0)+electricity_kwh(prev['kw']*dt,prev['fan_kw'],dt)
                 row['seconds']=row.get('seconds',0)+seconds
             baseline=self._baseline(prev,dt,learned,datetime.fromtimestamp(cursor,self.zone).hour)
             # Compare costs on identical covered intervals only.
@@ -276,40 +284,51 @@ class Accounting:
         elif self.observation_day == old.observation_day:
             self.observations = merge_usage(self.observations, recovered)
 
-    def _recorded_totals(self, start, cutoff):
+    def _recorded_totals(self, start, cutoff, include_fan=False):
         """Use the same intervals for the bill, its coverage and the comparison."""
         date = datetime.fromtimestamp(start, self.zone).date().isoformat()
         rows = self.observations if self.observation_day == date else []
+        fan = {'kwh': 0., 'sek': 0., 'fallback_seconds': 0.}
         if rows or cutoff <= start:
             cost = covered = energy = 0.
-            for a, b, kw, price, *_ in rows:
+            for a, b, kw, price, *detail in rows:
                 seconds = min(cutoff, b) - max(start, a)
                 if seconds > 0 and kw >= 0 and math.isfinite(kw) and math.isfinite(price):
-                    kwh = seconds / 3600. * kw
+                    fan_kw = 0.
+                    if self.fan_max_w is not None or include_fan:
+                        speed = detail[4] if len(detail) > 4 else None
+                        fan_kw = fan_power_kw(speed, self.fan_max_w or 140.)
+                        fan['kwh'] += fan_kw * seconds / 3600.
+                        fan['sek'] += fan_kw * seconds / 3600. * price
+                        if speed is None:
+                            fan['fallback_seconds'] += seconds
+                    kwh = electricity_kwh(seconds / 3600. * kw, fan_kw, seconds / 3600.)
                     cost += kwh * price
                     energy += kwh
                     covered += seconds
-            return cost if covered else None, covered, energy, rows
+            return cost if covered else None, covered, energy, rows, fan
         # Legacy summaries can still supply the Smart bill but lack kWh.
         observed = self.days.get(date, {})
         past = min(cutoff - start, observed.get('seconds', 0.))
         actual = observed.get('actual') if past > 0 else None
-        return actual, past, None, []
+        return actual, past, None, [], fan
 
     def recorded_today(self, start, cutoff):
-        actual, past, energy, _ = self._recorded_totals(start, cutoff)
+        actual, past, energy, _, _ = self._recorded_totals(start, cutoff)
         # Request Recorder history even if a legacy SEK summary covers the day.
         return actual, past if energy is not None else 0.
 
     def daily_cost(self, now, forecast, active, inline_allowed):
         start, end = day_bounds(now, self.zone)
         cutoff = min(now, max(start, self.previous['time'])) if self.previous else now
-        actual, past, observed, recorded = self._recorded_totals(start, cutoff)
         steps = []
         if active and -5 <= now - forecast.get('generated_at', 0) <= 1200:
-            inline = forecast.get('inline_plan') if inline_allowed else None
-            steps = inline.get('power_steps', []) if inline else forecast.get('steps', [])
+            steps = power_steps(forecast, inline_allowed)
         projected = usage(steps, cutoff, end)
+        actual, past, observed, recorded, fan = self._recorded_totals(
+            start, cutoff, any('ventilation_fan_kw' in row for row in steps))
+        fan['kwh'] += projected['fan_kwh']
+        fan['sek'] += projected['fan_sek']
         future = projected['sek']
         reference = forecast.get('daily_default_cost') or {}
         if reference.get('day') != start:
@@ -331,12 +350,13 @@ class Accounting:
             smart_kwh = observed + projected['kwh']
             reason = 'Waiting for Default'
             if raw is not None and not default_partial:
-                match = compare(reference, steps, recorded, start, cutoff, end, smart_kwh, smart)
+                match = compare(reference, steps, recorded, start, cutoff, end, smart_kwh, smart, fan)
                 reason = None if match else 'No comparable usage'
         return {'start': start, 'end': end, 'smart_sek': smart, 'smart_kwh': smart_kwh,
-                'recorded_sek': actual, 'projected_sek': future,
+                'recorded_sek': actual, 'projected_sek': future, 'smart_fan': fan,
                 'default_sek': match['sek'] if match else None, 'default_kwh': match['kwh'] if match else None,
-                'default_raw_sek': raw, 'comparison': match, 'comparison_reason': reason,
+                'default_raw_sek': raw, 'default_raw_kwh': reference.get('kwh'),
+                'comparison': match, 'comparison_reason': reason,
                 'smart_partial': smart_partial, 'default_partial': default_partial}
 
     def view(self, now):
@@ -354,4 +374,4 @@ class Accounting:
                   'covered_seconds':v.get('seconds',0)}
                  for t,v in sorted(self.bins.items()) if now-44100<=t<=now+43200]
         return {'updated_at':now,'history':history,'week':week,'timezone':str(self.zone),'currency':'SEK',
-                'basis':'Observed power/cost are estimates from compressor frequency/BT12 plus reported inline power. Baseline is a fixed-20°C/Normal-DHW thermal simulation, not a measured saving. Baseline is shown only for fully matched recorded cost intervals; missing history stays blank.'}
+                'basis':'Daily costs and new power samples include compressor, inline and estimated fan electricity. Weekly legacy totals exclude the fan. Missing data stays blank.'}

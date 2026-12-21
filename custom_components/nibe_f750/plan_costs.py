@@ -4,6 +4,7 @@ from operator import itemgetter
 from types import SimpleNamespace
 
 from .engine import C1, C2, C2_REQUIRED, C2_SUPPLY, DHW, ROOM1, ROOM2, fresh, number, offset_levels
+from .economics import interval_kwh
 from .offset import ACTUATOR_READINGS, inputs
 from .native_curve import curve_reading
 from .native_supply import SupplyHistory
@@ -22,26 +23,36 @@ def day_bounds(now, zone):
 
 def usage(steps, start, end):
     """Integrate electricity and covered seconds within a time window."""
-    cost = seconds = energy = 0.
+    cost = seconds = energy = fan_kwh = fan_sek = 0.
     cursor = start
     for step in steps:
         a, b = max(cursor, step['start']), min(end, step['end'])
         if b > a:
-            kwh = (step['compressor_kw'] + step['inline_kw']) * (b - a) / 3600.
+            kwh = interval_kwh(step, (b - a) / 3600.)
+            fan = step.get('ventilation_fan_kw', 0.) * (b - a) / 3600.
+            fan_kwh += fan
+            fan_sek += fan * step['price']
             energy += kwh
             cost += kwh * step['price']
             seconds += b - a
             cursor = b
         if cursor >= end:
             break
-    return {'sek': cost if seconds else None, 'seconds': seconds, 'kwh': energy}
+    return {'sek': cost if seconds else None, 'seconds': seconds, 'kwh': energy,
+            'fan_kwh': fan_kwh, 'fan_sek': fan_sek}
+
+
+def power_steps(forecast, inline_allowed):
+    """Cost and graph the heater replay only when permitted."""
+    inline = forecast.get('inline_plan') if inline_allowed else None
+    return (inline or {}).get('power_steps') or forecast.get('steps', [])
 
 
 def power_rows(steps):
     """Keep the chosen inline replay's electricity, heat evidence and reserve."""
-    fields = ('start', 'end', 'price', 'compressor_kw', 'inline_kw', 'reserve',
-              'cycle_heat_kwh', 'cycle_electric_kwh', 'space_electric_kwh',
-              'dhw_inline_kwh', 'room', 'outdoor', 'ventilation_airflow_m3h')
+    fields = ('start', 'end', 'price', 'compressor_kw', 'inline_kw', 'reserve', 'action', 'activity',
+              'space_heat_kwh', 'space_electric_kwh', 'dhw_heat_kwh', 'ventilation_fan_kw',
+              'dhw_inline_kwh', 'room', 'outdoor', 'ventilation_airflow_m3h', 'ventilation_inlet_offset')
     return [{key: step[key] for key in fields if key in step}
             for step in steps if all(key in step for key in ('start', 'end', 'price', 'compressor_kw', 'inline_kw'))]
 
@@ -79,12 +90,12 @@ def merge_usage(live, recovered):
     merged = []
     j = 0
     for row in live:
-        if len(row) == 4:
+        if len(row) < 9:
             middle = (row[0] + row[1]) / 2.
             while j < len(recovered) and recovered[j][1] <= middle:
                 j += 1
             if j < len(recovered) and recovered[j][0] <= middle:
-                row = (*row, *recovered[j][4:])
+                row = (*row, *recovered[j][len(row):])
         merged.append(row)
     index = 0
     for start, end, *values in recovered:

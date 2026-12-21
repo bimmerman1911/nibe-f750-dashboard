@@ -51,7 +51,8 @@ class Controller:
         self._blocked = None
         self.learning_store = Store(hass, 1, DOMAIN + '.learning')
         self.accounting_store = Store(hass, 1, DOMAIN + '.accounting')
-        self.accounting = Accounting(getattr(getattr(hass,'config',None),'time_zone','Europe/Stockholm'))
+        self.accounting = Accounting(getattr(getattr(hass,'config',None),'time_zone','Europe/Stockholm'),
+                                     getattr(predictor, 'options', {}).get('ventilation_fan_power_w', 140.))
         self.costs = {}
         self.last_accounting_save = 0
         self.air_history_task = None
@@ -266,7 +267,8 @@ class Controller:
     async def async_backfill_accounting(self, cutoff, daily_only=False):
         try:
             from .history import backfill
-            model = {**self.learner.prior, **self._house_parameters(self.clock())}
+            model = {**self.learner.prior, **self._house_parameters(self.clock()),
+                     'ventilation_fan_power_w': self.accounting.fan_max_w}
             zone = str(self.accounting.zone)
             restored = await backfill(self.hass, cutoff, zone, model, now=self.clock(), daily_only=daily_only)
             today = restored
@@ -643,7 +645,7 @@ class Controller:
                 self.forecast = await asyncio.wait_for(self.predictor.async_update(states, now), timeout=30)
                 generated = self.forecast.get('generated_at')
                 if generated is not None and generated != self.last_prediction:
-                    self.accounting.forecast(self.forecast,now)
+                    self.accounting.forecast(self.forecast,now,self.inline_heat_allowed)
                     self.last_prediction = generated
                     record={k:self.forecast.get(k) for k in ('plan_id','generated_at','status','message','initial_room','initial_water')}
                     if check := self.forecast.get('planning', {}).get('response_prediction'):

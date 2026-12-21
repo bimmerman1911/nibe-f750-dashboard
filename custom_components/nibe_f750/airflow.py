@@ -14,9 +14,23 @@ def airflow_curve(percent):
 PRESETS = tuple((percent, round(airflow_curve(percent), 1)) for percent in (78, 68, 85, 92, 98))
 
 
-def observed_mode(states, now):
+def fan_power_kw(percent, maximum_w=140.):
+    """Same fan curve for preset trials, the fixed curve and recorded speed."""
+    if percent is None:
+        percent = PRESETS[0][0]
+    if percent == 0:
+        return 0.
+    return .025 + max(0., maximum_w / 1000. - .025) * (percent / 100.)**3
+
+
+def fan_percent(states, now):
     fan = states.get(FAN_SPEED)
-    actual = number(fan.state) if fresh(fan, now) else None
+    speed = number(fan.state) if fresh(fan, now) else None
+    return speed if speed is not None and 0 <= speed <= 100 else None
+
+
+def observed_mode(states, now):
+    actual = fan_percent(states, now)
     return next((idx for idx, (percent, _) in enumerate(PRESETS)
                  if actual is not None and abs(actual - percent) <= 1.), None)
 
