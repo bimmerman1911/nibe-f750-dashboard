@@ -2,10 +2,13 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import math
-from .engine import fresh, number, ROOM1, ROOM2, PRICE
+from .engine import fresh, number, ROOM1, ROOM2, PRICE, PRIORITY
+from .airflow import PRESETS, observed_mode
+from .building import AIR_HEAT
+from .cost_comparison import compare
 from .predictive import DEFAULTS, thermal_step, prices
 from .adaptive import filtered_heat
-from .plan_costs import DailyReference, day_bounds, merge_usage, reserve_adjustment, reserve_at, usage
+from .plan_costs import DailyReference, day_bounds, merge_usage, usage
 
 
 def power(hz, bt12):
@@ -17,6 +20,21 @@ def quarter_parts(start, end):
     while quarter < end:
         yield quarter, max(start, quarter), min(end, quarter + 900)
         quarter += 900
+
+
+def usage_history(rows, start, end):
+    """Observed kWh for exactly this interval, tolerating one second of poll jitter."""
+    cursor, gap, energy = start, 0., 0.
+    for a, b, kw, *_ in rows:
+        a, b = max(a, start), min(b, end)
+        if b <= a:
+            continue
+        if a < cursor or kw < 0 or not math.isfinite(kw):
+            return None
+        gap += a - cursor
+        energy += (b-a) / 3600. * kw
+        cursor = b
+    return energy if gap + end - cursor <= 1. else None
 
 
 def published_prices(state):
@@ -52,14 +70,19 @@ class Accounting:
             self.daily_reference.restore(data.get('daily_reference'))
             daily_usage = data.get('daily_usage') or {}
             self.observation_day = daily_usage.get('day')
-            self.observations = [tuple(row) for row in daily_usage.get('observations', [])]
+            details = daily_usage.get('services', [])
+            rows = daily_usage.get('observations', [])
+            self.observations = [tuple(row) + (tuple(details[i]) if len(details) == len(rows) else ())
+                                 for i, row in enumerate(rows)]
         # Do not bridge unobserved downtime or claim a continuous reference run.
         self.previous=self.reference=None
 
     def dump(self):
         return {'version':1,'bins':{str(k):v for k,v in self.bins.items()},'days':self.days,
                 'history_checked':self.history_checked,'daily_reference':self.daily_reference.dump(),
-                'daily_usage': {'day': self.observation_day, 'observations': self.observations}}
+                # Preserve the four-column bill for upgrades and rollback.
+                'daily_usage': {'day': self.observation_day, 'observations': [r[:4] for r in self.observations],
+                                'services': [r[4:] for r in self.observations]}}
 
     def forecast(self, result, now):
         estimates = {}
@@ -100,7 +123,7 @@ class Accounting:
                            inline_estimate=estimates.get(quarter))
         self.revision+=1
 
-    def observe(self, states, now, learned, forecast, tariffs=None):
+    def observe(self, states, now, learned, forecast, tariffs=None, *, measured_heat=None):
         def value(e):
             s=states.get(e)
             return number(s.state) if fresh(s,now) else None
@@ -134,6 +157,18 @@ class Accounting:
         minimum=value('sensor.vp_min_compressor_frequency') or 20.
         current={'time':now,'kw':kw,'price':price,'outside':outside,'room':(r1+r2)/2 if r1 is not None and r2 is not None else None,
                  'tank':(top+bottom)/2 if top is not None and bottom is not None else None,'max_hz':maximum,'min_hz':minimum,'auxiliary':auxiliary}
+        priority = states.get(PRIORITY)
+        mode = priority.state if fresh(priority, now) else None
+        water = mode == 'Hot water' if mode in ('Heating', 'Hot water', 'Off') else None
+        cop = None
+        if (measured_heat and measured_heat.heat and measured_heat.electric_kw
+                and not measured_heat.defrost and not measured_heat.dhw):
+            cop = measured_heat.heat / measured_heat.electric_kw
+        fan = observed_mode(states, now)
+        ventilation = 0.
+        if fan and current['room'] is not None and outside is not None:
+            ventilation = AIR_HEAT * (PRESETS[fan][1] - PRESETS[0][1]) * (current['room'] - outside)
+        current['service'] = (water, inline, cop, ventilation)
         prev=self.previous;self.previous=current
         if prev is None or not 0<now-prev['time']<=180:
             self.reference=None
@@ -163,7 +198,7 @@ class Accounting:
                 date=datetime.fromtimestamp(cursor,self.zone).date().isoformat()
                 if self.observation_day != date:
                     self.observation_day, self.observations = date, []
-                self.observations.append((cursor, end, prev['kw'], tariff))
+                self.observations.append((cursor, end, prev['kw'], tariff, *prev['service']))
                 day=self.days.setdefault(date,{'actual':0.,'baseline':0.,'seconds':0.,'baseline_seconds':0.})
                 day['actual']+=prev['kw']*dt*tariff
                 day['seconds']+=seconds
@@ -254,7 +289,7 @@ class Accounting:
         actual = observed.get('actual') if past > 0 else None
         if self.observation_day == date:
             recovered_cost = recovered_seconds = 0.
-            for a, b, kw, price in self.observations:
+            for a, b, kw, price, *_ in self.observations:
                 seconds = min(cutoff, b) - max(start, a)
                 if seconds > 0:
                     recovered_cost += seconds / 3600. * kw * price
@@ -280,14 +315,21 @@ class Accounting:
         future_partial = projected['seconds'] < end - cutoff - 1.
         smart_partial = past < cutoff - start - 1. or future_partial
         default_partial = reference.get('seconds', 0.) < end - start - 1.
-        default = reference.get('sek')
-        # A gap in recorded electricity leaves the total partial. The
-        # midnight heat comparison only depends on the two modelled end states.
-        adjustment = (reserve_adjustment(reference, reserve_at(steps, end))
-                      if default is not None and not (future_partial or default_partial) else None)
-        return {'start': start, 'end': end, 'smart_sek': smart,
-                'default_sek': default + adjustment if adjustment is not None else default,
-                'default_raw_sek': default, 'default_reserve_adjustment_sek': adjustment,
+        raw = reference.get('sek')
+        # A raw simulation is not an alternative price for a partial day.
+        # Require a full, non-overlapping electricity ledger including kWh.
+        date = datetime.fromtimestamp(start, self.zone).date().isoformat()
+        recorded = self.observations if self.observation_day == date else []
+        observed = usage_history(recorded, start, cutoff)
+        match = smart_kwh = None
+        if not smart_partial and observed is not None:
+            smart_kwh = observed + projected['kwh']
+            if raw is not None and not default_partial:
+                match = compare(reference, steps, recorded, start, cutoff, end, smart_kwh, smart)
+        return {'start': start, 'end': end, 'smart_sek': smart, 'smart_kwh': smart_kwh,
+                'recorded_sek': actual, 'projected_sek': future,
+                'default_sek': match['sek'] if match else None, 'default_kwh': match['kwh'] if match else None,
+                'default_raw_sek': raw, 'comparison': match,
                 'smart_partial': smart_partial, 'default_partial': default_partial}
 
     def view(self, now):

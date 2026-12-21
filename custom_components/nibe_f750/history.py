@@ -1,8 +1,9 @@
 """Optional Recorder reconstruction. Runs outside the HA event loop."""
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from types import SimpleNamespace
 from .accounting import Accounting, published_prices
+from .airflow import BS1, FAN_SPEED, snapshot_at
+from .building import reading
 from .engine import C1, PRICE, TELEMETRY
 from .native_curve import CURVE_NUMBER
 from .plan_costs import REFERENCE_ENTITIES, day_bounds
@@ -30,12 +31,11 @@ def replay(recorded, start, end, zone, model, daily_only=False, offset_attribute
         # heartbeat or recent state event supplies coverage; unavailable/restored
         # values remain invalid. Never extrapolate through a long recording gap.
         if last_activity is not None and cursor-last_activity<=600:
-            snapshot={e:SimpleNamespace(entity_id=e,state=s.state,attributes=s.attributes,
-                         last_reported=datetime.fromtimestamp(cursor,timezone.utc)) for e,s in current.items()}
+            snapshot = snapshot_at(current, datetime.fromtimestamp(cursor,timezone.utc))
             if C1 in snapshot and offset_attributes:
                 snapshot[C1].attributes = {**offset_attributes, **snapshot[C1].attributes}
             result.daily_reference.observe(snapshot, cursor, result.zone)
-            result.observe(snapshot, cursor, model, {}, tariffs)
+            result.observe(snapshot, cursor, model, {}, tariffs, measured_heat=reading(snapshot, cursor))
         else:
             result.previous=result.reference=None
         if cursor==end:
@@ -65,7 +65,8 @@ async def backfill(hass, cutoff, zone, model, now=None, daily_only=False):
     own=[e.entity_id for e in registry.entities.values() if e.platform=='nibe_f750' and e.unique_id in
          ('nibe_f750_forecast','nibe_f750_telemetry')]
     entities=list(set(TELEMETRY)|set(REFERENCE_ENTITIES)|set(own)|{CURVE_NUMBER}|
-                  {'sensor.vp_exhaust_air_bt20','sensor.nibe_heating_forecast','sensor.nibe_control_telemetry'})
+                  {BS1, FAN_SPEED, 'sensor.vp_extract_air_bt21', 'sensor.vp_exhaust_air_bt20',
+                   'sensor.nibe_heating_forecast','sensor.nibe_control_telemetry'})
     recorder=get_instance(hass)
     recorded=await recorder.async_add_executor_job(partial(get_significant_states,hass,
         datetime.fromtimestamp(start,timezone.utc),datetime.fromtimestamp(cutoff,timezone.utc),

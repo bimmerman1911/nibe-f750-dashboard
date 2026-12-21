@@ -824,8 +824,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                     supply_stop = None
                     frost_cycle = previous.frost_cycle
                     for chunk, dt, h, warmth, thermal_ratio, hz_limit, chunk_cap, dhw_model, efficiency, thaw in simulated_chunks:
-                        energy=extra_energy=0.;water_minutes=0.;activity=[]
+                        energy=extra_energy=water_aux_energy=0.;water_minutes=0.;activity=[]
                         blocked_minutes = clear_minutes = 0.
+                        cycle = [0., 0.]
                         space_heat = space_electric = learned_minutes = heating_minutes = high_minutes = 0.
                         allowed_aux = aux_limit if chunk.get('inline_allowed', True) else 0.
                         fan_kw = chunk.get('ventilation_fan_kw', 0.)
@@ -878,7 +879,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             production=0.
                             if compressor > 0.:
                                 production, power, support = space_heating_estimate(
-                                    hz, bt12, compressor*thermal_ratio, chunk, efficiency, blocked, clear)
+                                    hz, bt12, compressor*thermal_ratio, chunk, efficiency, blocked, clear,
+                                    cycle=cycle, hours=h)
                                 hz *= 1.-blocked
                                 learned_minutes += h*60*support*(1.-blocked)
                                 production *= space_heat_derate
@@ -889,6 +891,7 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                             stored,delivered=filtered_heat(stored,production+extra,h,m.get('heating_lag_hours',1.))
                             r,w=thermal_step(r,w,chunk['outdoor'],h,delivered,qw,m,draw,vent_delta,inlet_offset)
                             energy+=(power+extra+water_aux)*h;extra_energy+=(extra+water_aux)*h
+                            water_aux_energy += water_aux*h
                             water_minutes+=h*60 if dhw else 0
                             activity_start=chunk['start']+k*h*3600
                             activity_end=chunk['start']+(k+1)*h*3600
@@ -942,6 +945,8 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                         cost+=(energy+fan_kw*dt)*chunk['price'];auxiliary_energy+=extra_energy
                         pieces.append({**chunk,'activity':activity,'offset':offset,'dhw_mode':mode,
                             'space_heat_kwh':space_heat,'space_electric_kwh':space_electric,
+                            'dhw_inline_kwh':water_aux_energy,
+                            'cycle_heat_kwh':cycle[0], 'cycle_electric_kwh':cycle[1],
                             'space_heating_minutes':heating_minutes,'space_high_minutes':high_minutes,
                             'space_learned_minutes':learned_minutes,
                             'dhw_reason':reserve['dhw_reason'] if reserve['dhw']=='Normal' or mode=='Economy' else 'Scheduled DHW period',
@@ -1037,6 +1042,9 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
         last=matches[-1]
         output.append({**s,**{k:last[k] for k in ('offset','dhw_mode','dhw_reason','room','room1','room2','water','hz','degree_minutes','required_supply','supply')},
             **{key:sum(q[key] for q in matches) for key in efficiency_keys},
+            'dhw_inline_kwh':sum(q['dhw_inline_kwh'] for q in matches),
+            'cycle_heat_kwh':sum(q['cycle_heat_kwh'] for q in matches),
+            'cycle_electric_kwh':sum(q['cycle_electric_kwh'] for q in matches),
             'compressor_kw':sum(q['compressor_kw']*(q['end']-q['start']) for q in matches)/duration,
             'inline_kw':sum(q['inline_kw']*(q['end']-q['start']) for q in matches)/duration,
             'activity':[{'start':a.start,'end':a.end,'action':a.action,'inline_kw':a.inline_kw}

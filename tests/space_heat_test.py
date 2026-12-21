@@ -114,8 +114,10 @@ class SpaceHeatTests(unittest.TestCase):
                           .5*space.compressor_kw(40., 30.), 0., True) for i in range(1, 5)]
         table = fitted_table(rows)
         self.assertIn(40, table.steady_bands)
+        cycle = [0., 0.]
         heat, power, support = space.space_heating_estimate(
-            40., 30., 1., {'defrost_minutes_per_hour': 15.}, table)
+            40., 30., 1., {'defrost_minutes_per_hour': 15.}, table, cycle=cycle, hours=.25)
+        self.assertEqual(cycle, [0., 0.])
         self.assertAlmostEqual(support, .55)
         self.assertAlmostEqual(heat, .45 + .55 * 2. * .75)
         self.assertAlmostEqual(power, .75 * space.compressor_kw(40., 30.))
@@ -133,6 +135,9 @@ class SpaceHeatTests(unittest.TestCase):
         self.assertLess(max(abs(a['hz']-b['hz']) for a,b in zip(fitted['steps'], baseline['steps'])), 1.)
         a, b = baseline['planning']['space_heat'], fitted['planning']['space_heat']
         self.assertGreater(b['space_learned_minutes'], 10.)
+        self.assertGreater(sum(s['cycle_electric_kwh'] for s in fitted['steps']), 0.)
+        self.assertGreater(sum(s['cycle_heat_kwh'] for s in fitted['steps']), 0.)
+        self.assertEqual(sum(s['cycle_electric_kwh'] for s in baseline['steps']), 0.)
         self.assertLess(b['space_electric_kwh'], a['space_electric_kwh'])
         self.assertNotAlmostEqual(b['space_heat_kwh'], a['space_heat_kwh'])
         self.assertNotEqual(fitted['steps'][-1]['room'], baseline['steps'][-1]['room'])

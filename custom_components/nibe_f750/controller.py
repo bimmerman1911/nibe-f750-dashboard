@@ -289,6 +289,10 @@ class Controller:
         except Exception:
             _LOGGER.exception('Recorder backfill unavailable; recording new electricity history normally')
 
+    def daily_cost(self):
+        active = self.data['enabled'] and self.status == 'Running' and self.control.get('mode') == 'Adaptive'
+        return self.accounting.daily_cost(self.clock(), self.forecast, active, self.inline_heat_allowed)
+
     def _recover_daily_usage(self, now):
         if (not self.predictor or now - self.last_daily_backfill < 1800
                 or (self.history_task and not self.history_task.done())
@@ -661,7 +665,8 @@ class Controller:
                 _LOGGER.exception('NIBE forecast evaluation failed')
         try:
             self.accounting.observe(states,now,
-                {**self.learner.prior, **self._house_parameters(now)}, self.forecast)
+                {**self.learner.prior, **self._house_parameters(now)}, self.forecast,
+                measured_heat=measured_heat)
             self._recover_daily_usage(now)
             if now-self.last_accounting_save>=300:
                 self.costs=self.accounting.view(now)

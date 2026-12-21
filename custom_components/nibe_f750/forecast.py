@@ -13,6 +13,7 @@ from .economics import plan_limits, publish_recovery
 from .evidence import SearchTrace, record
 from .inline import compare_windows, needs_inline_heat, supports_window, START_GRACE
 from .plan_costs import DailyReference, day_bounds, reserve_at, restore_readings, usage
+from .cost_comparison import native_profile
 from .offset import inputs
 from .native_curve import DEFAULT_OFFSET
 from .native_supply import calibrate_plant
@@ -316,14 +317,12 @@ class Predictor:
                 reference = native_curve_plan(rows, ref_states, start, reference_model, response,
                                               min_hz, normal_hz, curve, comparison_budget, response.get('emitter'))
                 steps = reference['steps']
-                kwh = sum((step['compressor_kw'] + step['inline_kw']) * (step['end'] - step['start']) / 3600.
-                          for step in steps)
                 reference_model = reference['model']
                 dhw_fraction = reference_model['dhw_fraction']
                 dhw_power = compressor_kw(reference_model['frequency_reference_hz'] * dhw_fraction,
                                           reference_model['dhw_supply_c'])
-                # Value both end states at the same rates. Use today's average tariff
-                # so the valuation does not introduce another price-shifting benefit.
+                # Common compressor efficiencies for intervals without paired
+                # evidence. The average tariff is retained for diagnostics only.
                 recovery = {
                     'price': sum(row['price'] * (row['end'] - row['start']) for row in rows) / (rows[-1]['end'] - start),
                     'building_kwh_per_c': reference_model['thermal_capacity_kwh_per_k'],
@@ -332,7 +331,8 @@ class Predictor:
                     'tank_cop': max(1., rows[-1].get('ventilation_dhw_heat_kw', reference_model['dhw_heat_kw'])
                                     * dhw_fraction / max(.1, dhw_power)),
                 }
-                return {'day': day_start, **usage(steps, day_start, day_end), 'kwh': kwh, 'curve': asdict(curve),
+                return {'day': day_start, **usage(steps, day_start, day_end), 'curve': asdict(curve),
+                        'profile': native_profile(steps, reference_model, day_start, day_end),
                         'end_rooms_c': [steps[-1]['room1'], steps[-1]['room2']], 'end_tank_c': steps[-1]['water'],
                         'reserve': reserve_at(steps, day_end), 'recovery': recovery,
                         'capacity_sources': sorted({row['capacity_source'] for row in rows}),

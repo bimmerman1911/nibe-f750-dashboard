@@ -191,8 +191,14 @@ class Table:
         p, q, r, s = cells[i][j], cells[k][j], cells[i][l], cells[k][l]
         return tuple((1-b)*((1-a)*p[z]+a*q[z])+b*((1-a)*r[z]+a*s[z]) for z in range(3))
 
-    def estimate(self, hz, bt12, heat_kw, duty, heat_availability=None):
+    def estimate(self, hz, bt12, heat_kw, duty, heat_availability=None, *, cycle=None, hours=0.):
         support, learned_heat, learned_duty = self.lookup(hz, bt12)
+        if cycle is not None and support:
+            # The map already weights both contributions by local evidence.
+            # Keep them separate from nominal capacity and short plateaus,
+            # which have no independent information about defrost duty.
+            cycle[0] += hours * hz * learned_heat
+            cycle[1] += hours * compressor_kw(hz, bt12) * learned_duty
         steady_weight, active_heat, _ = self._lookup(self.steady_cells, hz, bt12)
         if steady_weight:
             # A plateau measures active output. Apply independent downtime
@@ -204,7 +210,8 @@ class Table:
                 support + (1.-support) * steady_weight)
 
 
-def space_heating_estimate(hz, bt12, sustained_heat_kw, slot, table, blocked=0., clear=0.):
+def space_heating_estimate(hz, bt12, sustained_heat_kw, slot, table, blocked=0., clear=0.,
+                           *, cycle=None, hours=0.):
     """Share the same speed, temperature and defrost basis in both planners."""
     minutes = slot.get('defrost_minutes_per_hour')
     availability = (max(.3, 1. - minutes / 60.) if minutes is not None else None)
@@ -212,7 +219,8 @@ def space_heating_estimate(hz, bt12, sustained_heat_kw, slot, table, blocked=0.,
         availability = slot['ventilation_duty']
     duty = availability if availability is not None else slot.get('ventilation_duty', 1.)
     if table is not None:
-        heat, power, support = table.estimate(hz, bt12, sustained_heat_kw, duty, availability)
+        heat, power, support = table.estimate(hz, bt12, sustained_heat_kw, duty, availability,
+                                             cycle=cycle, hours=hours * (1.-blocked))
     else:
         heat, power, support = sustained_heat_kw, compressor_kw(hz, bt12) * duty, 0.
     if blocked or clear:

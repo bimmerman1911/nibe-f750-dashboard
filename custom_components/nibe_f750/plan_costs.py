@@ -1,6 +1,5 @@
 """Electricity estimates for one local calendar day."""
 from datetime import datetime, timedelta, timezone
-from math import isfinite
 from operator import itemgetter
 from types import SimpleNamespace
 
@@ -23,24 +22,27 @@ def day_bounds(now, zone):
 
 def usage(steps, start, end):
     """Integrate electricity and covered seconds within a time window."""
-    cost = seconds = 0.
+    cost = seconds = energy = 0.
     cursor = start
     for step in steps:
         a, b = max(cursor, step['start']), min(end, step['end'])
         if b > a:
-            rate = (step['compressor_kw'] + step['inline_kw']) * step['price']
-            cost += rate * (b - a) / 3600.
+            kwh = (step['compressor_kw'] + step['inline_kw']) * (b - a) / 3600.
+            energy += kwh
+            cost += kwh * step['price']
             seconds += b - a
             cursor = b
         if cursor >= end:
             break
-    return {'sek': cost if seconds else None, 'seconds': seconds}
+    return {'sek': cost if seconds else None, 'seconds': seconds, 'kwh': energy}
 
 
 def power_rows(steps):
-    """Keep the chosen inline replay's electricity and midnight reserve."""
-    return [{key: step[key] for key in ('start', 'end', 'price', 'compressor_kw', 'inline_kw')}
-            | ({'reserve': step['reserve']} if 'reserve' in step else {})
+    """Keep the chosen inline replay's electricity, heat evidence and reserve."""
+    fields = ('start', 'end', 'price', 'compressor_kw', 'inline_kw', 'reserve',
+              'cycle_heat_kwh', 'cycle_electric_kwh', 'space_electric_kwh',
+              'dhw_inline_kwh', 'room', 'outdoor', 'ventilation_airflow_m3h')
+    return [{key: step[key] for key in fields if key in step}
             for step in steps if all(key in step for key in ('start', 'end', 'price', 'compressor_kw', 'inline_kw'))]
 
 
@@ -48,40 +50,36 @@ def reserve_at(steps, midnight):
     return next((step.get('reserve') for step in steps if step['end'] == midnight), None)
 
 
-def reserve_adjustment(reference, smart):
-    """Value the heat Default would need to finish with Smart's reserve."""
-    original, rates = reference.get('reserve'), reference.get('recovery')
-    if not (original and rates and smart):
-        return None
-    try:
-        space = ((smart['building_c'] - original['building_c']) * rates['building_kwh_per_c']
-                 + smart['in_transit_kwh'] - original['in_transit_kwh'])
-        water = (smart['tank_c'] - original['tank_c']) * rates['tank_kwh_per_c']
-        cost = rates['price'] * (space / rates['space_cop'] + water / rates['tank_cop'])
-    except (KeyError, TypeError, ZeroDivisionError):
-        return None
-    return cost if isfinite(cost) else None
-
-
 def merge_usage(live, recovered):
     """Fill holes with Recorder intervals while keeping direct observations."""
-    merged = list(live)
+    # Pre-upgrade electricity rows have no load split. Attach Recorder's
+    # classification without overwriting even a second of the original bill.
+    merged = []
+    j = 0
+    for row in live:
+        if len(row) == 4:
+            middle = (row[0] + row[1]) / 2.
+            while j < len(recovered) and recovered[j][1] <= middle:
+                j += 1
+            if j < len(recovered) and recovered[j][0] <= middle:
+                row = (*row, *recovered[j][4:])
+        merged.append(row)
     index = 0
-    for start, end, kw, price in recovered:
+    for start, end, *values in recovered:
         while index < len(live) and live[index][1] <= start:
             index += 1
         cursor = start
         for i in range(index, len(live)):
-            a, b, _, _ = live[i]
+            a, b = live[i][:2]
             if a >= end:
                 break
             if a > cursor:
-                merged.append((cursor, a, kw, price))
+                merged.append((cursor, a, *values))
             cursor = max(cursor, b)
             if cursor >= end:
                 break
         if cursor < end:
-            merged.append((cursor, end, kw, price))
+            merged.append((cursor, end, *values))
     return sorted(merged, key=itemgetter(0))
 
 
@@ -170,7 +168,7 @@ class DailyReference:
         # if the minute timer runs a few seconds after the boundary.
         if self.anchor and now < end - 180:
             return
-        sample = inputs(states, now, 1.)
+        sample = inputs(states, now, 1., planning=True)
         if sample is None or outside is None or not offset_levels(states[C1]):
             return
         if not fresh(states.get(DHW), now) or states[DHW].state not in ('Normal', 'Economy', 'Lux'):

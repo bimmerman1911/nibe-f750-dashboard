@@ -285,11 +285,18 @@ try {
   assert.equal(await costCard.locator('small').count(),0);
   await page.evaluate(()=>{
     const daily=window.smartHass.states['sensor.nibe_electricity_history'].attributes.electricity.daily;
-    daily.smart_sek=14.1;daily.smart_partial=true;
+    Object.assign(daily,{smart_kwh:12.345,default_kwh:12.345,comparison:{basis:'timing only'}});
+    document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
+  });
+  assert.deepEqual(await costCard.locator('small').allTextContents(),['12.3 kWh','12.3 kWh','Timing only']);
+  await page.evaluate(()=>{
+    const daily=window.smartHass.states['sensor.nibe_electricity_history'].attributes.electricity.daily;
+    Object.assign(daily,{smart_sek:14.1,smart_partial:true,default_sek:null,comparison:null});
     document.querySelector('nibe-f750-smart-card').hass=window.smartHass;
   });
   assert.equal(await costCard.getByText('Partial',{exact:true}).count(),1);
   assert.match(await costCard.locator('dd').first().textContent(),/^14\.10 kr/);
+  assert.equal(await costCard.locator('dd').last().textContent(),'—');
   assert.doesNotMatch(await costCard.textContent(),/Until |less|more|saving/i);
   assert.equal(await card.locator('.weekly-costs').count(),0);
   await page.evaluate(()=>{

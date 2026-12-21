@@ -681,7 +681,7 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const currentJournal=plan_journal?.[0];
       const journalRevision=currentJournal?`${currentJournal.time}:${currentJournal.narrated}`:'';
       const electricity=this.electricityData(),daily=electricity?.daily;
-      const signature=[b.id,b.state?.state,b.status,b.state?.attributes?.control?.inline_heat?.state,b.inline?.[0],b.inline?.[1]?.state,b.heating?.[0],b.heating?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,electricity?.updated_at,daily?.start,daily?.smart_sek,daily?.default_sek,daily?.smart_partial,daily?.default_partial].join('/');
+      const signature=[b.id,b.state?.state,b.status,b.state?.attributes?.control?.inline_heat?.state,b.inline?.[0],b.inline?.[1]?.state,b.heating?.[0],b.heating?.[1]?.state,b.state?.attributes?.control?.mode,...['sensor.ovanvaning_temperature','sensor.nedervaning_temperature','number.vp_heating_offset_climate_system_1','number.vp_heating_offset_climate_system_2','sensor.vp_power_internal_add_heat'].map(id=>h.states?.[id]?.state),forecast?.generated_at,forecast?.status,journalRevision,electricity?.updated_at,daily?.start,daily?.smart_sek,daily?.default_sek,daily?.smart_partial,daily?.default_partial,daily?.smart_kwh,daily?.default_kwh,daily?.comparison?.basis].join('/');
       if(signature!==this._controlSignature){this._controlSignature=signature;this.render();}
     }
     connectedCallback(){this._timer=setInterval(()=>{this.refresh();this.refreshIndoorHistory();this.render();},60000);this._resize=new ResizeObserver(entries=>{const width=Math.round(entries[0].contentRect.width);if(width!==this._width){this._width=width;this.render();}});this._resize.observe(this);}
@@ -1043,15 +1043,19 @@ if(globalThis.customElements&&!customElements.get('nibe-f750-smart-card')) {
       const daily=this.electricityData()?.daily,now=Date.now()/1000;
       const costs=daily?.start<=now&&now<daily?.end?daily:{};
       const formatter=new Intl.NumberFormat(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
-      const amount=(value,partial)=>Number.isFinite(value)
-        ?`${formatter.format(value)} kr${partial?'<small>Partial</small>':''}`:'—';
-      const defaultBasis=Number.isFinite(costs.default_reserve_adjustment_sek)
-        ?'Fixed F750 heating curve and Normal hot water. Adjusted to match Smart Control’s stored heat at midnight.'
-        :'Fixed F750 heating curve, degree-minute control and Normal hot water';
+      const energy=new Intl.NumberFormat(undefined,{minimumFractionDigits:1,maximumFractionDigits:1});
+      const amount=(value,partial,kwh)=>{
+        if(!Number.isFinite(value))return '—';
+        const note=partial?'Partial':Number.isFinite(kwh)?energy.format(kwh)+' kWh':'';
+        return `${formatter.format(value)} kr${note?`<small>${note}</small>`:''}`;
+      };
+      const timing=costs.comparison?.basis==='timing only';
+      const defaultBasis=timing?'Same electricity use at the average rate paid by the fixed-curve schedule.'
+        :'Estimated cost of equivalent heating and hot water using the fixed F750 curve and Normal hot water.';
       return `<div class="fact cost-fact">
         <div class="label">Estimated cost today</div>
-        <dl><div title="Recorded usage so far and the rest of today’s plan"><dt>Smart Control</dt><dd>${amount(costs.smart_sek,costs.smart_partial)}</dd></div>
-        <div title="${defaultBasis}"><dt>Default</dt><dd>${amount(costs.default_sek,costs.default_partial)}</dd></div></dl>
+        <dl><div title="Estimated compressor and inline electricity so far plus the rest of the plan"><dt>Smart Control</dt><dd>${amount(costs.smart_sek,costs.smart_partial,costs.smart_kwh)}</dd></div>
+        <div title="${defaultBasis}"><dt>Default</dt><dd>${amount(costs.default_sek,costs.default_partial,costs.default_kwh)}${timing?'<small>Timing only</small>':''}</dd></div></dl>
       </div>`;
     }
 
