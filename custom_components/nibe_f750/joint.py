@@ -28,7 +28,7 @@ from .temporary_heat import EVENT_SECONDS, NO_HEAT, cooler_room_needs_heat, fore
 from .economics import Recovery, plan_limits, publish_recovery, recovery_limits, room_heat_shortfall, selection_key
 from .economics import electricity_kwh, recovery_kwh
 from .space_heat import compressor_kw, space_heating_estimate
-from .dispatch import HeatSchedule, dispatch, transfers as dispatch_transfers
+from .dispatch import HeatSchedule, dispatch, modulation_trials, transfers as dispatch_transfers
 from .native_curve import HeatingCurve, planning_curve
 from .native_supply import SupplyResponse
 from .plan_costs import day_bounds
@@ -263,7 +263,8 @@ def improve_dispatch(incumbent, results, slots, states, now, model, response, mi
     """Keep a native-replayed incumbent while the solver improves heat timing."""
     started = monotonic()
     diagnostics = {'initial_cost_sek': incumbent['model_cost'], 'solves': [], 'native_replays': 0, 'native_expanded': 0,
-                   'invalid_replays': 0, 'selected': False, 'bound_scope': 'Reduced dispatch model only'}
+                   'modulation_replays': 0, 'invalid_replays': 0, 'selected': False,
+                   'bound_scope': 'Reduced dispatch model only'}
     winner = incumbent
     tracking_plan = None
     schedule = None
@@ -291,15 +292,27 @@ def improve_dispatch(incumbent, results, slots, states, now, model, response, mi
     def try_replay(evaluate, *args, **kwargs):
         try:
             return evaluate(*args, **kwargs)
-        except ValueError:
+        except ValueError as err:
             diagnostics['invalid_replays'] += 1
+            diagnostics.setdefault('first_replay_error', str(err))
             return None
+
+    levels = offset_levels(states[C1])
+    # Test local part-load alternatives independently of the solver. Keep
+    # time for its first projection and the final colder-weather comparison.
+    for commands in modulation_trials(incumbent, levels):
+        if available() < 2.5:
+            break
+        candidate = try_replay(replay, commands)
+        if candidate is not None:
+            diagnostics['modulation_replays'] += 1
+            consider(candidate, 'Local part-load heating')
 
     for iteration in range(2):
         remaining = available()
         if remaining < 1.6:
             break
-        anchor = tracking_plan or winner
+        anchor = tracking_plan or incumbent
         try:
             trace = getattr(budget, 'trace', None)
             def solve():
@@ -338,7 +351,6 @@ def improve_dispatch(incumbent, results, slots, states, now, model, response, mi
         if not iteration and available() < 5.:
             break
 
-    levels = offset_levels(states[C1])
     seen = set()
     for pass_number in range(2):
         anchor = incumbent if pass_number == 0 else winner
@@ -970,8 +982,18 @@ def _search(slots, states, now, model=None, response=None, min_hz=20., max_hz=84
                                                      'in_transit_kwh': stored * m['heating_lag_hours']}
                     if dispatch_target and not holding:
                         dispatch_error += abs(sum(q['space_heat_kwh'] for q in pieces)-dispatch_target[0]*(stop-cursor)/3600.)
-                    if not holding and strategy!='previous' and mode=='Normal' and reserve['dhw']=='Economy' and not any(q['action']=='dhw' for q in pieces):
-                        continue
+                    if (not holding and strategy != 'previous' and mode == 'Normal'
+                            and reserve['dhw'] == 'Economy' and not any(q['action'] == 'dhw' for q in pieces)):
+                        # Normal only permits a native charge. Above the start
+                        # threshold it has exactly the same trajectory as Economy.
+                        # Prune a duplicate only if we actually tried both modes.
+                        if 'Economy' in modes:
+                            continue
+                        # A dispatch projection (or a time-limited rollout) can
+                        # prescribe Normal alone. Keep the heating trajectory.
+                        mode = 'Economy'
+                        for piece in pieces:
+                            piece.update(dhw_mode=mode, dhw_reason=reserve['dhw_reason'])
                     if not holding:
                         penalty+=.015*abs(offset-previous.offset)+(.025 if mode!=previous.mode else 0)
                     command={'economic_pause':bool(mode=='Economy' and reserve.get('dhw_economic_pause')), 'start':cursor,'end':stop,'offset':offset,'dhw_mode':mode,

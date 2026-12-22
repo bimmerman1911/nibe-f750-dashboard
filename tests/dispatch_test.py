@@ -14,6 +14,99 @@ solver = load('dispatch')
 
 
 class DispatchTests(unittest.TestCase):
+    def test_idle_normal_does_not_discard_dispatch_or_move_locked_command(self):
+        states = readings(room=20., tank=49.)
+        states[engine.DHW].state = 'Normal'
+        model = {**MODEL, 'dhw_start_c': 46.}
+        slots = timeline(count=12)
+        gate = NOW + 600
+        # A previous plan left Normal enabled even when the tank was above
+        # its start threshold. The solver inherits that mode for every block.
+        original = joint._search(slots, states, NOW, model, command_not_before=gate,
+                                 width=1, strategy='previous', incumbent={'commands': [
+                                     dict(start=NOW, end=slots[-1]['end'], offset=0., dhw_mode='Normal')]})
+        def replay(mode):
+            proposal = joint.HeatSchedule(tuple((cmd['start'], 1.5, 0., mode)
+                                                 for cmd in original['commands']))
+            return joint._search(slots, states, NOW, model, command_not_before=gate,
+                                 width=4, strategy=proposal)
+        result = replay('Normal')
+        self.assertEqual(result['commands'][0], original['commands'][0])
+        self.assertEqual(result['commands'][0]['dhw_mode'], 'Normal')
+        self.assertEqual(result['commands'][1]['start'], gate)
+        self.assertTrue(all(c['dhw_mode'] == 'Economy' for c in result['commands'][1:]))
+        self.assertTrue(all(row['dhw_mode'] == 'Economy' and row['dhw_reason'] == 'Charging deferred'
+                            for pieces in result['_command_slices'][1:] for row in pieces))
+        self.assertEqual(result['horizon_end'], slots[-1]['end'])
+        self.assertGreater(result['planning']['space_heat']['space_heat_kwh'], 0.)
+        deferred = replay('Economy')
+        self.assertEqual(result['commands'], deferred['commands'])
+        self.assertEqual(result['terminal_state'], deferred['terminal_state'])
+        self.assertEqual(result['model_cost'], deferred['model_cost'])
+
+    def test_dispatch_preserves_scheduled_charges_and_morning_reserve(self):
+        dawn = datetime.fromisoformat('2026-11-09T05:40:00+01:00').timestamp()
+        for now, tank, requested, charging in ((NOW, 45., 'Normal', True),
+                                                (NOW, 42., 'Economy', True),
+                                                (dawn, 49., 'Economy', False)):
+            with self.subTest(now=now, tank=tank):
+                states = readings(now=now, room=20., tank=tank)
+                proposal = joint.HeatSchedule(((now, 1., 0., requested),))
+                result = joint._search(timeline(now=now, count=1), states, now,
+                                       {**MODEL, 'dhw_start_c': 46.}, width=1, strategy=proposal)
+                cmd = result['commands'][0]
+                self.assertEqual(cmd['dhw_mode'], 'Normal')
+                self.assertEqual(cmd['action'] == 'dhw', charging)
+                if now == dawn:
+                    self.assertIn('06:00', cmd['reason'])
+
+    def test_part_load_trials_bridge_dhw_but_do_not_count_it_or_defrost_as_coasting(self):
+        for actions in (('heat', 'dhw', 'off'), ('off', 'dhw', 'heat')):
+            commands, slices = [], []
+            for i, action in enumerate(actions):
+                start, end = i * joint.COMMAND_SECONDS, (i + 1) * joint.COMMAND_SECONDS
+                commands.append(dict(start=start, end=end, offset=10. if action == 'heat' else -10.,
+                                     locked=False, action=action,
+                                     dhw_mode='Normal' if action == 'dhw' else 'Economy'))
+                slices.append([dict(activity=[joint.Activity(start, end, action, 0., 0., 0.)],
+                                    space_high_minutes=16. if action == 'heat' else 0.)])
+            reference = {'commands': commands, '_command_slices': slices}
+            trials = list(solver.modulation_trials(reference, [-4, -2, 0, 2, 4]))
+            self.assertEqual(trials, [[dict(c, offset=x) for c in commands] for x in (0, -2, 2)])
+            slices[actions.index('off')][0]['defrost_minutes'] = 16.
+            self.assertEqual(list(solver.modulation_trials(reference, [-2, 0, 2])), [])
+
+    def test_flat_price_part_load_is_costed_in_native_model_even_without_solver(self):
+        states = readings(room=20., tank=51., q=2.)
+        slots = timeline(count=20, price=lambda i: 2.8)
+        model = {**MODEL, 'room_min_c': 18.5, 'dhw_start_c': 46.}
+        gate = NOW + 600
+        def simulate(commands):
+            return joint._search(slots, states, NOW, model, width=1, strategy='previous',
+                                 incumbent={'commands': commands}, command_not_before=gate)
+        for count, improve in ((5, True), (9, False)):
+            switch = gate + count * 960
+            original = simulate([dict(start=NOW, end=switch, offset=10., dhw_mode='Economy'),
+                                 dict(start=switch, end=slots[-1]['end'], offset=-10., dhw_mode='Economy')])
+            with patch.object(joint, 'dispatch', side_effect=ImportError('no solver')):
+                plan, diag = joint.improve_dispatch(original, [original], slots, states, NOW,
+                    model, None, 20., 84., gate, None, None, joint.selection_key, simulate)
+            self.assertGreater(diag['modulation_replays'], 0)
+            self.assertEqual(diag['invalid_replays'], 0)
+            self.assertEqual(diag['selected'], improve)
+            if not improve:
+                # Cheaper alternatives leave too little heat at horizon end.
+                self.assertIs(plan, original)
+                continue
+            self.assertEqual(plan['commands'][0], original['commands'][0])
+            self.assertEqual([(c['start'], c['end'], c['dhw_mode']) for c in plan['commands']],
+                             [(c['start'], c['end'], c['dhw_mode']) for c in original['commands']])
+            self.assertEqual(plan['planning']['strategy'], 'Local part-load heating')
+            self.assertTrue(diag['sensitivity']['accepted'])
+            self.assertLess(plan['model_cost'], original['model_cost'])
+            self.assertGreater(plan['planning']['space_heat']['cop'], original['planning']['space_heat']['cop'])
+            self.assertEqual(plan['constraint_violation_score'], 0.)
+
     def test_identical_replays_keep_feasibility_cost_and_reserve(self):
         states = readings(room=18.6, tank=42.)
         states[engine.DHW].state = 'Economy'

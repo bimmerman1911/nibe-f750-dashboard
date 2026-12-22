@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from math import exp, inf, isfinite
 
+from .coordination import COMMAND_SECONDS, COMMIT_SECONDS
 from .native import attainable_supply
 from .economics import interval_kwh
 from .native_curve import HeatingCurve
@@ -263,6 +264,57 @@ def dispatch(reference, model, min_hz, max_hz, seconds, requirements=None):
         return None, diag
     return HeatSchedule(tuple((cmd['start'], max(0.,solution[q]), water, mode)
                               for cmd,(q,water,mode) in zip(reference['commands'],variables))), diag
+
+
+def modulation_trials(reference, levels):
+    """Try a single native curve adjustment across a high-load run and a stop.
+
+    Compare both orders, even at identical tariffs. Lower compressor lift
+    and fewer starts may make continuous operation cheaper. This only
+    proposes offsets. The native simulation determines the resulting speed.
+    """
+    commands = reference['commands']
+    spans = []
+    for i, (cmd, pieces) in enumerate(zip(commands, reference['_command_slices'])):
+        if cmd['locked']:
+            continue
+        high = 60 * sum(row['space_high_minutes'] for row in pieces)
+        available = sum(_available_seconds(row) for row in pieces)
+        if high > 0 and high >= available / 2:
+            kind, seconds = 'high', high
+        elif cmd['action'] == 'off' and not any(row.get('defrost_minutes') for row in pieces):
+            kind, seconds = 'off', available
+        else:
+            continue
+        # A hot-water charge or brief modulation can split one heating run.
+        if (spans and spans[-1][0] == kind and
+                cmd['start'] - commands[spans[-1][2]]['end'] <= 2 * COMMIT_SECONDS):
+            _, start, _, prior = spans.pop()
+            spans.append((kind, start, i, prior + seconds))
+        else:
+            spans.append((kind, i, i, seconds))
+
+    windows = []
+    for a, b in zip(spans, spans[1:]):
+        if a[0] == b[0] or min(a[3], b[3]) < COMMAND_SECONDS:
+            continue
+        first, stop = a[1], b[2] + 1
+        if (commands[b[1]]['start'] - commands[a[2]]['end'] > 2 * COMMIT_SECONDS
+                or any(c['locked'] for c in commands[first:stop])):
+            continue
+        # Prioritise the largest overlap in movable heating and idle time.
+        windows.append((min(a[3], b[3]), first, stop))
+    windows.sort(key=lambda w: -w[0])
+    neutral = min(range(len(levels)), key=lambda i: abs(levels[i]))
+    # Spread the small replay allowance across different periods first.
+    for index in (neutral, neutral - 1, neutral + 1):
+        if not 0 <= index < len(levels):
+            continue
+        for _, first, stop in windows[:3]:
+            if all(c['offset'] == levels[index] for c in commands[first:stop]):
+                continue
+            yield [dict(c, offset=levels[index]) if first <= i < stop else dict(c)
+                   for i, c in enumerate(commands)]
 
 
 def transfers(reference, levels, schedule=None):

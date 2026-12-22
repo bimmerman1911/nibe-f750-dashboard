@@ -23,6 +23,16 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Smoother compressor operation — v0.58.1
+
+The planner now keeps the heating plan when the optimiser requests Normal hot water but the tank is too warm to start charging. If the entire writable interval needs no charge and the reserve policy permits deferral, the controller uses Economy. Locked settings, required charges and the 06:00 reserve remain protected.
+
+When a period at high compressor output sits next to a planned stop, Smart Control tests steadier curve adjustments across both periods, even at flat prices. It simulates the resulting compressor speed, room temperatures, hot water and electricity cost through the end of the price horizon. A cheaper plan must still meet the comfort and reserve checks. A large price difference can still justify coasting.
+
+In diagnostics, `planning.dispatch.modulation_replays` counts the extra part-load alternatives evaluated. The existing time budget and cloud write interval are unchanged.
+
+**Update in Marketplace and restart Home Assistant.** No new settings are needed.
+
 ## Learning when the house warms or cools — v0.58.0
 
 **Update in Marketplace and restart Home Assistant.** Smart Control reuses saved observations and checks up to nine days of available Recorder history. No new sensors, options or changes to the pump are needed.
