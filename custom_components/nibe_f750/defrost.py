@@ -51,6 +51,24 @@ def active(states, now):
                for word in ('defrost', 'avfrost')) for e in STATUS)
 
 
+def initial_defrost(states, start, cycles):
+    """Reconstruct only the defrost in progress at the fixed-curve start."""
+    for row in reversed(cycles):
+        begin = row['at']
+        end = begin + row['seconds']
+        if begin <= start < end:
+            return {'at': start, 'active': True, 'start': begin, 'end': end,
+                    'weight': 1., 'source': 'Recorded cycle'}
+    if not active(states, start):
+        return None
+    # A restart or missing pre-defrost telemetry can prevent recording the
+    # completed cycle. Use the same remaining-duration estimate as live control.
+    history = DefrostHistory()
+    history.cycles.extend(cycles)
+    history.observe(states, start)
+    return {**history.outlook, 'source': 'Estimated duration'}
+
+
 def _value(states, key, now, low, high, units=None, since=None):
     state = states.get(key)
     if not _recent(state, now):

@@ -242,11 +242,13 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         hass, states, _ = self.make()
         states[engine.PRICE].attributes['raw_today'] = rows(hours=2)
         predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
-        with patch.object(f, 'native_curve_plan', side_effect=RuntimeError('Reference budget expired')):
+        with patch.object(f, 'native_curve_plan', side_effect=RuntimeError('Reference budget expired')), \
+                self.assertLogs(f._LOGGER, 'WARNING'):
             result = await predictor.async_update(states, BASE)
         self.assertEqual(result['status'], 'Adaptive schedule')
         self.assertTrue(result['commands'])
         self.assertIsNone(result.get('daily_default_cost'))
+        self.assertEqual(result['daily_default_reason'], 'Default simulation failed')
 
     async def test_space_heating_off_plans_hot_water_with_no_weather_or_room_readings(self):
         hass, states, _ = self.make()

@@ -624,7 +624,7 @@ class Controller:
                 stored_heat_kw=stored if stored is not None else learned['initial_heat_kw'],
                 temporary_heat=learned['temporary_heat'])
             if self.predictor:
-                day_reference = self.accounting.daily_reference.snapshot()
+                day_reference = self.accounting.daily_reference.snapshot(defrost_cycles=self.building.frost.cycles)
         except Exception:
             _LOGGER.exception('Could not prepare daily reference history')
         if self.predictor:

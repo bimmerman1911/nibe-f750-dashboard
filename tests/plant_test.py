@@ -11,11 +11,11 @@ from integration_test import engine
 from joint_scenarios_test import MODEL, NOW, joint, readings, timeline
 import predictive_test as fixtures
 from predictive_test import BASE, f, rows
-from _nibe_test import evidence, pump_validation, replay
+from _nibe_test import accounting, defrost, evidence, pump_validation, replay
 from _nibe_test.native_curve import fit_curve
 from _nibe_test.native_supply import ADDITIONAL_START, calibrate_plant
 from _nibe_test.offset import DM, OffsetLearner
-from _nibe_test.plan_costs import DailyReference, day_bounds
+from _nibe_test.plan_costs import DailyReference, day_bounds, restore_readings
 from _nibe_test.predictive import DEFAULTS
 
 
@@ -159,6 +159,65 @@ class SharedPlantTests(unittest.TestCase):
 
 
 class ForecastTests(unittest.IsolatedAsyncioTestCase):
+    async def test_default_cost_survives_defrost_at_midnight_and_restart(self):
+        hass, states, _ = fixtures.SourceTests().make()
+        bill = accounting.Accounting()
+        start, end = day_bounds(BASE, bill.zone)
+        now = end - 3600.
+        for state in states.values():
+            state.last_reported = datetime.fromtimestamp(now, timezone.utc)
+        states[engine.PRICE].attributes['raw_today'] = [
+            {'start': fixtures.iso(t), 'end': fixtures.iso(t + 3600), 'value': 2.}
+            for t in range(int(start), int(end), 3600)]
+        # A previous installation saved the status but not its transition time.
+        initial = readings(start)
+        initial[DM].state = '-624'
+        initial[defrost.FREQUENCY].state = '1'
+        initial[defrost.STATUS[0]] = SimpleNamespace(state='Defrosting', attributes={},
+            last_reported=datetime.fromtimestamp(start, timezone.utc))
+        bill.daily_reference.observe(initial, start, bill.zone)
+        bill.observation_day = datetime.fromtimestamp(start, bill.zone).date().isoformat()
+        bill.observations = [(start, now, .8, 2., False, 0., 2.5, 0., 78.)]
+        restored = accounting.Accounting()
+        restored.restore(json.loads(json.dumps(bill.dump())))
+        cycles = [{'at': start - 480., 'seconds': 585.}, {'at': start + 3600., 'seconds': 600.}]
+        predictor = f.Predictor(hass, {'weather_entity': 'weather.home'})
+        predictor.day_reference = restored.daily_reference.snapshot(defrost_cycles=cycles)
+        predictor.day_reference['outdoor'] = [(t, 0.) for t in range(int(start + 900), int(now), 900)]
+        # A different live defrost belongs to Smart Control only.
+        states[defrost.STATUS[0]] = SimpleNamespace(state='Defrosting', attributes={},
+            last_reported=datetime.fromtimestamp(now, timezone.utc))
+        states[defrost.FREQUENCY].state = '0'
+        plan = await predictor.async_update(states, now)
+        self.assertEqual(plan['status'], 'Adaptive schedule', plan.get('message'))
+        self.assertEqual(plan['model']['defrost']['start'], now)
+        ref = plan['daily_default_cost']
+        self.assertEqual(ref['seconds'], end - start)
+        self.assertEqual(ref['initial_defrost']['end'], start + 105.)
+        cost = restored.daily_cost(now, plan, True, False)
+        self.assertIsNone(cost['comparison_reason'])
+        self.assertGreater(cost['default_sek'], 0.)
+        self.assertEqual(cost['comparison']['basis'], 'matched heat')
+        self.assertEqual(cost['smart_sek'], cost['recorded_sek'] + cost['projected_sek'])
+
+    def test_defrost_duration_fallback_uses_only_the_starting_status(self):
+        zone = ZoneInfo('Europe/Stockholm')
+        start, _ = day_bounds(BASE, zone)
+        for elapsed in (None, 480.):
+            initial = readings(start)
+            initial[defrost.STATUS[1]] = SimpleNamespace(state='Avfrostning', attributes={},
+                last_reported=datetime.fromtimestamp(start, timezone.utc),
+                last_changed=datetime.fromtimestamp(start - elapsed, timezone.utc) if elapsed else None)
+            saved = DailyReference()
+            saved.observe(initial, start, zone)
+            states = restore_readings(json.loads(json.dumps(saved.anchor['readings'])))
+            event = defrost.initial_defrost(states, start, [{'at': start+3600, 'seconds': 600.}])
+            self.assertEqual(event['source'], 'Estimated duration')
+            self.assertEqual(event['end'], start + 630. - (elapsed or 0.))
+            self.assertTrue(event['active'])
+        self.assertIsNone(defrost.initial_defrost(readings(start), start, [
+            {'at': start - 300., 'seconds': 300.}, {'at': start + 1., 'seconds': 600.}]))
+
     async def test_daily_cost_never_backdates_current_heat_to_day_start(self):
         hass, states, _ = fixtures.SourceTests().make()
         states[engine.PRICE].attributes['raw_today'] = rows(hours=2)

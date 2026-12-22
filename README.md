@@ -23,6 +23,14 @@ Existing installations only need the Marketplace update, HA restart and browser 
 
 The integration registers its bundled cards automatically. For YAML-mode dashboards, remove old NIBE resource URLs to avoid loading an outdated duplicate.
 
+## Default cost after midnight defrost — v0.58.2
+
+When the F750 was defrosting at midnight, the Default cost could stay blank all day. The comparison now includes the remaining part of that cycle. It uses the recorded end time when available and estimates the remaining duration from the starting readings otherwise. Later defrost events stay independent of the fixed-curve simulation.
+
+The card gives a more specific reason if the starting readings, weather or prices are missing or the simulation fails. Incomplete days still cannot produce a full-day comparison. Smart Control costs and heat pump commands are unchanged.
+
+**Update in Marketplace and restart Home Assistant.** Existing history is reused on the next forecast.
+
 ## Smoother compressor operation — v0.58.1
 
 The planner now keeps the heating plan when the optimiser requests Normal hot water but the tank is too warm to start charging. If the entire writable interval needs no charge and the reserve policy permits deferral, the controller uses Economy. Locked settings, required charges and the 06:00 reserve remain protected.

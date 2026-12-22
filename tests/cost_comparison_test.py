@@ -190,10 +190,13 @@ class ComparisonTests(unittest.TestCase):
         forecast['daily_default_cost']['seconds']-=120.
         self.assertIsNone(a.daily_cost(BASE,forecast,True,False)['default_sek'])
         self.assertEqual(a.daily_cost(BASE,forecast,True,False)['comparison_reason'], 'Waiting for Default')
+        forecast['daily_default_reason'] = 'Missing midnight readings'
+        self.assertEqual(a.daily_cost(BASE,forecast,True,False)['comparison_reason'], 'Missing midnight readings')
         forecast['daily_default_cost']['seconds']+=120.
         a.observations[0] = (START+600,*a.observations[0][1:])
         partial=a.daily_cost(BASE,forecast,True,False)
         self.assertTrue(partial['smart_partial'])
+        self.assertEqual(partial['comparison_reason'], 'Incomplete history')
         self.assertIsNone(partial['default_sek'])
         self.assertEqual(partial['default_raw_sek'],48.)
 

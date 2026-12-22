@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from .engine import C1, C2, C2_REQUIRED, C2_SUPPLY, DHW, ROOM1, ROOM2, fresh, number, offset_levels
 from .economics import interval_kwh
+from .defrost import STATUS
 from .offset import ACTUATOR_READINGS, inputs
 from .native_curve import curve_reading
 from .native_supply import SupplyHistory
@@ -13,7 +14,7 @@ from .temporary_heat import NO_HEAT
 BT1 = 'sensor.vp_current_outd_temp_bt1'
 THERMAL_READINGS = (ROOM1, ROOM2, 'sensor.vp_hot_water_top_bt7', 'sensor.vp_hot_water_charging_bt6')
 REFERENCE_ENTITIES = (*ACTUATOR_READINGS, *THERMAL_READINGS, DHW, C2, C2_REQUIRED, C2_SUPPLY,
-                      'sensor.vp_status', 'sensor.vp_status_compressor')
+                      *STATUS)
 
 
 def day_bounds(now, zone):
@@ -118,6 +119,8 @@ def merge_usage(live, recovered):
 
 def restore_readings(saved):
     return {entity: SimpleNamespace(state=row['state'], attributes=row['attributes'],
+                                    last_changed=datetime.fromtimestamp(row['changed'], timezone.utc)
+                                    if 'changed' in row else None,
                                     last_reported=datetime.fromtimestamp(row['reported'], timezone.utc))
             for entity, row in saved.items()}
 
@@ -212,14 +215,18 @@ class DailyReference:
                           'attributes': ({k: state.attributes[k] for k in ('min', 'max', 'step') if k in state.attributes}
                                          if entity == C1 else {})}
                  for entity in REFERENCE_ENTITIES if (state := states.get(entity)) and fresh(state, now)}
+        for entity in STATUS:
+            if entity in saved and (changed := getattr(states[entity], 'last_changed', None)):
+                saved[entity]['changed'] = changed.timestamp()
         self.previous = {'time': now, 'outside': outside, 'readings': saved,
                          'stored_heat_kw': stored_heat_kw, 'temporary_heat': temporary_heat}
         if self.anchor is None:
             self.anchor = self.previous
 
-    def snapshot(self):
+    def snapshot(self, *, defrost_cycles=()):
         if not self.anchor:
             return None
-        return {**self.anchor, 'day': self.day, 'outdoor': tuple(sorted(self.outdoor.values(), key=itemgetter(0))),
+        return {**self.anchor, 'day': self.day, 'defrost_cycles': tuple(defrost_cycles),
+                'outdoor': tuple(sorted(self.outdoor.values(), key=itemgetter(0))),
                 'warmth': tuple(sorted(self.warmth.values(), key=itemgetter(0))),
                 'curve': tuple(self.curve.values()), 'supply_windows': tuple(self.supply.windows.values())}

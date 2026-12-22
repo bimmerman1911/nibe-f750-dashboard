@@ -19,7 +19,7 @@ from .native_curve import DEFAULT_OFFSET
 from .native_supply import calibrate_plant
 from .dhw import TANK_SENSORS, next_deadline, tank_temperature
 from .dhw_plan import plan as plan_dhw
-from .defrost import DefrostHistory, active as defrosting
+from .defrost import DefrostHistory, active as defrosting, initial_defrost
 from .market import Market
 from .work import PlanningBudget, ReservedBudget
 from .building import AIR_HEAT, BT1, planning_capacity
@@ -264,8 +264,10 @@ class Predictor:
                 return max_hz
 
             def default_cost(context, curve):
-                if not daily or curve is None:
-                    return None
+                if not daily:
+                    return None, 'Missing starting readings'
+                if curve is None:
+                    return None, 'Heating curve unavailable'
                 comparison_budget = PlanningBudget(seconds=2.)
                 comparison_budget.deadline = min(comparison_budget.deadline, budget.deadline)
                 comparison_budget.cancelled = budget.cancelled
@@ -284,11 +286,11 @@ class Predictor:
                              for slot in slots if slot['start'] < day_end] if reached == now else [])
                 rows = past + upcoming
                 if not rows:
-                    return None
+                    return None, 'Missing weather or prices'
                 ref_states = states if start == now else restore_readings(daily['readings'])
                 initial = inputs(ref_states, start, active_kw, planning=True)
                 if initial is None:
-                    return None
+                    return None, 'Missing starting readings'
                 normal_flow = PRESETS[0][1] if context else flow
                 normal_hz = max_hz
                 for row in rows:
@@ -304,9 +306,12 @@ class Predictor:
                                    'auxiliary_limit_kw': requested_kw if inline_allowed and can_plan_inline else 0.}
                 inventory_source = 'live'
                 if start < now:
-                    # The live coil state cannot be attributed to an independent
-                    # native controller that has been running since midnight.
+                    # The two policies share the initial coil state only. Never
+                    # apply a later Smart Control defrost to the independent run.
                     reference_model.pop('defrost', None)
+                    initial_frost = initial_defrost(ref_states, start, daily.get('defrost_cycles', ()))
+                    if initial_frost:
+                        reference_model['defrost'] = initial_frost
                     # The present heat inventory belongs to the live plan. Keep
                     # the original day's inventory even when the pump is off.
                     stored = daily.get('stored_heat_kw')
@@ -332,14 +337,20 @@ class Predictor:
                     'space_cop': endpoint['terminal_space_cop'],
                     'tank_cop': endpoint['terminal_water_cop'],
                 }
+                reason = None
+                if start > day_start + 1.:
+                    reason = 'Missing midnight readings'
+                elif reached < now or steps[-1]['end'] < day_end - 1.:
+                    reason = 'Missing weather or prices'
                 return {'day': day_start, **usage(steps, day_start, day_end), 'curve': asdict(curve),
+                        'initial_defrost': reference_model.get('defrost') if start < now else None,
                         'profile': native_profile(steps, reference_model, day_start, day_end),
                         'end_rooms_c': [steps[-1]['room1'], steps[-1]['room2']], 'end_tank_c': steps[-1]['water'],
                         'reserve': reserve_at(steps, day_end), 'recovery': recovery,
                         'capacity_sources': sorted({row['capacity_source'] for row in rows}),
                         'initial_stored_heat_kw': reference['planning']['initial_state']['stored_heat_kw'],
                         'inventory_source': inventory_source, 'supply_response': response['supply_response'],
-                        'start_dm': response['start_dm'], 'aux_dm': response['aux_dm']}
+                        'start_dm': response['start_dm'], 'aux_dm': response['aux_dm']}, reason
 
             trace = SearchTrace()
             stages = []
@@ -406,10 +417,11 @@ class Predictor:
                         'compare_presets': inlet_known, 'room': room, 'outside': measured,
                         'supply': current_supply or 35., 'actual_max_hz': max_hz, 'capacity_samples': samples}
                 try:
-                    daily_estimate = default_cost(ventilation_context, curve)
+                    daily_estimate, daily_reason = default_cost(ventilation_context, curve)
                 except Exception:
                     daily_estimate = None
-                    _LOGGER.debug('Daily Default cost unavailable', exc_info=True)
+                    daily_reason = 'Default simulation failed'
+                    _LOGGER.warning('Daily Default cost unavailable', exc_info=True)
                 # All fan, inline and native-command alternatives share the
                 # same unsplit market and post-horizon recovery conditions.
                 model['_market'] = Market(slots, max_hz)
@@ -491,6 +503,7 @@ class Predictor:
                     daily_estimate['recovery'].update(price=endpoint['terminal_market_price'],
                         space_cop=endpoint['terminal_space_cop'], tank_cop=endpoint['terminal_water_cop'])
                 result['daily_default_cost'] = daily_estimate
+                result['daily_default_reason'] = daily_reason
                 if point := prediction(result):
                     result['planning']['response_prediction'] = point
                 result.pop('_command_slices', None)

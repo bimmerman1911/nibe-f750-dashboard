@@ -348,7 +348,7 @@ class Accounting:
             reason = 'Incomplete plan'
         else:
             smart_kwh = observed + projected['kwh']
-            reason = 'Waiting for Default'
+            reason = forecast.get('daily_default_reason') or 'Waiting for Default'
             if raw is not None and not default_partial:
                 match = compare(reference, steps, recorded, start, cutoff, end, smart_kwh, smart, fan)
                 reason = None if match else 'No comparable usage'
